@@ -5,6 +5,9 @@
 //! 2. Creates `/egrow`, writes past one cluster via chunked `fs_write`
 //!    (SVC 22, `FS_IO_MAX` = 64), then read-back proves the cluster-boundary
 //!    bytes (ADR-064 multi-cluster grow).
+//! 3. Deletes `/egrow` with libctos `fs_unlink` (SVC 29, ADR-114 R2a): the
+//!    delete succeeds, a re-open fails, a second delete says Missing, and a
+//!    bad path says BadPath.
 //!
 //! Thin VFS routes `/` → FAT16 (ADR-058). Deeper than `fs-libctos` (`/memdemo`
 //! memfs only).
@@ -18,7 +21,10 @@
 #![no_main]
 
 use core::arch::global_asm;
-use libctos::{exit, fs_close, fs_create, fs_open, fs_read, fs_write, uart_write, yield_now};
+use libctos::{
+    exit, fs_close, fs_create, fs_open, fs_read, fs_unlink, fs_write, uart_write, yield_now,
+    FS_UNLINK_BAD_PATH, FS_UNLINK_MISSING, FS_UNLINK_OK,
+};
 
 global_asm!(include_str!("../../../libctos/src/crt0.S"));
 
@@ -28,6 +34,9 @@ const PATH: &[u8] = b"/probe";
 
 /// EL0 multi-cluster grow target (ADR-064). Separate from kernel `/fgrow`.
 const GROW_PATH: &[u8] = b"/egrow";
+
+/// Not thin-VFS grammar (no leading `/`). Passed to the SVC only.
+const BAD_PATH: &[u8] = b"egrow";
 
 /// Must exceed one FAT cluster (512 bytes with mkfat16 spc=1).
 const GROW_TOTAL: usize = 600;
@@ -121,6 +130,25 @@ fn prove_multi_cluster_grow() -> bool {
     first == b'A' && edge_lo != edge_hi && edge_lo == grow_byte(511) && edge_hi == grow_byte(512)
 }
 
+/// ADR-114 R2a: `fs_unlink` removes `/egrow` (multi-cluster, closed), then
+/// the name is gone (`fs_open` = 0), a second unlink is Missing, and a
+/// non-grammar path (no leading `/`) is BadPath. Nothing else is deleted.
+#[inline(never)]
+fn prove_unlink() -> bool {
+    if fs_unlink(GROW_PATH) != FS_UNLINK_OK {
+        return false;
+    }
+    let fd = fs_open(GROW_PATH);
+    if fd != 0 {
+        let _ = fs_close(fd);
+        return false;
+    }
+    if fs_unlink(GROW_PATH) != FS_UNLINK_MISSING {
+        return false;
+    }
+    fs_unlink(BAD_PATH) == FS_UNLINK_BAD_PATH
+}
+
 #[no_mangle]
 pub extern "C" fn main() -> u64 {
     let _ = uart_write(b"libctos: fat-hi\n");
@@ -145,6 +173,12 @@ pub extern "C" fn main() -> u64 {
         return 1;
     }
     let _ = uart_write(b"libctos: fat-grow\n");
+
+    if !prove_unlink() {
+        let _ = uart_write(b"libctos: fat-fail\n");
+        return 1;
+    }
+    let _ = uart_write(b"libctos: fat-unlink\n");
 
     let _ = uart_write(b"libctos: fat-ok\n");
     0

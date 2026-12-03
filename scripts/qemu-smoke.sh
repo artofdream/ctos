@@ -27,6 +27,7 @@
 # ADR-075: EL0 `fs_mkdir` (27) + FAT `/mkdemo` (`libctos: mkdir-ok` / `mkdemo: ok`).
 # ADR-077: nested FAT mkdir `/fdir/nest` + empty rmdir (`fat: nested` / `fat: rmdir`).
 # ADR-076: EL0 `net_tcp_echo` (28) + FAT `/tcpdemo` (`libctos: tcp-ok` / `tcpdemo: ok`).
+# ADR-114 R2a: EL0 `fs_unlink` (29) via FAT `/fatdemo` (`libctos: fat-unlink`); sys-ptr sweep 8.
 # ADR-098: PAN held while handling EL0 exceptions (`pan: ok held …`; leak build must be caught).
 # ADR-093: public-identifier guard runs first (scripts/check-public-ids.sh).
 # ADR-096: task-to-task EL0 isolation (`t2t: ok`; leak build must be caught).
@@ -1207,6 +1208,13 @@ if ! grep -q "libctos: fat-grow" "$log"; then
     echo "qemu-smoke: missing 'libctos: fat-grow' on serial (fat-libctos multi-cluster write, qemu exit $qemu_ec)" >&2
     exit 1
 fi
+# ADR-114 R2a: EL0 fs_unlink (SYS 29) deletes /egrow, a re-open fails, a second
+# unlink says Missing, a bad path says BadPath. fat-libctos prints fat-unlink
+# only when all four hold; any miss prints fat-fail (rejected just below).
+if ! grep -q "libctos: fat-unlink" "$log"; then
+    echo "qemu-smoke: missing 'libctos: fat-unlink' on serial (fat-libctos EL0 fs_unlink, ADR-114 R2a, qemu exit $qemu_ec)" >&2
+    exit 1
+fi
 if grep -q "libctos: fat-fail" "$log"; then
     echo "qemu-smoke: saw 'libctos: fat-fail' on serial (fat-libctos FAT VFS trip failed, qemu exit $qemu_ec)" >&2
     exit 1
@@ -1743,10 +1751,11 @@ for re in '^el0: sys-ptr control rw-data n=6[[:space:]]*$' \
           '^el0: sys-ptr denied sys=fs_create nr=19 read kernel-stub[[:space:]]*$' \
           '^el0: sys-ptr denied sys=fs_open nr=20 read kernel-stub[[:space:]]*$' \
           '^el0: sys-ptr denied sys=fs_mkdir nr=27 read kernel-stub[[:space:]]*$' \
+          '^el0: sys-ptr denied sys=fs_unlink nr=29 read kernel-stub[[:space:]]*$' \
           '^el0: sys-ptr denied sys=fs_write nr=22 read kernel-stub[[:space:]]*$' \
           '^el0: sys-ptr denied sys=fs_read nr=21 write xo-text[[:space:]]*$' \
           '^el0: sys-ptr denied sys=net_mac nr=24 write xo-text[[:space:]]*$' \
-          '^el0: sys-ptr sweep syscalls=7 denied=7[[:space:]]*$' \
+          '^el0: sys-ptr sweep syscalls=8 denied=8[[:space:]]*$' \
           '^el0: sys-ptr ok[[:space:]]*$'; do
     if ! grep -E -q "$re" "$log"; then
         echo "qemu-smoke: missing /$re/ on serial (ADR-094 syscall pointer permission, qemu exit $qemu_ec)" >&2
