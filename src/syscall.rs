@@ -7,6 +7,7 @@
 //! Track N / N3.x adds 26 (UDP DNS probe, ADR-071).
 //! ADR-075 adds 27 (`fs_mkdir` — FAT16 root directory create via thin VFS).
 //! ADR-076 adds 28 (`net_tcp_echo` — quiet thin TCP guestfwd echo).
+//! ADR-114 R2a adds 29 (`fs_unlink` — delete one flat file via thin VFS).
 //! Not Linux. Not POSIX. Not app hosting. Not a TCP/UDP product stack.
 
 use core::fmt::Write;
@@ -57,6 +58,8 @@ pub const SYS_NET_UDP_DNS: u64 = 26;
 pub const SYS_FS_MKDIR: u64 = 27;
 /// Kernel-path thin TCP echo vs guestfwd (ADR-076).
 pub const SYS_NET_TCP_ECHO: u64 = 28;
+/// Delete one flat file via thin VFS (ADR-114 R2a). Not POSIX `unlink`.
+pub const SYS_FS_UNLINK: u64 = 29;
 
 /// `fs_mkdir` success.
 pub const FS_MKDIR_OK: u64 = 0;
@@ -64,6 +67,13 @@ pub const FS_MKDIR_OK: u64 = 0;
 pub const FS_MKDIR_EXISTS: u64 = 1;
 /// `fs_mkdir` bad path (grammar / nested / memfs).
 pub const FS_MKDIR_BAD_PATH: u64 = 2;
+
+/// `fs_unlink` success.
+pub const FS_UNLINK_OK: u64 = 0;
+/// `fs_unlink` no such file (directories are never matched).
+pub const FS_UNLINK_MISSING: u64 = 1;
+/// `fs_unlink` bad path (grammar / nested / unreadable pointer).
+pub const FS_UNLINK_BAD_PATH: u64 = 2;
 
 /// Hard cap on `SYS_UART_WRITE`. Longer lengths return 0.
 pub const UART_WRITE_MAX: u64 = 64;
@@ -97,6 +107,8 @@ const SVC26_A64: u32 = 0xD4000001 | ((SYS_NET_UDP_DNS as u32) << 5);
 const SVC27_A64: u32 = 0xD4000001 | ((SYS_FS_MKDIR as u32) << 5);
 #[cfg(test)]
 const SVC28_A64: u32 = 0xD4000001 | ((SYS_NET_TCP_ECHO as u32) << 5);
+#[cfg(test)]
+const SVC29_A64: u32 = 0xD4000001 | ((SYS_FS_UNLINK as u32) << 5);
 
 const EL0_FS_PATH: &[u8] = b"/eprobe";
 const EL0_FS_BYTES: &[u8] = b"memfs-el0";
@@ -118,6 +130,7 @@ static NET_PING_OK: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBoo
 static NET_UDP_DNS_OK: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
 static FS_MKDIR_LAST: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(u64::MAX));
 static NET_TCP_ECHO_OK: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
+static FS_UNLINK_LAST: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(u64::MAX));
 /// ADR-094: `x0` returned by the last public syscall other than `SYS_EXIT`.
 static LAST_SVC_RET: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(u64::MAX));
 
@@ -534,7 +547,34 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
             ctx.x[0] = code;
             Some(SvcAction::StayEl0)
         }
+        SYS_FS_UNLINK => {
+            el0::note_active_while_standing();
+            let ptr = ctx.x[0];
+            let len = ctx.x[1];
+            let code = match path_from_user(ptr, len) {
+                Some(buf) => match path_str(&buf, len) {
+                    Some(p) => fs_unlink_code(vfs::unlink(p)),
+                    None => FS_UNLINK_BAD_PATH,
+                },
+                None => FS_UNLINK_BAD_PATH,
+            };
+            FS_UNLINK_LAST.store(code, Ordering::SeqCst);
+            ctx.x[0] = code;
+            Some(SvcAction::StayEl0)
+        }
         _ => None,
+    }
+}
+
+/// ADR-114 R2a: map a thin-VFS `unlink` result to the `SYS_FS_UNLINK` code.
+/// Fail closed: anything that is not a clean delete or a clean "no such file"
+/// / "bad path" is `FS_ERR`.
+fn fs_unlink_code(r: Result<(), vfs::FsError>) -> u64 {
+    match r {
+        Ok(()) => FS_UNLINK_OK,
+        Err(vfs::FsError::Missing) => FS_UNLINK_MISSING,
+        Err(vfs::FsError::BadPath) => FS_UNLINK_BAD_PATH,
+        Err(_) => FS_ERR,
     }
 }
 
@@ -558,6 +598,7 @@ pub(crate) fn reset_fs_flags() {
     NET_PING_OK.store(false, Ordering::SeqCst);
     NET_UDP_DNS_OK.store(false, Ordering::SeqCst);
     FS_MKDIR_LAST.store(u64::MAX, Ordering::SeqCst);
+    FS_UNLINK_LAST.store(u64::MAX, Ordering::SeqCst);
     NET_TCP_ECHO_OK.store(false, Ordering::SeqCst);
 }
 
@@ -926,11 +967,12 @@ const XO_ARG: u64 = u64::MAX - 1;
 /// return that syscall's error value. One line per syscall, then a summary.
 fn sys_ptr_sweep() -> bool {
     let stub = paging::KERNEL_TEXT;
-    let cases: [(&str, u64, u64, u64, u64, &str, &str, u64); 7] = [
+    let cases: [(&str, u64, u64, u64, u64, &str, &str, u64); 8] = [
         ("uart_write", SYS_UART_WRITE, stub, 8, 0, "read", "kernel-stub", 0),
         ("fs_create", SYS_FS_CREATE, stub, 8, 0, "read", "kernel-stub", 0),
         ("fs_open", SYS_FS_OPEN, stub, 8, 0, "read", "kernel-stub", 0),
         ("fs_mkdir", SYS_FS_MKDIR, stub, 8, 0, "read", "kernel-stub", FS_MKDIR_BAD_PATH),
+        ("fs_unlink", SYS_FS_UNLINK, stub, 8, 0, "read", "kernel-stub", FS_UNLINK_BAD_PATH),
         ("fs_write", SYS_FS_WRITE, 1, stub, 8, "read", "kernel-stub", 0),
         ("fs_read", SYS_FS_READ, 1, XO_ARG, 8, "write", "xo-text", FS_ERR),
         ("net_mac", SYS_NET_MAC, XO_ARG, NET_MAC_LEN, 0, "write", "xo-text", 0),
@@ -1231,9 +1273,23 @@ fn syscall_numbers_are_documented() {
     assert_eq!(svc_a64(SYS_NET_UDP_DNS), SVC26_A64);
     assert_eq!(svc_a64(SYS_FS_MKDIR), SVC27_A64);
     assert_eq!(svc_a64(SYS_NET_TCP_ECHO), SVC28_A64);
+    assert_eq!(svc_a64(SYS_FS_UNLINK), SVC29_A64);
+    assert_eq!(SYS_FS_UNLINK, 29);
     assert_ne!(SYS_EXIT, SVC_PROBE_RETURN);
     assert_ne!(SYS_EXIT, SVC_PROBE_STANDING);
     assert_ne!(SYS_EXIT, SVC_PROBE_RESTORE);
+}
+
+#[cfg(test)]
+#[test_case]
+fn fs_unlink_codes_fail_closed() {
+    assert_eq!(fs_unlink_code(Ok(())), FS_UNLINK_OK);
+    assert_eq!(fs_unlink_code(Err(vfs::FsError::Missing)), FS_UNLINK_MISSING);
+    assert_eq!(fs_unlink_code(Err(vfs::FsError::BadPath)), FS_UNLINK_BAD_PATH);
+    assert_eq!(fs_unlink_code(Err(vfs::FsError::BadHandle)), FS_ERR);
+    assert_eq!(fs_unlink_code(Err(vfs::FsError::Full)), FS_ERR);
+    assert_eq!(fs_unlink_code(Err(vfs::FsError::Exists)), FS_ERR);
+    assert_eq!(fs_unlink_code(Err(vfs::FsError::TooBig)), FS_ERR);
 }
 
 #[cfg(test)]

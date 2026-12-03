@@ -83,3 +83,9 @@ ctos_fs_mkdir:
 ctos_net_tcp_echo:
     svc #28
     ret
+
+    .global ctos_fs_unlink
+    .type ctos_fs_unlink, %function
+ctos_fs_unlink:
+    svc #29
+    ret

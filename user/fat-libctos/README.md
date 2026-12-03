@@ -6,7 +6,7 @@ This is **not** a hosted app, not glibc, not POSIX, not `getdents` from EL0.
 
 ## What it prints
 
-`main` writes `libctos: fat-hi`, yields, then `fs_open` / `fs_read` / `fs_close` on FAT `/probe` (expects payload `fat-hi` via thin VFS `/` → FAT16). It then creates `/egrow`, writes 600 bytes across a cluster boundary via chunked `fs_write` (ADR-064), read-back proves boundary bytes, prints `libctos: fat-grow`, then `libctos: fat-ok`. Smoke also greps kernel `fatdemo: ok` / `fat: grow` from the FAT `/fatdemo` load path and kernel grow probe.
+`main` writes `libctos: fat-hi`, yields, then `fs_open` / `fs_read` / `fs_close` on FAT `/probe` (expects payload `fat-hi` via thin VFS `/` → FAT16). It then creates `/egrow`, writes 600 bytes across a cluster boundary via chunked `fs_write` (ADR-064), read-back proves boundary bytes, prints `libctos: fat-grow`, then deletes `/egrow` with `fs_unlink` (SVC 29, [ADR-114 R2a](../../docs/03-adr/ADR-114-r2a-el0-fs-unlink.md)): delete = Ok, re-open fails, a second delete = Missing, a bad path = BadPath. It prints `libctos: fat-unlink`, then `libctos: fat-ok`. Smoke also greps kernel `fatdemo: ok` / `fat: grow` from the FAT `/fatdemo` load path and kernel grow probe.
 
 ## Rebuild
 
@@ -42,6 +42,7 @@ User `PT_LOAD` RX pages are mapped fetch-only for EL0 (`paging::l3_page_el0_exec
 - No Linux/POSIX filesystem ABI. Thin VFS SVCs only.
 - No POSIX write API. Create/write here is the thin VFS SVC trip that proves multi-cluster grow (ADR-064), not a product claim.
 - No `getdents` / directory listing from EL0.
+- `fs_unlink` is not POSIX `unlink`: no rename, no fsync, directories never matched.
 - No argv, environ, or libc.
 - Does not replace `/hello` or `/fsdemo` — all three slots stay on the image.
 

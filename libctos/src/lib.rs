@@ -1,15 +1,15 @@
 //! Freestanding `libctos` — wrappers for the A1 EL0 SVC ABI (ADR-021 / ADR-022)
 //! plus A6 memfs numbers (ADR-027), Track N net numbers (ADR-068 / ADR-071 / ADR-076),
-//! and EL0 `fs_mkdir` (ADR-075).
+//! EL0 `fs_mkdir` (ADR-075), and EL0 `fs_unlink` (ADR-114 R2a).
 //!
 //! Public numbers: `exit` = 16, `uart_write` = 17, `yield` = 18,
 //! `fs_create` = 19, `fs_open` = 20, `fs_read` = 21, `fs_write` = 22,
 //! `fs_close` = 23, `net_mac` = 24, `net_ping` = 25, `net_udp_dns` = 26,
-//! `fs_mkdir` = 27, `net_tcp_echo` = 28.
+//! `fs_mkdir` = 27, `net_tcp_echo` = 28, `fs_unlink` = 29.
 //! Reserved 0–2 stay ADR-013 probes. This crate must not issue them.
 //!
 //! Not Linux. Not POSIX. Not glibc. Not a process model. Not a TCP product stack.
-//! Not BSD sockets. Not a DNS product. Not POSIX `mkdir`.
+//! Not BSD sockets. Not a DNS product. Not POSIX `mkdir`. Not POSIX `unlink`.
 
 #![no_std]
 
@@ -43,6 +43,8 @@ pub const SYS_NET_UDP_DNS: u64 = 26;
 pub const SYS_FS_MKDIR: u64 = 27;
 /// Kernel-path thin TCP echo vs guestfwd 10.0.2.4:7 (ADR-076). Returns 0, or `u64::MAX`.
 pub const SYS_NET_TCP_ECHO: u64 = 28;
+/// Delete one flat file via thin VFS (ADR-114 R2a). See `FS_UNLINK_*` returns.
+pub const SYS_FS_UNLINK: u64 = 29;
 
 /// `fs_mkdir` success.
 pub const FS_MKDIR_OK: u64 = 0;
@@ -52,6 +54,15 @@ pub const FS_MKDIR_EXISTS: u64 = 1;
 pub const FS_MKDIR_BAD_PATH: u64 = 2;
 /// `fs_mkdir` other fail-closed reject (Missing mount, Full, …).
 pub const FS_MKDIR_ERR: u64 = u64::MAX;
+
+/// `fs_unlink` success: the file is gone and its open handles were dropped.
+pub const FS_UNLINK_OK: u64 = 0;
+/// `fs_unlink` no such file. Directories are never matched (use rmdir paths).
+pub const FS_UNLINK_MISSING: u64 = 1;
+/// `fs_unlink` path rejected (grammar / nested / unreadable pointer).
+pub const FS_UNLINK_BAD_PATH: u64 = 2;
+/// `fs_unlink` other fail-closed reject (e.g. FAT chain free failed).
+pub const FS_UNLINK_ERR: u64 = u64::MAX;
 
 /// ADR-013 probe immediates. CRT / libctos must not issue these.
 pub const SVC_PROBE_RETURN: u64 = 0;
@@ -69,6 +80,7 @@ const _: () = assert!(
 const _: () = assert!(SYS_NET_MAC == 24 && SYS_NET_PING == 25 && SYS_NET_UDP_DNS == 26);
 const _: () = assert!(SYS_FS_MKDIR == 27);
 const _: () = assert!(SYS_NET_TCP_ECHO == 28);
+const _: () = assert!(SYS_FS_UNLINK == 29);
 const _: () = assert!(SYS_EXIT != SVC_PROBE_RETURN);
 const _: () = assert!(SYS_EXIT != SVC_PROBE_STANDING);
 const _: () = assert!(SYS_EXIT != SVC_PROBE_RESTORE);
@@ -87,6 +99,7 @@ extern "C" {
     pub fn ctos_net_udp_dns() -> u64;
     pub fn ctos_fs_mkdir(ptr: *const u8, len: usize) -> u64;
     pub fn ctos_net_tcp_echo() -> u64;
+    pub fn ctos_fs_unlink(ptr: *const u8, len: usize) -> u64;
 }
 
 /// End the EL0 trip. Does not return to the caller.
@@ -167,4 +180,12 @@ pub fn fs_mkdir(path: &[u8]) -> u64 {
 #[inline]
 pub fn net_tcp_echo() -> u64 {
     unsafe { ctos_net_tcp_echo() }
+}
+
+/// `SYS_FS_UNLINK`. Returns `FS_UNLINK_OK` / `FS_UNLINK_MISSING` /
+/// `FS_UNLINK_BAD_PATH` / `FS_UNLINK_ERR`. Drops open handles to that name.
+/// Not POSIX `unlink`. No rename, no fsync, no durability promise.
+#[inline]
+pub fn fs_unlink(path: &[u8]) -> u64 {
+    unsafe { ctos_fs_unlink(path.as_ptr(), path.len()) }
 }

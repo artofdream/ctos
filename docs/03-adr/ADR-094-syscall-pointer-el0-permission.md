@@ -62,6 +62,8 @@ That is a confused-deputy path around the page-table boundary. So ADR-091 revisi
 | `el0: sys-ptr sweep syscalls=7 denied=7` | summary | all 7 |
 | `el0: sys-ptr ok` | all of the above | only then |
 
+> **Later (2026-12-03, [ADR-114 R2a](ADR-114-r2a-el0-fs-unlink.md)):** `fs_unlink` 29 takes a user pointer, so it joins the sweep as `el0: sys-ptr denied sys=fs_unlink nr=29 read kernel-stub` and the summary becomes `el0: sys-ptr sweep syscalls=8 denied=8` (16 required lines). The table above is the sweep as accepted on 2026-09-27.
+
 - **Fail-closed:** the smoke requires all 15 lines. It rejects `el0: sys-ptr leaked`, `el0: sys-ptr bad`, `el0: sys-ptr skip` and `el0: sys-ptr probe missed`.
 - **Leak-probe build:** the `sysptr-leak-probe` feature (built together with `reach-leak-probe,write-leak-probe` into `target/el0-leak-probe`) makes the permission check always pass, keeping only the old guards. That kernel must print:
   - `el0: sys-ptr leaked kernel-stub n=8`: 8 bytes of the stub page go to the UART
