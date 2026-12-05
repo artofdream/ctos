@@ -25,6 +25,9 @@ APP5="${CTOS_APP5_ELF:-$ROOT/target/net-libctos.elf}"
 APP6="${CTOS_APP6_ELF:-$ROOT/target/udp-libctos.elf}"
 APP7="${CTOS_APP7_ELF:-$ROOT/target/mkdir-libctos.elf}"
 APP8="${CTOS_APP8_ELF:-$ROOT/target/tcp-libctos.elf}"
+# ADR-114 R2b: record app ELF (FAT /workapp) + R1 golden input (FAT /workin).
+APP9="${CTOS_APP9_ELF:-$ROOT/target/work-libctos.elf}"
+WORKIN="${CTOS_WORKIN:-$ROOT/tests/fixtures/adr114/workin}"
 if [ ! -f "$APP" ]; then
     echo "qemu-aarch64: missing app ELF $APP (A9 / ADR-030; cargo build publishes it)" >&2
     exit 1
@@ -57,7 +60,15 @@ if [ ! -f "$APP8" ]; then
     echo "qemu-aarch64: missing app8 ELF $APP8 (ADR-076; cargo build publishes it)" >&2
     exit 1
 fi
-if ! python3 "$ROOT/scripts/mkfat16.py" --app "$APP" --app2 "$APP2" --app3 "$APP3" --app4 "$APP4" --app5 "$APP5" --app6 "$APP6" --app7 "$APP7" --app8 "$APP8" "$IMG" >/dev/null; then
+if [ ! -f "$APP9" ]; then
+    echo "qemu-aarch64: missing app9 ELF $APP9 (ADR-114 R2b; cargo build publishes it)" >&2
+    exit 1
+fi
+if [ ! -f "$WORKIN" ]; then
+    echo "qemu-aarch64: missing golden input $WORKIN (ADR-114 R1)" >&2
+    exit 1
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --app "$APP" --app2 "$APP2" --app3 "$APP3" --app4 "$APP4" --app5 "$APP5" --app6 "$APP6" --app7 "$APP7" --app8 "$APP8" --app9 "$APP9" --workin "$WORKIN" "$IMG" >/dev/null; then
     echo "qemu-aarch64: failed to write FAT16 image $IMG" >&2
     exit 1
 fi

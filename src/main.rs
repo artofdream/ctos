@@ -21,6 +21,7 @@ mod netdemo;
 mod udpdemo;
 mod mkdemo;
 mod tcpdemo;
+mod workapp;
 mod tcpin;
 mod frame;
 mod gic;
@@ -392,6 +393,12 @@ extern "C" fn kernel_main_high() -> ! {
         // from FAT `/tcpdemo` exercises EL0 net_tcp_echo. Keep prior seven.
         if !tcpdemo::observe_probe() {
             uart::write_str_raw("tcpdemo: probe missed\n");
+        }
+        // Serial proof for qemu-smoke (ADR-114 R2b): first target workload.
+        // FAT `/workapp` reads `/workin` and writes `/workout` per the R1
+        // record spec; the host compares `/workout` byte for byte.
+        if !workapp::observe_probe() {
+            uart::write_str_raw("workapp: probe missed\n");
         }
         // Serial proof for qemu-smoke (NFR-10 / ADR-013): ASID isolation mile.
         if !asid::observe_probe() {
