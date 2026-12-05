@@ -34,6 +34,8 @@ Revision 3 (accepted 2026-09-28) differed only in the PAN clause. Its text is ke
 
 > **“On the ctos default smoke machine (QEMU `virt`, `-cpu cortex-a76`, TCG, one core), EL0 is isolated from the kernel at the architectural page-table / exception-level boundary: each EL0 task runs on its own TTBR0 with its own ASID; EL0 faults when it reads, writes or executes kernel memory; in every translation table (kernel, user and ASID-B TTBR0, and TTBR1) the only EL0-reachable pages are five allowlisted user slots backed by non-kernel frames, checked fail-closed while a user app runs and at rest; PAN is enabled, including while the kernel handles exceptions from EL0, and EL1 faults on EL0-readable memory (the execute-only app text page is not covered: this CPU has no FEAT_EPAN); lower-EL IRQ and FIQ are taken while EL0 stands; taken lower-EL SError is evidenced by the ADR-090 evidence class; the only identity (VA = PA) mapping left in any TTBR0 is the documented EL1-only `_start` stub page (ADR-089); and a system call copies from or to an EL0 pointer only if EL0 itself may read (for a copy from EL0) or write (for a copy to EL0) every page in the range. It is not a speculative-execution or side-channel claim, not a real-hardware claim, and not a certification.”**
 
+A separate accepted sentence for the opt-in two-core probes is [ADR-106](ADR-106-smp-claim-sentence-proposal.md); it is not part of this claim, and it is not “EL0 isolated” on two cores.
+
 ## Scope: what the sentence covers, and the evidence for each clause
 
 | # | Clause | Evidence (all CI-gated by `scripts/qemu-smoke.sh` unless noted) | ADR |
