@@ -28,6 +28,9 @@
 # ADR-077: nested FAT mkdir `/fdir/nest` + empty rmdir (`fat: nested` / `fat: rmdir`).
 # ADR-076: EL0 `net_tcp_echo` (28) + FAT `/tcpdemo` (`libctos: tcp-ok` / `tcpdemo: ok`).
 # ADR-114 R2a: EL0 `fs_unlink` (29) via FAT `/fatdemo` (`libctos: fat-unlink`); sys-ptr sweep 8.
+# ADR-114 R2b: record app FAT `/workapp` reads FAT `/workin` (R1 golden), writes `/workout`
+# (`work: ok records=33 rejected=22` / `workapp: ok`); host compares /workout byte for byte
+# with tests/fixtures/adr114/workout, and a corrupted golden must be caught.
 # ADR-098: PAN held while handling EL0 exceptions (`pan: ok held …`; leak build must be caught).
 # ADR-093: public-identifier guard runs first (scripts/check-public-ids.sh).
 # ADR-096: task-to-task EL0 isolation (`t2t: ok`; leak build must be caught).
@@ -411,6 +414,10 @@ app5="${CTOS_APP5_ELF:-$ROOT/target/net-libctos.elf}"
 app6="${CTOS_APP6_ELF:-$ROOT/target/udp-libctos.elf}"
 app7="${CTOS_APP7_ELF:-$ROOT/target/mkdir-libctos.elf}"
 app8="${CTOS_APP8_ELF:-$ROOT/target/tcp-libctos.elf}"
+# ADR-114 R2b: record app ELF for FAT /workapp + R1 golden files.
+app9="${CTOS_APP9_ELF:-$ROOT/target/work-libctos.elf}"
+workin="$ROOT/tests/fixtures/adr114/workin"
+workout_golden="$ROOT/tests/fixtures/adr114/workout"
 if [ ! -f "$app" ]; then
     echo "qemu-smoke: missing app payload $app (A9 / ADR-030; cargo build publishes it)" >&2
     exit 1
@@ -443,6 +450,19 @@ if [ ! -f "$app8" ]; then
     echo "qemu-smoke: missing app8 payload $app8 (ADR-076; cargo build publishes it)" >&2
     exit 1
 fi
+if [ ! -f "$app9" ]; then
+    echo "qemu-smoke: missing app9 payload $app9 (ADR-114 R2b; cargo build publishes it)" >&2
+    exit 1
+fi
+if [ ! -f "$workin" ] || [ ! -f "$workout_golden" ]; then
+    echo "qemu-smoke: missing ADR-114 R1 golden files under tests/fixtures/adr114" >&2
+    exit 1
+fi
+# ADR-114 R1 oracle: the golden output must still follow from the golden input.
+if ! python3 "$ROOT/scripts/adr114-golden.py" --check; then
+    echo "qemu-smoke: ADR-114 R1 golden files disagree with the spec oracle" >&2
+    exit 1
+fi
 app_bytes=$(wc -c < "$app" | tr -d ' ')
 app2_bytes=$(wc -c < "$app2" | tr -d ' ')
 app3_bytes=$(wc -c < "$app3" | tr -d ' ')
@@ -451,6 +471,7 @@ app5_bytes=$(wc -c < "$app5" | tr -d ' ')
 app6_bytes=$(wc -c < "$app6" | tr -d ' ')
 app7_bytes=$(wc -c < "$app7" | tr -d ' ')
 app8_bytes=$(wc -c < "$app8" | tr -d ' ')
+app9_bytes=$(wc -c < "$app9" | tr -d ' ')
 if [ -z "$app_bytes" ] || [ "$app_bytes" -lt 64 ]; then
     echo "qemu-smoke: app ELF implausibly small ($app_bytes)" >&2
     exit 1
@@ -481,6 +502,10 @@ if [ -z "$app7_bytes" ] || [ "$app7_bytes" -lt 64 ]; then
 fi
 if [ -z "$app8_bytes" ] || [ "$app8_bytes" -lt 64 ]; then
     echo "qemu-smoke: app8 ELF implausibly small ($app8_bytes)" >&2
+    exit 1
+fi
+if [ -z "$app9_bytes" ] || [ "$app9_bytes" -lt 64 ]; then
+    echo "qemu-smoke: app9 ELF implausibly small ($app9_bytes)" >&2
     exit 1
 fi
 if cmp -s "$elf" "$app"; then
@@ -515,6 +540,10 @@ if cmp -s "$app" "$app8" || cmp -s "$app2" "$app8" || cmp -s "$app3" "$app8" || 
     echo "qemu-smoke: tcpdemo payload duplicates hello, fsdemo, fatdemo, yldemo, netdemo, udpdemo, or mkdemo" >&2
     exit 1
 fi
+if cmp -s "$app" "$app9" || cmp -s "$app2" "$app9" || cmp -s "$app3" "$app9" || cmp -s "$app4" "$app9" || cmp -s "$app5" "$app9" || cmp -s "$app6" "$app9" || cmp -s "$app7" "$app9" || cmp -s "$app8" "$app9"; then
+    echo "qemu-smoke: workapp payload duplicates a catalog sample" >&2
+    exit 1
+fi
 echo "qemu-smoke: OS image $elf ($elf_bytes bytes) + app payload $app ($app_bytes bytes) + app2 $app2 ($app2_bytes bytes) + app3 $app3 ($app3_bytes bytes) + app4 $app4 ($app4_bytes bytes) + app5 $app5 ($app5_bytes bytes) + app6 $app6 ($app6_bytes bytes) + app7 $app7 ($app7_bytes bytes) + app8 $app8 ($app8_bytes bytes)"
 echo "qemu-smoke: kernel rebuild compiled app payload (build.rs published $app)"
 echo "qemu-smoke: kernel rebuild compiled fsdemo payload (build.rs published $app2)"
@@ -524,6 +553,7 @@ echo "qemu-smoke: kernel rebuild compiled netdemo payload (build.rs published $a
 echo "qemu-smoke: kernel rebuild compiled udpdemo payload (build.rs published $app6)"
 echo "qemu-smoke: kernel rebuild compiled mkdemo payload (build.rs published $app7)"
 echo "qemu-smoke: kernel rebuild compiled tcpdemo payload (build.rs published $app8)"
+echo "qemu-smoke: kernel rebuild compiled workapp payload (build.rs published $app9, $app9_bytes bytes)"
 
 # ADR-039: standing/EL0 trampoline path must not TLBI VMALLE1.
 if grep -n 'tlbi vmalle1' src/exception.rs; then
@@ -546,8 +576,8 @@ echo "qemu-smoke: A2/A3 do not include_bytes! hello-libctos (slot.rs probe-only 
 
 # A7 host-visible FAT16 (ADR-028) + A9 /hello app slot.
 img="${CTOS_BLK_IMAGE:-$ROOT/target/fat16.img}"
-python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" "$img"
-python3 "$ROOT/scripts/mkfat16.py" --check --require-app --require-app2 --require-app3 --require-app4 --require-app5 --require-app6 --require-app7 --require-app8 "$img"
+python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" "$img"
+python3 "$ROOT/scripts/mkfat16.py" --check --require-app --require-app2 --require-app3 --require-app4 --require-app5 --require-app6 --require-app7 --require-app8 --require-app9 "$img"
 export CTOS_BLK_IMAGE="$img"
 export CTOS_APP_ELF="$app"
 export CTOS_APP2_ELF="$app2"
@@ -557,6 +587,8 @@ export CTOS_APP5_ELF="$app5"
 export CTOS_APP6_ELF="$app6"
 export CTOS_APP7_ELF="$app7"
 export CTOS_APP8_ELF="$app8"
+export CTOS_APP9_ELF="$app9"
+export CTOS_WORKIN="$workin"
 echo "qemu-smoke: FAT16 image $img (host-visible; not a guest probe)"
 
 log=$(mktemp)
@@ -1372,6 +1404,49 @@ if ! grep -q "tcpdemo: ok" "$log"; then
     exit 1
 fi
 echo "qemu-smoke: ADR-076 tcp-libctos /tcpdemo strings present"
+# ADR-114 R2b: first target workload app (R1 record spec). Markers, then a
+# byte-for-byte host compare of the guest-written /workout.
+if grep -q "workapp: probe missed" "$log"; then
+    echo "qemu-smoke: workapp probe missed (FAT /workapp run did not pass: wrong marker, nonzero exit, or load fail)" >&2
+    exit 1
+fi
+if grep -q "work: fail reason=" "$log"; then
+    echo "qemu-smoke: saw 'work: fail reason=' on serial (ADR-114 R2b app whole-run failure, qemu exit $qemu_ec)" >&2
+    exit 1
+fi
+for need in "workapp: fat" "libctos: work-hi" "workapp: mapped" "workapp: ok"; do
+    if ! grep -q "$need" "$log"; then
+        echo "qemu-smoke: missing '$need' on serial (ADR-114 R2b /workapp, qemu exit $qemu_ec)" >&2
+        exit 1
+    fi
+done
+work_want=$(tail -n 1 "$workout_golden" | sed 's/^ok=\([0-9]*\) rejected=\([0-9]*\)$/work: ok records=\1 rejected=\2/')
+if ! grep -q "^$work_want[[:space:]]*$" "$log"; then
+    echo "qemu-smoke: missing exact '$work_want' on serial (ADR-114 R2b marker, qemu exit $qemu_ec)" >&2
+    exit 1
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-workout "$workout_golden" "$img"; then
+    echo "qemu-smoke: guest /workout differs from $workout_golden (ADR-114 R2b byte compare)" >&2
+    exit 1
+fi
+# Fail-closed negatives: the compare must catch a one-byte corruption and a
+# missing trailer (incomplete output), or it proves nothing.
+work_bad=$(mktemp)
+cp -f "$workout_golden" "$work_bad"
+python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[0]^=1; open(p,"wb").write(b)' "$work_bad"
+if python3 "$ROOT/scripts/mkfat16.py" --check-workout "$work_bad" "$img" >/dev/null 2>&1; then
+    rm -f "$work_bad"
+    echo "qemu-smoke: corrupted golden workout was NOT caught (ADR-114 R2b compare is not fail-closed)" >&2
+    exit 1
+fi
+head -n -1 "$workout_golden" > "$work_bad"
+if python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import mkfat16; sys.exit(0 if mkfat16.workout_complete(open(sys.argv[2],"rb").read()) else 1)' "$ROOT/scripts" "$work_bad"; then
+    rm -f "$work_bad"
+    echo "qemu-smoke: /workout without a trailer counted as complete (ADR-114 R1 rule not enforced)" >&2
+    exit 1
+fi
+rm -f "$work_bad"
+echo "qemu-smoke: ADR-114 R2b work-libctos /workapp ok; /workout == golden ($(wc -c < "$workout_golden" | tr -d ' ') bytes); corrupted golden + no-trailer caught"
 # ADR-069: EL0 net_ping CNTPCT (prefix only — tick values vary under TCG).
 if grep -q "perf: net-ping missed" "$log"; then
     echo "qemu-smoke: net-ping probe missed (CNTPCT around EL0 net_ping did not advance)" >&2

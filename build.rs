@@ -9,6 +9,7 @@
 //! ADR-071: also publish `target/udp-libctos.elf` for FAT `/udpdemo`.
 //! ADR-075: also publish `target/mkdir-libctos.elf` for FAT `/mkdemo`.
 //! ADR-076: also publish `target/tcp-libctos.elf` for FAT `/tcpdemo`.
+//! ADR-114 R2b: also publish `target/work-libctos.elf` for FAT `/workapp`.
 //!
 //! ADR-097: `.rodata` must sit on the ELF-header page (0x80000000), not on
 //! the execute-only text page; the payload asserts check both.
@@ -36,6 +37,7 @@ fn main() {
     let udp_dir = manifest_dir.join("user/udp-libctos");
     let mkdir_dir = manifest_dir.join("user/mkdir-libctos");
     let tcp_dir = manifest_dir.join("user/tcp-libctos");
+    let work_dir = manifest_dir.join("user/work-libctos");
     let libctos_dir = manifest_dir.join("libctos");
 
     println!("cargo:rerun-if-changed={}", hello_dir.display());
@@ -46,6 +48,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", udp_dir.display());
     println!("cargo:rerun-if-changed={}", mkdir_dir.display());
     println!("cargo:rerun-if-changed={}", tcp_dir.display());
+    println!("cargo:rerun-if-changed={}", work_dir.display());
     println!("cargo:rerun-if-changed={}", libctos_dir.display());
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -274,6 +277,32 @@ fn main() {
     )
     .unwrap();
     println!("cargo:rustc-env=CTOS_TCP_LIBCTOS_ELF_LEN={}", tcp_elf.len());
+
+    // ADR-114 R2b: first target workload app (record processing, R1 spec).
+    // FAT `/workapp`; reads FAT `/workin`, writes FAT `/workout`.
+    let work_elf = build_user_rust(&manifest_dir, &work_dir, &out_dir, "work-libctos")
+        .unwrap_or_else(|e| panic!("libctos work-libctos payload: {e}"));
+    let (work_va, work_image) =
+        elf64_pt_load(&work_elf).unwrap_or_else(|e| panic!("work-libctos ELF: {e}"));
+    if work_va != EL0_PAGE {
+        panic!("work-libctos load VA {work_va:#x} != EL0_PAGE {EL0_PAGE:#x}");
+    }
+    if work_elf.is_empty() || work_elf.len() > 64 * 1024 {
+        panic!("work-libctos ELF {} bytes empty or > 64 KiB", work_elf.len());
+    }
+    assert_work_payload(&work_image, &elf64_ro_page(&work_elf).unwrap_or_else(|e| panic!("assert_work_payload ro page: {e}")));
+    fs::write(out_dir.join("work-libctos.elf"), &work_elf).unwrap();
+    fs::write(manifest_dir.join("target/work-libctos.elf"), &work_elf).unwrap();
+    fs::write(
+        out_dir.join("work_libctos_meta.rs"),
+        format!(
+            "pub const WORKAPP_LOAD_VA: u64 = {EL0_PAGE:#x};\n\
+             pub const WORKAPP_ELF_LEN: usize = {};\n",
+            work_elf.len()
+        ),
+    )
+    .unwrap();
+    println!("cargo:rustc-env=CTOS_WORK_LIBCTOS_ELF_LEN={}", work_elf.len());
 }
 
 fn build_user_rust(
@@ -697,5 +726,35 @@ fn assert_tcp_payload(image: &[u8], ro: &[u8]) {
     }
     if !in_rodata_only(image, ro, b"libctos: tcp-ok\n") {
         panic!("tcp-libctos missing libctos: tcp-ok");
+    }
+}
+
+fn assert_work_payload(image: &[u8], ro: &[u8]) {
+    let svc = |imm: u32| 0xD4000001u32 | (imm << 5);
+    let words: Vec<u32> = image
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for reserved in [0u32, 1, 2] {
+        if words.contains(&svc(reserved)) {
+            panic!("work-libctos encodes reserved SVC #{reserved} (ADR-013)");
+        }
+    }
+    // exit/uart/yield + fs_create/open/read/write/close + fs_unlink
+    for need in [16u32, 17, 18, 19, 20, 21, 22, 23, 29] {
+        if !words.contains(&svc(need)) {
+            panic!("work-libctos missing SVC #{need}");
+        }
+    }
+    for s in [
+        &b"libctos: work-hi\n"[..],
+        &b"work: ok records="[..],
+        &b"work: fail reason=io\n"[..],
+        &b"/workin"[..],
+        &b"/workout"[..],
+    ] {
+        if !in_rodata_only(image, ro, s) {
+            panic!("work-libctos missing rodata {:?}", core::str::from_utf8(s).unwrap_or("?"));
+        }
     }
 }

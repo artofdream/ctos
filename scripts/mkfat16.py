@@ -18,6 +18,15 @@ With --app7 (or CTOS_APP7_ELF / target/mkdir-libctos.elf) also writes
 8.3 MKDEMO = the seventh sample ELF (VFS /mkdemo, ADR-075).
 With --app8 (or CTOS_APP8_ELF / target/tcp-libctos.elf) also writes
 8.3 TCPDEMO = the eighth sample ELF (VFS /tcpdemo, ADR-076).
+With --app9 (or CTOS_APP9_ELF / target/work-libctos.elf) also writes
+8.3 WORKAPP = the ADR-114 R2b record app ELF (VFS /workapp), and with
+--workin (or CTOS_WORKIN / tests/fixtures/adr114/workin) 8.3 WORKIN = the
+R1 golden input (VFS /workin), byte for byte.
+
+After the guest run, --check-workout GOLDEN extracts 8.3 WORKOUT (VFS
+/workout, written by the EL0 app) and fails unless it is complete under
+the R1 rule (trailer ok= equals the result-line count) and equal to GOLDEN
+byte for byte (ADR-114 R2b).
 
 After a guest FAT write mile (ADR-050), --check-write looks for 8.3 FWR
 = b'fat-nw' left by the guest create+/write probe.
@@ -51,6 +60,10 @@ NETDEMO_NAME = b"NETDEMO " + b"   "
 UDPDEMO_NAME = b"UDPDEMO " + b"   "
 MKDEMO_NAME = b"MKDEMO  " + b"   "
 TCPDEMO_NAME = b"TCPDEMO " + b"   "
+WORKAPP_NAME = b"WORKAPP " + b"   "
+WORKIN_NAME = b"WORKIN  " + b"   "
+WORKOUT_NAME = b"WORKOUT " + b"   "
+WORKIN_MAX = 1024  # vfs::FILE_MAX
 FWR_NAME = b"FWR     " + b"   "
 FWR_BYTES = b"fat-nw"
 APP_MAX = 64 * 1024
@@ -174,6 +187,28 @@ def default_app8_path() -> str | None:
     return None
 
 
+def default_app9_path() -> str | None:
+    env = os.environ.get("CTOS_APP9_ELF")
+    if env:
+        return env
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cand = os.path.join(root, "target", "work-libctos.elf")
+    if os.path.isfile(cand):
+        return cand
+    return None
+
+
+def default_workin_path() -> str | None:
+    env = os.environ.get("CTOS_WORKIN")
+    if env:
+        return env
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cand = os.path.join(root, "tests", "fixtures", "adr114", "workin")
+    if os.path.isfile(cand):
+        return cand
+    return None
+
+
 def _write_fat_entry(fat: bytearray, cluster: int, value: int) -> None:
     off = cluster * 2
     fat[off : off + 2] = _u16(value)
@@ -201,7 +236,7 @@ def _put_data(img: bytearray, start_cluster: int, data: bytes) -> None:
     img[data_off : data_off + len(data)] = data
 
 
-def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None) -> bytearray:
+def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None) -> bytearray:
     clusters = cluster_count()
     if clusters < 4085 or clusters >= 65525:
         raise SystemExit(f"mkfat16: cluster count {clusters} is not FAT16")
@@ -373,6 +408,37 @@ def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = Non
         _write_chain(fat, next_cluster, nclus)
         _put_dirent(img, root, dir_index, TCPDEMO_NAME, next_cluster, len(app8))
         _put_data(img, next_cluster, app8)
+        next_cluster = last + 1
+        dir_index += 1
+
+    if app9 is not None:
+        if not app9:
+            raise SystemExit("mkfat16: --app9 is empty")
+        if len(app9) > APP_MAX:
+            raise SystemExit(f"mkfat16: app9 {len(app9)} bytes is > {APP_MAX}")
+        if app9[0:4] != b"\x7fELF":
+            raise SystemExit("mkfat16: --app9 is not an ELF")
+        nclus = clusters_for(len(app9))
+        last = next_cluster + nclus - 1
+        if last >= cluster_count() + 2:
+            raise SystemExit(f"mkfat16: app9 needs {nclus} clusters; volume too small")
+        _write_chain(fat, next_cluster, nclus)
+        _put_dirent(img, root, dir_index, WORKAPP_NAME, next_cluster, len(app9))
+        _put_data(img, next_cluster, app9)
+        next_cluster = last + 1
+        dir_index += 1
+
+    if workin is not None:
+        # ADR-114 R1 golden input, byte for byte (1..=FILE_MAX bytes).
+        if not workin or len(workin) > WORKIN_MAX:
+            raise SystemExit(f"mkfat16: workin {len(workin)} bytes not in 1..={WORKIN_MAX}")
+        nclus = clusters_for(len(workin))
+        last = next_cluster + nclus - 1
+        if last >= cluster_count() + 2:
+            raise SystemExit(f"mkfat16: workin needs {nclus} clusters; volume too small")
+        _write_chain(fat, next_cluster, nclus)
+        _put_dirent(img, root, dir_index, WORKIN_NAME, next_cluster, len(workin))
+        _put_data(img, next_cluster, workin)
 
     for i in range(NUM_FATS):
         off = (RESERVED + i * FAT_SZ) * BYTES_PER_SEC
@@ -437,7 +503,71 @@ def check_write(path: str) -> None:
     )
 
 
-def check(path: str, require_app: bool, require_app2: bool = False, require_app3: bool = False, require_app4: bool = False, require_app5: bool = False, require_app6: bool = False, require_app7: bool = False, require_app8: bool = False) -> None:
+def _read_chain(img: bytes, start: int, size: int) -> bytes:
+    """Follow FAT #1 from ``start`` and return ``size`` bytes (fail closed)."""
+    fat_off = RESERVED * BYTES_PER_SEC
+    out = bytearray()
+    cl = start
+    seen = set()
+    while len(out) < size:
+        if cl < 2 or cl >= cluster_count() + 2 or cl in seen:
+            raise SystemExit(f"mkfat16: bad cluster chain at {cl}")
+        seen.add(cl)
+        out += _cluster_data(img, cl, cluster_bytes())
+        nxt = int.from_bytes(img[fat_off + cl * 2 : fat_off + cl * 2 + 2], "little")
+        if len(out) >= size:
+            break
+        if nxt >= 0xFFF8:
+            raise SystemExit("mkfat16: cluster chain ends before file size")
+        cl = nxt
+    return bytes(out[:size])
+
+
+def workout_complete(data: bytes) -> bool:
+    """R1 completeness rule: ends with `ok=<n> rejected=<m>\\n` and n equals
+    the number of result lines before the trailer."""
+    if not data.endswith(b"\n"):
+        return False
+    lines = data[:-1].split(b"\n")
+    trailer = lines[-1]
+    if not trailer.startswith(b"ok=") or b" rejected=" not in trailer:
+        return False
+    ok_s, rej_s = trailer[3:].split(b" rejected=", 1)
+    for num in (ok_s, rej_s):
+        if not num.isdigit() or (len(num) > 1 and num[:1] == b"0"):
+            return False
+    return int(ok_s) == len(lines) - 1
+
+
+def check_workout(path: str, golden_path: str) -> None:
+    """Host-visible ADR-114 R2b check: guest /workout == golden, byte for byte."""
+    with open(path, "rb") as f:
+        img = f.read()
+    if len(img) != TOTAL_SEC * BYTES_PER_SEC:
+        raise SystemExit(f"mkfat16: bad size {len(img)}")
+    with open(golden_path, "rb") as f:
+        golden = f.read()
+    root = (first_data_sector() - (ROOT_ENTS * 32) // BYTES_PER_SEC) * BYTES_PER_SEC
+    ent = _find_dirent(img, root, WORKOUT_NAME)
+    if ent is None:
+        raise SystemExit("mkfat16: WORKOUT dirent missing (EL0 work app did not write /workout)")
+    size = int.from_bytes(ent[28:32], "little")
+    cluster = int.from_bytes(ent[26:28], "little")
+    if size == 0 or size > WORKIN_MAX:
+        raise SystemExit(f"mkfat16: WORKOUT size {size} not in 1..={WORKIN_MAX}")
+    data = _read_chain(img, cluster, size)
+    if not workout_complete(data):
+        raise SystemExit("mkfat16: WORKOUT is incomplete under the R1 trailer rule")
+    if data != golden:
+        diff = next((i for i in range(min(len(data), len(golden))) if data[i] != golden[i]), min(len(data), len(golden)))
+        raise SystemExit(
+            f"mkfat16: WORKOUT != {golden_path} (bytes {len(data)} vs {len(golden)}, first diff at offset {diff})"
+        )
+    trailer = data[:-1].rsplit(b"\n", 1)[-1].decode("ascii")
+    print(f"mkfat16: check-workout ok file=/workout bytes={size} trailer={trailer!r} golden={golden_path}")
+
+
+def check(path: str, require_app: bool, require_app2: bool = False, require_app3: bool = False, require_app4: bool = False, require_app5: bool = False, require_app6: bool = False, require_app7: bool = False, require_app8: bool = False, require_app9: bool = False) -> None:
     with open(path, "rb") as f:
         img = f.read()
     if len(img) != TOTAL_SEC * BYTES_PER_SEC:
@@ -557,6 +687,23 @@ def check(path: str, require_app: bool, require_app2: bool = False, require_app3
         if data[0:4] != b"ELF":
             raise SystemExit("mkfat16: TCPDEMO is not an ELF")
         extra += f" file=/tcpdemo bytes={size}"
+    workapp = _find_dirent(img, root, WORKAPP_NAME)
+    workin = _find_dirent(img, root, WORKIN_NAME)
+    if require_app9 and (workapp is None or workin is None):
+        raise SystemExit("mkfat16: WORKAPP or WORKIN dirent missing (--require-app9)")
+    if workapp is not None:
+        size = int.from_bytes(workapp[28:32], "little")
+        cluster = int.from_bytes(workapp[26:28], "little")
+        if size < 64 or size > APP_MAX:
+            raise SystemExit(f"mkfat16: WORKAPP size {size} is implausible")
+        if _cluster_data(img, cluster, 4) != b"\x7fELF":
+            raise SystemExit("mkfat16: WORKAPP is not an ELF")
+        extra += f" file=/workapp bytes={size}"
+    if workin is not None:
+        size = int.from_bytes(workin[28:32], "little")
+        if size == 0 or size > WORKIN_MAX:
+            raise SystemExit(f"mkfat16: WORKIN size {size} not in 1..={WORKIN_MAX}")
+        extra += f" file=/workin bytes={size}"
     print(
         f"mkfat16: check ok file=/probe bytes={PROBE_BYTES.decode()}{extra} "
         f"sectors={TOTAL_SEC} clusters={cluster_count()}"
@@ -652,6 +799,26 @@ def main() -> int:
         help="with --check, require FAT /mkdemo ELF",
     )
     p.add_argument(
+        "--app9",
+        metavar="ELF",
+        help="ADR-114 R2b record app ELF as FAT /workapp. Default: CTOS_APP9_ELF or target/work-libctos.elf",
+    )
+    p.add_argument(
+        "--workin",
+        metavar="FILE",
+        help="ADR-114 R1 golden input as FAT /workin. Default: CTOS_WORKIN or tests/fixtures/adr114/workin",
+    )
+    p.add_argument(
+        "--require-app9",
+        action="store_true",
+        help="with --check, require FAT /workapp ELF and FAT /workin",
+    )
+    p.add_argument(
+        "--check-workout",
+        metavar="GOLDEN",
+        help="after a guest run: FAT /workout must be complete and equal GOLDEN byte for byte (ADR-114 R2b)",
+    )
+    p.add_argument(
         "--require-app8",
         action="store_true",
         help="with --check, require FAT /tcpdemo ELF",
@@ -665,6 +832,9 @@ def main() -> int:
     if args.check_write:
         check_write(args.image)
         return 0
+    if args.check_workout:
+        check_workout(args.image, args.check_workout)
+        return 0
     if args.check:
         check(
             args.image,
@@ -676,6 +846,7 @@ def main() -> int:
             require_app6=args.require_app6,
             require_app7=args.require_app7,
             require_app8=args.require_app8,
+            require_app9=args.require_app9,
         )
         return 0
 
@@ -687,6 +858,8 @@ def main() -> int:
     app6_bytes = None
     app7_bytes = None
     app8_bytes = None
+    app9_bytes = None
+    workin_bytes = None
     if not args.no_app:
         app_path = args.app or default_app_path()
         if app_path is None:
@@ -760,9 +933,24 @@ def main() -> int:
                 raise SystemExit(f"mkfat16: app8 ELF not found: {app8_path}")
             with open(app8_path, "rb") as f:
                 app8_bytes = f.read()
+        app9_path = args.app9 or default_app9_path()
+        if app9_path is None:
+            if args.app9:
+                raise SystemExit("mkfat16: --app9 path missing")
+        else:
+            if not os.path.isfile(app9_path):
+                raise SystemExit(f"mkfat16: app9 ELF not found: {app9_path}")
+            with open(app9_path, "rb") as f:
+                app9_bytes = f.read()
+        workin_path = args.workin or default_workin_path()
+        if workin_path is not None:
+            if not os.path.isfile(workin_path):
+                raise SystemExit(f"mkfat16: workin not found: {workin_path}")
+            with open(workin_path, "rb") as f:
+                workin_bytes = f.read()
 
     os.makedirs(os.path.dirname(os.path.abspath(args.image)) or ".", exist_ok=True)
-    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes)
+    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes)
     with open(args.image, "wb") as f:
         f.write(img)
     extra = ""
@@ -782,6 +970,10 @@ def main() -> int:
         extra += f" file=/mkdemo bytes={len(app7_bytes)}"
     if app8_bytes is not None:
         extra += f" file=/tcpdemo bytes={len(app8_bytes)}"
+    if app9_bytes is not None:
+        extra += f" file=/workapp bytes={len(app9_bytes)}"
+    if workin_bytes is not None:
+        extra += f" file=/workin bytes={len(workin_bytes)}"
     print(
         f"mkfat16: wrote {args.image} bytes={len(img)} "
         f"file=/probe payload={PROBE_BYTES.decode()}{extra} "
