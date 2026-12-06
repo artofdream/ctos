@@ -146,6 +146,7 @@
   - [ADR-114 R1 spec: record format, golden files, reject rules (no measurement)](03-adr/ADR-114-r1-record-spec.md)
   - [ADR-114 R2a: EL0 fs_unlink (SYS 29) (Proposed; no claim change)](03-adr/ADR-114-r2a-el0-fs-unlink.md)
   - [ADR-114 R2b: record-processing app work-libctos on FAT /workapp (Proposed; no claim change)](03-adr/ADR-114-r2b-work-app.md)
+  - [ADR-114 R2c: run timing ticks= on the work: ok marker (Proposed; no claim change)](03-adr/ADR-114-r2c-ticks.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap

@@ -28,9 +28,11 @@
 # ADR-077: nested FAT mkdir `/fdir/nest` + empty rmdir (`fat: nested` / `fat: rmdir`).
 # ADR-076: EL0 `net_tcp_echo` (28) + FAT `/tcpdemo` (`libctos: tcp-ok` / `tcpdemo: ok`).
 # ADR-114 R2a: EL0 `fs_unlink` (29) via FAT `/fatdemo` (`libctos: fat-unlink`); sys-ptr sweep 8.
-# ADR-114 R2b: record app FAT `/workapp` reads FAT `/workin` (R1 golden), writes `/workout`
-# (`work: ok records=33 rejected=22` / `workapp: ok`); host compares /workout byte for byte
-# with tests/fixtures/adr114/workout, and a corrupted golden must be caught.
+# ADR-114 R2b: record app FAT `/workapp` reads FAT `/workin` (R1 golden), writes `/workout`.
+# ADR-114 R2c: success marker is `work: ok records=33 rejected=22 ticks=<n>` (`ticks` is a
+# CNTPCT_EL0 count, must be present and >0; value varies under TCG). Host compares
+# /workout byte for byte with tests/fixtures/adr114/workout; a corrupted golden and a
+# no-trailer copy must be caught.
 # ADR-098: PAN held while handling EL0 exceptions (`pan: ok held …`; leak build must be caught).
 # ADR-093: public-identifier guard runs first (scripts/check-public-ids.sh).
 # ADR-096: task-to-task EL0 isolation (`t2t: ok`; leak build must be caught).
@@ -1404,8 +1406,8 @@ if ! grep -q "tcpdemo: ok" "$log"; then
     exit 1
 fi
 echo "qemu-smoke: ADR-076 tcp-libctos /tcpdemo strings present"
-# ADR-114 R2b: first target workload app (R1 record spec). Markers, then a
-# byte-for-byte host compare of the guest-written /workout.
+# ADR-114 R2b + R2c: first target workload app (R1 record spec + CNTPCT ticks).
+# Markers, then a byte-for-byte host compare of the guest-written /workout.
 if grep -q "workapp: probe missed" "$log"; then
     echo "qemu-smoke: workapp probe missed (FAT /workapp run did not pass: wrong marker, nonzero exit, or load fail)" >&2
     exit 1
@@ -1420,9 +1422,13 @@ for need in "workapp: fat" "libctos: work-hi" "workapp: mapped" "workapp: ok"; d
         exit 1
     fi
 done
-work_want=$(tail -n 1 "$workout_golden" | sed 's/^ok=\([0-9]*\) rejected=\([0-9]*\)$/work: ok records=\1 rejected=\2/')
-if ! grep -q "^$work_want[[:space:]]*$" "$log"; then
-    echo "qemu-smoke: missing exact '$work_want' on serial (ADR-114 R2b marker, qemu exit $qemu_ec)" >&2
+work_prefix=$(tail -n 1 "$workout_golden" | sed 's/^ok=\([0-9]*\) rejected=\([0-9]*\)$/work: ok records=\1 rejected=\2 ticks=/')
+if ! grep -E -q "^${work_prefix}[1-9][0-9]*[[:space:]]*$" "$log"; then
+    echo "qemu-smoke: missing '$work_prefix<n>' with n>0 on serial (ADR-114 R2c ticks, qemu exit $qemu_ec)" >&2
+    exit 1
+fi
+if grep -E -q '^work: ok .*(faster|slower|percent|%)' "$log"; then
+    echo "qemu-smoke: work: ok must not claim faster/slower/percent" >&2
     exit 1
 fi
 if ! python3 "$ROOT/scripts/mkfat16.py" --check-workout "$workout_golden" "$img"; then
@@ -1446,7 +1452,7 @@ if python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import mkfat16; s
     exit 1
 fi
 rm -f "$work_bad"
-echo "qemu-smoke: ADR-114 R2b work-libctos /workapp ok; /workout == golden ($(wc -c < "$workout_golden" | tr -d ' ') bytes); corrupted golden + no-trailer caught"
+echo "qemu-smoke: ADR-114 R2c work-libctos /workapp ok; /workout == golden ($(wc -c < "$workout_golden" | tr -d ' ') bytes); ticks>0 present; corrupted golden + no-trailer caught"
 # ADR-069: EL0 net_ping CNTPCT (prefix only — tick values vary under TCG).
 if grep -q "perf: net-ping missed" "$log"; then
     echo "qemu-smoke: net-ping probe missed (CNTPCT around EL0 net_ping did not advance)" >&2

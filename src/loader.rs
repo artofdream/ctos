@@ -587,6 +587,17 @@ pub(crate) fn run_image(elf: &[u8]) -> bool {
 /// Same as [`run_image`], but accept a specific last `uart_write` length.
 /// ADR-059 `fs-libctos` ends with `libctos: fs-ok\n` (15 bytes).
 pub(crate) fn run_image_expecting(elf: &[u8], last_uart_len: u64) -> bool {
+    run_image_expecting_uart_range(elf, last_uart_len, last_uart_len)
+}
+
+/// Like `run_image_expecting`, but the last `uart_write` length may fall
+/// in `min_uart_len..=max_uart_len` (ADR-114 R2c: `ticks=<n>` has a
+/// variable digit count).
+pub(crate) fn run_image_expecting_uart_range(
+    elf: &[u8],
+    min_uart_len: u64,
+    max_uart_len: u64,
+) -> bool {
     if el0::is_active() || !paging::user_map_ready() {
         return false;
     }
@@ -611,10 +622,12 @@ pub(crate) fn run_image_expecting(elf: &[u8], last_uart_len: u64) -> bool {
         el0::clear_active();
         return false;
     }
+    let n = syscall::last_uart_write();
     syscall::yield_seen()
         && syscall::uart_seen()
         && syscall::exit_seen()
-        && syscall::last_uart_write() == last_uart_len
+        && n >= min_uart_len
+        && n <= max_uart_len
         && syscall::last_exit_status() == 0
         && syscall::yield_count() >= 1
 }

@@ -107,8 +107,29 @@ fn interval() -> u64 {
     INTERVAL.load(Ordering::Relaxed)
 }
 
+/// CNTKCTL_EL1.EL0PCTEN: when set, EL0 may read `CNTPCT_EL0` and `CNTFRQ_EL0`.
+const CNTKCTL_EL0PCTEN: u64 = 1 << 0;
+
+/// Allow EL0 to read `CNTPCT_EL0` (ADR-114 R2c). Does not enable EL0
+/// access to the physical *timer* registers (`EL0PTEN` stays clear).
+pub fn enable_el0_cntpct() {
+    unsafe {
+        let mut v: u64;
+        core::arch::asm!("mrs {v}, cntkctl_el1", v = out(reg) v);
+        v |= CNTKCTL_EL0PCTEN;
+        core::arch::asm!(
+            "msr cntkctl_el1, {v}",
+            "isb",
+            v = in(reg) v,
+        );
+    }
+}
+
 /// Program CNTP and enable its PPI. Leaves DAIF.I masked.
+/// Also sets `CNTKCTL_EL1.EL0PCTEN` so an EL0 app can sample CNTPCT
+/// (ADR-114 R2c). Not a time syscall.
 pub fn init() {
+    enable_el0_cntpct();
     let freq = cntfrq();
     let iv = if freq == 0 {
         INTERVAL_MIN
