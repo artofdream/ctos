@@ -5,16 +5,20 @@
 //! (docs/03-adr/ADR-114-r1-record-spec.md): it deletes a stale `/workout`
 //! (`fs_unlink`, R2a), reads FAT `/workin`, and writes FAT `/workout`. The
 //! host smoke compares `/workout` byte for byte against
-//! `tests/fixtures/adr114/workout`. This slot only proves the trip ran and
-//! the app exited 0 with the golden-run marker length. Not measured (no
-//! `ticks=`), not a restart path, not a soak. A virtual SError keeps the
-//! existing fail-closed path (ADR-053 / ADR-112).
+//! `tests/fixtures/adr114/workout`. ADR-114 R2c: the app's success marker
+//! is `work: ok records=33 rejected=22 ticks=<n>` (`ticks` is a CNTPCT_EL0
+//! count over `run()`, variable digit width). This slot proves the trip
+//! ran, the app exited 0, and the last UART length is in the golden-marker
+//! range. Coarse QEMU TCG timing, not a benchmark, not a restart path,
+//! not a soak. A virtual SError keeps the existing fail-closed path
+//! (ADR-053 / ADR-112).
 
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fat;
+use crate::timer;
 use crate::loader;
 use crate::paging;
 use crate::uart;
@@ -28,9 +32,13 @@ const SLOT_PATH: &str = "/workapp";
 const IN_PATH: &str = "/workin";
 const SLOT_MAX: usize = 64 * 1024;
 /// Last `uart_write` from `user/work-libctos` on the golden input is
-/// `work: ok records=33 rejected=22\n` (32 bytes). Any other count, or a
-/// `work: fail` marker, has another length and fails this slot closed.
-const WORKAPP_UART_LEN: u64 = 32;
+/// `work: ok records=33 rejected=22 ticks=<n>\n`. `n` is a decimal
+/// CNTPCT delta with no leading zeros, so the length varies.
+/// `work: ok records=33 rejected=22 ticks=1\n` is 40 bytes;
+/// `ticks=` plus a 20-digit u64 is 59 bytes. A `work: fail` marker
+/// is shorter and fails this slot closed.
+const WORKAPP_UART_MIN: u64 = 40;
+const WORKAPP_UART_MAX: u64 = 59;
 
 static FAT_OK: AtomicBool = AtomicBool::new(false);
 static LOAD_OK: AtomicBool = AtomicBool::new(false);
@@ -63,7 +71,10 @@ pub fn observe_probe() -> bool {
     let mut w = uart::raw();
     let _ = writeln!(w, "workapp: fat bytes={}", bytes.len());
     FAT_OK.store(true, Ordering::SeqCst);
-    if !loader::run_image_expecting(&bytes, WORKAPP_UART_LEN) {
+    // EL0PCTEN is also set in timer::init; set it here so a test that
+    // calls observe_probe without going through boot still works.
+    timer::enable_el0_cntpct();
+    if !loader::run_image_expecting_uart_range(&bytes, WORKAPP_UART_MIN, WORKAPP_UART_MAX) {
         return false;
     }
     let _ = writeln!(w, "workapp: mapped segs={} entry={:#x}", img.nseg, img.entry);

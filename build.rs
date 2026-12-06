@@ -749,6 +749,7 @@ fn assert_work_payload(image: &[u8], ro: &[u8]) {
     for s in [
         &b"libctos: work-hi\n"[..],
         &b"work: ok records="[..],
+        &b" ticks="[..],
         &b"work: fail reason=io\n"[..],
         &b"/workin"[..],
         &b"/workout"[..],
