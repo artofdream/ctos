@@ -7,11 +7,14 @@
 //! `ok=<n> rejected=<n>` trailer to FAT `/workout`. A stale `/workout` is
 //! deleted first with `fs_unlink` (ADR-114 R2a). Whole-run failures print
 //! `work: fail reason=<token>` and exit 1; success prints
-//! `work: ok records=<ok> rejected=<rejected>` and exits 0.
+//! `work: ok records=<ok> rejected=<rejected> ticks=<t>` and exits 0
+//! (ADR-114 R2c). `ticks=<t>` is the CNTPCT_EL0 count over `run()`
+//! (unlink + both passes + closes). Coarse QEMU TCG timing, not a
+//! benchmark; no pass/fail threshold here.
 //!
 //! No heap, no statics: one 64-byte read buffer, one 64-byte write buffer,
 //! one 20-byte line buffer and two counters, all on the EL0 stack.
-//! Not measured here (no `ticks=`; timing is a later R2 slice). Not POSIX.
+//! Not POSIX.
 //! A virtual SError taken during a run is not handled here: it keeps the
 //! existing kernel fail-closed path (ADR-053 / ADR-112).
 //! CRT `_start` lives in `libctos/src/crt0.S`.
@@ -142,6 +145,17 @@ impl Out {
 
 fn is_digit(c: u8) -> bool {
     c.is_ascii_digit()
+}
+
+/// Physical generic-timer count. Same register the kernel uses for
+/// ADR-046 / `timer::cntpct`. Needs `CNTKCTL_EL1.EL0PCTEN` (set at
+/// `timer::init`). Not CNTVCT. Not a syscall.
+fn cntpct() -> u64 {
+    let t: u64;
+    unsafe {
+        core::arch::asm!("mrs {t}, cntpct_el0", t = out(reg) t);
+    }
+    t
 }
 
 /// R1 record grammar. Returns the id bytes and the parsed value, or `None`
@@ -299,7 +313,8 @@ fn process(fin: u64, out: &mut Out, want_len: usize) -> Result<(u64, u64), Fail>
     Ok((ok, rejected))
 }
 
-fn run() -> Result<(u64, u64), Fail> {
+fn run() -> Result<(u64, u64, u64), Fail> {
+    let t0 = cntpct();
     // ADR-114 R2a: clear a stale /workout so a rerun never reads an old one.
     let u = fs_unlink(OUT_PATH);
     if u != FS_UNLINK_OK && u != FS_UNLINK_MISSING {
@@ -323,7 +338,8 @@ fn run() -> Result<(u64, u64), Fail> {
     if c_in != 0 || c_out != 0 {
         return Err(Fail::Io);
     }
-    Ok(counts)
+    let ticks = cntpct().wrapping_sub(t0);
+    Ok((counts.0, counts.1, ticks))
 }
 
 #[no_mangle]
@@ -332,7 +348,7 @@ pub extern "C" fn main() -> u64 {
     yield_now();
 
     match run() {
-        Ok((ok, rejected)) => {
+        Ok((ok, rejected, ticks)) => {
             let mut m = [0u8; IO_MAX];
             let mut len = 0usize;
             let mut push = |bytes: &[u8]| {
@@ -346,6 +362,8 @@ pub extern "C" fn main() -> u64 {
             push(dec(ok, &mut tmp));
             push(b" rejected=");
             push(dec(rejected, &mut tmp));
+            push(b" ticks=");
+            push(dec(ticks, &mut tmp));
             push(b"\n");
             let _ = uart_write(&m[..len]);
             0
