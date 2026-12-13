@@ -155,6 +155,24 @@ static FS_SYNC_LAST: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64
 /// ADR-094: `x0` returned by the last public syscall other than `SYS_EXIT`.
 static LAST_SVC_RET: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(u64::MAX));
 
+/// ADR-114 R3 (test builds): bytes of the last EL0 `uart_write`, so a test
+/// can match the app's final marker exactly, not only its length.
+#[cfg(test)]
+static UART_LAST_BYTES: spin::Mutex<([u8; UART_WRITE_MAX as usize], usize)> =
+    spin::Mutex::new(([0; UART_WRITE_MAX as usize], 0));
+
+#[cfg(test)]
+pub(crate) fn last_uart_bytes(out: &mut [u8; UART_WRITE_MAX as usize]) -> usize {
+    let l = UART_LAST_BYTES.lock();
+    out.copy_from_slice(&l.0);
+    l.1
+}
+
+#[cfg(test)]
+pub(crate) fn clear_last_uart_bytes() {
+    UART_LAST_BYTES.lock().1 = 0;
+}
+
 /// What the lower-EL handler should do after a public ABI call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SvcAction {
@@ -385,6 +403,12 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
                 Some(n) => {
                     uart::write_bytes_raw(&buf[..n]);
                     UART_LAST.store(n as u64, Ordering::SeqCst);
+                    #[cfg(test)]
+                    {
+                        let mut l = UART_LAST_BYTES.lock();
+                        l.0[..n].copy_from_slice(&buf[..n]);
+                        l.1 = n;
+                    }
                     UART_OK.store(true, Ordering::SeqCst);
                     ctx.x[0] = n as u64;
                     let mut w = uart::raw();

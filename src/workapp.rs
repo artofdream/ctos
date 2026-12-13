@@ -43,7 +43,7 @@ const WORKAPP_UART_MAX: u64 = 59;
 static FAT_OK: AtomicBool = AtomicBool::new(false);
 static LOAD_OK: AtomicBool = AtomicBool::new(false);
 
-fn read_slot() -> Option<Vec<u8>> {
+pub(crate) fn read_slot() -> Option<Vec<u8>> {
     let out = fat::read_file(SLOT_PATH, SLOT_MAX)?;
     if out.len() != WORKAPP_ELF_LEN || out[0] != 0x7f || &out[1..4] != b"ELF" {
         return None;
