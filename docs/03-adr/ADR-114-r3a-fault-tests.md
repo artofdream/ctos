@@ -1,11 +1,20 @@
 # ADR-114 R3a — First fail-closed fault tests for the record app path
 
-- Status: **Proposed.** No claim changes. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted.** No claim changes. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-13 (CET)
-- Base: main `6d926a77` (after [#187](https://github.com/artofdream/ctos/pull/187); R2a–R2d Verified).
-- Asked by: the user, 2026-12-13 16:19 CET ("R3 go").
 - Machine: on-prem amd64 throwaway clone, QEMU TCG. No cloud, no CloudAgent.
+- Base: main `6d926a77` (after [#187](https://github.com/artofdream/ctos/pull/187); R2a–R2d Verified).
 - Related: [ADR-114](ADR-114-first-target-workload-record-processing.md) R3 criteria 1 and 4, [R1](ADR-114-r1-record-spec.md), [R2d](ADR-114-r2d-rename-sync.md).
+- Asked by: the user, 2026-12-13 16:19 CET ("R3 go").
+- Accepted: **2026-12-13 17:38 CET**, by the user, who explicitly approved all three spec choices below ("1: yes, 2: yes, 3: yes"). [#188](https://github.com/artofdream/ctos/pull/188) was merged by the user on 2026-12-13 at 17:37 CET as `3ea5b296`. The parent [ADR-114](ADR-114-first-target-workload-record-processing.md) page stays **Proposed**; this page records the user's acceptance of R3a only.
+
+## Accepted spec choices (user, 2026-12-13 17:38 CET)
+
+1. **A stop after the rename has made the new `/workout` visible (while old clusters are freed) still counts as fail closed:** it reports `work: fail reason=io` and exit 1, with `/workout` the complete new result.
+2. **A missing `/workin` keeps the previous `/workout`.**
+3. **The fault model is a stop after whole 512-byte writes only;** torn sectors and reordered writes are not modelled.
+
+Acceptance does not change the caveats on this page: QEMU only, not real hardware; the FAT16 rename is **not crash-atomic**; the `fs_sync` flush is **not power-loss proof**; a **virtual SError** during a run is not injected here and keeps the existing fail-closed path. ctos is a research / teaching kernel, not a "secure OS". The deferred slices below stay open.
 
 ## Question
 
@@ -30,7 +39,7 @@ Broken-build control (local, not in CI): with the flush fault hook removed, `car
 
 On the first local run every stop point was fail closed: 26 of 26 stops, 24 kept the old `/workout`, 2 left the complete new one (stops after the dirent switch inside the rename, while the old chain was being freed: the app still reported `work: fail reason=io` and exit 1, which is fail closed). **No bug was found** in this slice, so no fix and no new regression beyond these tests. The tests themselves stay as the permanent regression ratchet.
 
-## Spec choices for the user
+## Spec choices (as proposed; accepted by the user, 2026-12-13 17:38 CET)
 
 1. A stop **after** the new `/workout` is visible (old chain not yet freed) still reports `work: fail reason=io` and exit 1 while `/workout` is the complete new result. This slice accepts that as fail closed (no `work: ok` on a fault, no half-written file). Alternative: treat it as success. Not done.
 2. A missing `/workin` keeps the previous `/workout` (R2d rule) rather than clearing it.
