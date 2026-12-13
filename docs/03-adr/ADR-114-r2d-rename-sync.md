@@ -1,10 +1,19 @@
 # ADR-114 R2d — Replace and durability point: EL0 `fs_rename` (SYS 30) and `fs_sync` (SYS 31)
 
-- Status: **Proposed.** Fourth R2 slice of [ADR-114](ADR-114-first-target-workload-record-processing.md). It adds two EL0 syscalls, a virtio-blk flush, and changes how the record app writes its result. It changes no claim: the ADR-114 row and the R1 row stay **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted.** Fourth R2 slice of [ADR-114](ADR-114-first-target-workload-record-processing.md). It adds two EL0 syscalls, a virtio-blk flush, and changes how the record app writes its result. It changes no claim: the ADR-114 row and the R1 row stay **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-13 (CET)
 - Base: main `725261e6` (after [#185](https://github.com/artofdream/ctos/pull/185), R2c ticks).
 - Machine: on-prem amd64 host, throwaway clone. Local `./scripts/qemu-smoke.sh` (TCG). No cloud, no CloudAgent, no `kvm-recheck` dispatch.
 - Asked by: relayed brief, 2026-12-13 ("next R2 slice: rename and a durability point"), under the standing go for the R2 slices as relayed.
+- Accepted: **2026-12-13 15:27 CET**, by the user, who explicitly agreed and approved three spec choices (below). [#186](https://github.com/artofdream/ctos/pull/186) was merged by the user on 2026-12-13 at 15:26 CET as `7e5cba87`. Earlier R2 slice pages stay **Proposed**; this page records the user's acceptance of R2d only.
+
+## Accepted spec choices (user, 2026-12-13 15:27 CET)
+
+1. **Temp name `/worktmp`.** The path grammar allows no `.`, so `/workout.tmp` is not a legal name.
+2. **A rename replaces an existing `/workout`.** The app never deletes the last good result first.
+3. **A failed run keeps the previous complete `/workout`.** The failure shows as `work: fail reason=…` and exit code 1, not as a missing file.
+
+Acceptance does not change the caveats on this page: the FAT16 rename is **not crash-atomic**, and the `fs_sync` flush is **not power-loss proof**. No interrupted-write test exists yet (R3).
 
 ctos stays a research / teaching kernel: not production, not a "secure OS", not POSIX. Passing on QEMU says nothing about real disks or real power loss.
 
@@ -56,7 +65,7 @@ So: rename never exposes a half-new target and never needs the app to delete the
 
 `work-libctos` now runs: `fs_unlink("/worktmp")` (Ok or Missing; a stale one is never reused) → size `/workin` → `fs_create("/worktmp")` → stream the result into it → `fs_sync(fd)` → close both → `fs_rename("/worktmp", "/workout")`. `/workout` is never opened for writing. On any failure before the rename the app removes `/worktmp` and leaves the **previous `/workout` untouched**. The marker, `ticks=` and exit status are unchanged; `ticks=` now also covers the sync and the rename.
 
-### Choices made against the R1 / ADR-114 text (for sponsor review)
+### Choices made against the R1 / ADR-114 text (temp name, replace and failed run accepted by the user on 2026-12-13; the others stand as written)
 
 | Point | The text says | R2d does | Why |
 | --- | --- | --- | --- |
