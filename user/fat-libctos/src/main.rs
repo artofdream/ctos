@@ -8,6 +8,10 @@
 //! 3. Deletes `/egrow` with libctos `fs_unlink` (SVC 29, ADR-114 R2a): the
 //!    delete succeeds, a re-open fails, a second delete says Missing, and a
 //!    bad path says BadPath.
+//! 4. ADR-114 R2d: `fs_rename` (SVC 30) and `fs_sync` (SVC 31). A file written,
+//!    synced and renamed shows its bytes under the new name only; a rename
+//!    onto an existing file replaces it; missing source, bad paths, a rename
+//!    onto itself and a sync of a bad / closed fd are all refused.
 //!
 //! Thin VFS routes `/` → FAT16 (ADR-058). Deeper than `fs-libctos` (`/memdemo`
 //! memfs only).
@@ -22,8 +26,9 @@
 
 use core::arch::global_asm;
 use libctos::{
-    exit, fs_close, fs_create, fs_open, fs_read, fs_unlink, fs_write, uart_write, yield_now,
-    FS_UNLINK_BAD_PATH, FS_UNLINK_MISSING, FS_UNLINK_OK,
+    exit, fs_close, fs_create, fs_open, fs_read, fs_rename, fs_sync, fs_unlink, fs_write,
+    uart_write, yield_now, FS_RENAME_BAD_PATH, FS_RENAME_MISSING, FS_RENAME_OK, FS_SYNC_ERR,
+    FS_SYNC_OK, FS_UNLINK_BAD_PATH, FS_UNLINK_MISSING, FS_UNLINK_OK,
 };
 
 global_asm!(include_str!("../../../libctos/src/crt0.S"));
@@ -37,6 +42,10 @@ const GROW_PATH: &[u8] = b"/egrow";
 
 /// Not thin-VFS grammar (no leading `/`). Passed to the SVC only.
 const BAD_PATH: &[u8] = b"egrow";
+
+/// ADR-114 R2d rename source / target (flat 8.3 names, no dot).
+const REN_OLD: &[u8] = b"/renold";
+const REN_NEW: &[u8] = b"/rennew";
 
 /// Must exceed one FAT cluster (512 bytes with mkfat16 spc=1).
 const GROW_TOTAL: usize = 600;
@@ -149,6 +158,94 @@ fn prove_unlink() -> bool {
     fs_unlink(BAD_PATH) == FS_UNLINK_BAD_PATH
 }
 
+/// Four payload bytes, compared as immediates (EL0 never loads rodata).
+#[inline(always)]
+fn is4(buf: &[u8], a: u8, b: u8, c: u8, d: u8) -> bool {
+    buf.len() >= 4 && buf[0] == a && buf[1] == b && buf[2] == c && buf[3] == d
+}
+
+/// Create `path`, write `bytes` (4), `fs_sync` it, close it. All must succeed.
+#[inline(never)]
+fn make_synced(path: &[u8], bytes: &[u8]) -> bool {
+    let fd = fs_create(path);
+    if fd == 0 {
+        return false;
+    }
+    let w = fs_write(fd, bytes);
+    let s = fs_sync(fd);
+    let c = fs_close(fd);
+    w == bytes.len() as u64 && s == FS_SYNC_OK && c == 0
+}
+
+/// Open `path` and require exactly the four bytes `a b c d`.
+#[inline(never)]
+fn has4(path: &[u8], a: u8, b: u8, c: u8, d: u8) -> bool {
+    let fd = fs_open(path);
+    if fd == 0 {
+        return false;
+    }
+    let mut buf = [0u8; 8];
+    let n = fs_read(fd, &mut buf);
+    let _ = fs_close(fd);
+    n == 4 && is4(&buf, a, b, c, d)
+}
+
+/// ADR-114 R2d: write + sync + rename, replace, and the negatives.
+#[inline(never)]
+fn prove_rename() -> bool {
+    // Plain rename: "ren1" moves from /renold to /rennew; /renold is gone.
+    if !make_synced(REN_OLD, b"ren1") {
+        return false;
+    }
+    if fs_rename(REN_OLD, REN_NEW) != FS_RENAME_OK {
+        return false;
+    }
+    let gone = fs_open(REN_OLD);
+    if gone != 0 {
+        let _ = fs_close(gone);
+        return false;
+    }
+    if !has4(REN_NEW, b'r', b'e', b'n', b'1') {
+        return false;
+    }
+    // Replace: a new /renold ("ren2") renamed onto the existing /rennew.
+    if !make_synced(REN_OLD, b"ren2") {
+        return false;
+    }
+    if fs_rename(REN_OLD, REN_NEW) != FS_RENAME_OK {
+        return false;
+    }
+    if !has4(REN_NEW, b'r', b'e', b'n', b'2') {
+        return false;
+    }
+    // Negatives. Source is gone now: Missing. Grammar-less paths: BadPath.
+    if fs_rename(REN_OLD, REN_NEW) != FS_RENAME_MISSING {
+        return false;
+    }
+    if fs_rename(BAD_PATH, REN_NEW) != FS_RENAME_BAD_PATH {
+        return false;
+    }
+    if fs_rename(REN_NEW, BAD_PATH) != FS_RENAME_BAD_PATH {
+        return false;
+    }
+    if fs_rename(REN_NEW, REN_NEW) != FS_RENAME_BAD_PATH {
+        return false;
+    }
+    // Refused renames changed nothing.
+    if !has4(REN_NEW, b'r', b'e', b'n', b'2') {
+        return false;
+    }
+    // fs_sync of fd 0 and of a closed fd fail closed.
+    if fs_sync(0) != FS_SYNC_ERR {
+        return false;
+    }
+    let fd = fs_open(REN_NEW);
+    if fd == 0 || fs_close(fd) != 0 || fs_sync(fd) != FS_SYNC_ERR {
+        return false;
+    }
+    fs_unlink(REN_NEW) == FS_UNLINK_OK
+}
+
 #[no_mangle]
 pub extern "C" fn main() -> u64 {
     let _ = uart_write(b"libctos: fat-hi\n");
@@ -179,6 +276,12 @@ pub extern "C" fn main() -> u64 {
         return 1;
     }
     let _ = uart_write(b"libctos: fat-unlink\n");
+
+    if !prove_rename() {
+        let _ = uart_write(b"libctos: fat-fail\n");
+        return 1;
+    }
+    let _ = uart_write(b"libctos: fat-rename\n");
 
     let _ = uart_write(b"libctos: fat-ok\n");
     0

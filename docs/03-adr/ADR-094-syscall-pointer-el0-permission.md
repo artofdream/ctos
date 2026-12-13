@@ -64,6 +64,8 @@ That is a confused-deputy path around the page-table boundary. So ADR-091 revisi
 
 > **Later (2026-12-03, [ADR-114 R2a](ADR-114-r2a-el0-fs-unlink.md)):** `fs_unlink` 29 takes a user pointer, so it joins the sweep as `el0: sys-ptr denied sys=fs_unlink nr=29 read kernel-stub` and the summary becomes `el0: sys-ptr sweep syscalls=8 denied=8` (16 required lines). The table above is the sweep as accepted on 2026-09-27.
 
+> **Later (2026-12-13, [ADR-114 R2d](ADR-114-r2d-rename-sync.md)):** `fs_rename` 30 takes **two** user pointers, so the sweep gets two cases for it, `el0: sys-ptr denied sys=fs_rename nr=30 read kernel-stub` (old pointer) and `el0: sys-ptr denied sys=fs_rename_new nr=30 read kernel-stub` (new pointer, the old one a valid EL0 data path), and the summary becomes `el0: sys-ptr sweep syscalls=9 denied=9` (18 required lines). `syscalls=` counts syscalls, not arguments; a syscall is denied only if every one of its cases was refused. `fs_sync` 31 takes no pointer and is not in the sweep. The tables above are the sweep as accepted on 2026-09-27.
+
 - **Fail-closed:** the smoke requires all 15 lines. It rejects `el0: sys-ptr leaked`, `el0: sys-ptr bad`, `el0: sys-ptr skip` and `el0: sys-ptr probe missed`.
 - **Leak-probe build:** the `sysptr-leak-probe` feature (built together with `reach-leak-probe,write-leak-probe` into `target/el0-leak-probe`) makes the permission check always pass, keeping only the old guards. That kernel must print:
   - `el0: sys-ptr leaked kernel-stub n=8`: 8 bytes of the stub page go to the UART

@@ -28,6 +28,10 @@
 # ADR-077: nested FAT mkdir `/fdir/nest` + empty rmdir (`fat: nested` / `fat: rmdir`).
 # ADR-076: EL0 `net_tcp_echo` (28) + FAT `/tcpdemo` (`libctos: tcp-ok` / `tcpdemo: ok`).
 # ADR-114 R2a: EL0 `fs_unlink` (29) via FAT `/fatdemo` (`libctos: fat-unlink`); sys-ptr sweep 8.
+# ADR-114 R2d: EL0 `fs_rename` (30) + `fs_sync` (31) via FAT `/fatdemo` (`libctos: fat-rename`);
+# sys-ptr sweep 9 syscalls (fs_rename has two pointers: two denial lines). The work app
+# writes `/worktmp`, syncs, renames over `/workout`; the image starts with a stale
+# `/worktmp` and a stale `/workout`.
 # ADR-114 R2b: record app FAT `/workapp` reads FAT `/workin` (R1 golden), writes `/workout`.
 # ADR-114 R2c: success marker is `work: ok records=33 rejected=22 ticks=<n>` (`ticks` is a
 # CNTPCT_EL0 count, must be present and >0; value varies under TCG). Host compares
@@ -578,7 +582,8 @@ echo "qemu-smoke: A2/A3 do not include_bytes! hello-libctos (slot.rs probe-only 
 
 # A7 host-visible FAT16 (ADR-028) + A9 /hello app slot.
 img="${CTOS_BLK_IMAGE:-$ROOT/target/fat16.img}"
-python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" "$img"
+# ADR-114 R2d: the smoke image starts with a stale /worktmp and a stale complete /workout.
+python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --stale-work "$img"
 python3 "$ROOT/scripts/mkfat16.py" --check --require-app --require-app2 --require-app3 --require-app4 --require-app5 --require-app6 --require-app7 --require-app8 --require-app9 "$img"
 export CTOS_BLK_IMAGE="$img"
 export CTOS_APP_ELF="$app"
@@ -1249,6 +1254,14 @@ if ! grep -q "libctos: fat-unlink" "$log"; then
     echo "qemu-smoke: missing 'libctos: fat-unlink' on serial (fat-libctos EL0 fs_unlink, ADR-114 R2a, qemu exit $qemu_ec)" >&2
     exit 1
 fi
+# ADR-114 R2d: EL0 fs_sync (SYS 31) + fs_rename (SYS 30): write+sync+rename moves the
+# bytes, a rename onto an existing file replaces it, and missing source / bad paths /
+# rename onto itself / sync of a bad or closed fd are all refused. fat-libctos prints
+# fat-rename only when every one of those holds.
+if ! grep -q "libctos: fat-rename" "$log"; then
+    echo "qemu-smoke: missing 'libctos: fat-rename' on serial (fat-libctos EL0 fs_rename + fs_sync, ADR-114 R2d, qemu exit $qemu_ec)" >&2
+    exit 1
+fi
 if grep -q "libctos: fat-fail" "$log"; then
     echo "qemu-smoke: saw 'libctos: fat-fail' on serial (fat-libctos FAT VFS trip failed, qemu exit $qemu_ec)" >&2
     exit 1
@@ -1452,7 +1465,26 @@ if python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import mkfat16; s
     exit 1
 fi
 rm -f "$work_bad"
-echo "qemu-smoke: ADR-114 R2c work-libctos /workapp ok; /workout == golden ($(wc -c < "$workout_golden" | tr -d ' ') bytes); ticks>0 present; corrupted golden + no-trailer caught"
+# ADR-114 R2d: the image started with a stale /worktmp and a stale complete /workout.
+# `--check-workout` above already required /worktmp gone and /workout == golden, so
+# both were handled. Prove the leftover check itself is live: a freshly built
+# stale-work image (a /worktmp present, /workout stale) must be rejected, and the
+# message must name WORKTMP (the temp check fires first).
+stale_img=$(mktemp)
+python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app9 "$app9" --workin "$workin" --stale-work "$stale_img" >/dev/null
+if python3 "$ROOT/scripts/mkfat16.py" --check-workout "$workout_golden" "$stale_img" >/dev/null 2>"$stale_img.err"; then
+    rm -f "$stale_img" "$stale_img.err"
+    echo "qemu-smoke: stale /worktmp + stale /workout image was NOT rejected (ADR-114 R2d leftover check is not fail-closed)" >&2
+    exit 1
+fi
+if ! grep -q "WORKTMP still present" "$stale_img.err"; then
+    cat "$stale_img.err" >&2
+    rm -f "$stale_img" "$stale_img.err"
+    echo "qemu-smoke: stale image rejected for the wrong reason (ADR-114 R2d expected 'WORKTMP still present')" >&2
+    exit 1
+fi
+rm -f "$stale_img" "$stale_img.err"
+echo "qemu-smoke: ADR-114 R2d work-libctos /workapp ok (write /worktmp, fs_sync, fs_rename over /workout); stale /worktmp removed + stale /workout replaced; /workout == golden ($(wc -c < "$workout_golden" | tr -d ' ') bytes); ticks>0 present; corrupted golden + no-trailer + leftover temp caught"
 # ADR-069: EL0 net_ping CNTPCT (prefix only — tick values vary under TCG).
 if grep -q "perf: net-ping missed" "$log"; then
     echo "qemu-smoke: net-ping probe missed (CNTPCT around EL0 net_ping did not advance)" >&2
@@ -1833,10 +1865,12 @@ for re in '^el0: sys-ptr control rw-data n=6[[:space:]]*$' \
           '^el0: sys-ptr denied sys=fs_open nr=20 read kernel-stub[[:space:]]*$' \
           '^el0: sys-ptr denied sys=fs_mkdir nr=27 read kernel-stub[[:space:]]*$' \
           '^el0: sys-ptr denied sys=fs_unlink nr=29 read kernel-stub[[:space:]]*$' \
+          '^el0: sys-ptr denied sys=fs_rename nr=30 read kernel-stub[[:space:]]*$' \
+          '^el0: sys-ptr denied sys=fs_rename_new nr=30 read kernel-stub[[:space:]]*$' \
           '^el0: sys-ptr denied sys=fs_write nr=22 read kernel-stub[[:space:]]*$' \
           '^el0: sys-ptr denied sys=fs_read nr=21 write xo-text[[:space:]]*$' \
           '^el0: sys-ptr denied sys=net_mac nr=24 write xo-text[[:space:]]*$' \
-          '^el0: sys-ptr sweep syscalls=8 denied=8[[:space:]]*$' \
+          '^el0: sys-ptr sweep syscalls=9 denied=9[[:space:]]*$' \
           '^el0: sys-ptr ok[[:space:]]*$'; do
     if ! grep -E -q "$re" "$log"; then
         echo "qemu-smoke: missing /$re/ on serial (ADR-094 syscall pointer permission, qemu exit $qemu_ec)" >&2

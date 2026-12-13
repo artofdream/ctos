@@ -66,6 +66,10 @@ const DESC_NEXT: u16 = 1;
 const DESC_WRITE: u16 = 2;
 const BLK_T_IN: u32 = 0;
 const BLK_T_OUT: u32 = 1;
+/// ADR-114 R2d: `VIRTIO_BLK_T_FLUSH` (needs `VIRTIO_BLK_F_FLUSH`).
+const BLK_T_FLUSH: u32 = 4;
+/// ADR-114 R2d: `VIRTIO_BLK_F_FLUSH`, device feature bit 9 (features sel=0).
+const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 const BLK_S_OK: u8 = 0;
 const SECTOR: usize = 512;
 
@@ -156,6 +160,9 @@ struct BlkDev {
     base: usize,
     capacity: u64,
     ready: bool,
+    /// ADR-114 R2d: the device offered `VIRTIO_BLK_F_FLUSH` and the driver
+    /// accepted it, so a `BLK_T_FLUSH` request is legal.
+    flush: bool,
 }
 
 impl BlkDev {
@@ -164,6 +171,7 @@ impl BlkDev {
             base: 0,
             capacity: 0,
             ready: false,
+            flush: false,
         }
     }
 }
@@ -181,6 +189,8 @@ static CAP2: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 static CAP: AtomicU64 = AtomicU64::new(0);
 static RW_OK: AtomicBool = AtomicBool::new(false);
+/// ADR-114 R2d: primary disk negotiated `VIRTIO_BLK_F_FLUSH`.
+static FLUSH_OK: AtomicBool = AtomicBool::new(false);
 
 unsafe fn mmio_write(base: usize, off: usize, val: u32) {
     core::ptr::write_volatile((crate::paging::mmio_va(base) + off) as *mut u32, val);
@@ -275,12 +285,15 @@ fn setup_queue(base: usize, ver: u32, dma: *mut Dma) -> bool {
     }
 }
 
-fn setup(base: usize, ver: u32, dma: *mut Dma) -> Option<u64> {
+fn setup(base: usize, ver: u32, dma: *mut Dma) -> Option<(u64, bool)> {
     unsafe {
         mmio_write(base, REG_STATUS, 0);
         dsb();
         mmio_write(base, REG_STATUS, STATUS_ACK | STATUS_DRIVER);
 
+        // ADR-114 R2d: accept `VIRTIO_BLK_F_FLUSH` only if the device offers it.
+        mmio_write(base, REG_DEV_FEAT_SEL, 0);
+        let flush = mmio_read(base, REG_DEV_FEAT) & VIRTIO_BLK_F_FLUSH;
         if ver == VERSION_MODERN {
             mmio_write(base, REG_DEV_FEAT_SEL, 1);
             let hi = mmio_read(base, REG_DEV_FEAT);
@@ -289,7 +302,7 @@ fn setup(base: usize, ver: u32, dma: *mut Dma) -> Option<u64> {
                 return None;
             }
             mmio_write(base, REG_DRV_FEAT_SEL, 0);
-            mmio_write(base, REG_DRV_FEAT, 0);
+            mmio_write(base, REG_DRV_FEAT, flush);
             mmio_write(base, REG_DRV_FEAT_SEL, 1);
             mmio_write(base, REG_DRV_FEAT, VIRTIO_F_VERSION_1);
             mmio_write(
@@ -303,10 +316,8 @@ fn setup(base: usize, ver: u32, dma: *mut Dma) -> Option<u64> {
             }
         } else {
             // Legacy: HostFeatures / GuestFeatures at the same offsets, sel=0.
-            mmio_write(base, REG_DEV_FEAT_SEL, 0);
-            let _host = mmio_read(base, REG_DEV_FEAT);
             mmio_write(base, REG_DRV_FEAT_SEL, 0);
-            mmio_write(base, REG_DRV_FEAT, 0);
+            mmio_write(base, REG_DRV_FEAT, flush);
         }
 
         if !setup_queue(base, ver, dma) {
@@ -327,17 +338,25 @@ fn setup(base: usize, ver: u32, dma: *mut Dma) -> Option<u64> {
             mmio_write(base, REG_STATUS, STATUS_FAILED);
             return None;
         }
-        Some(cap)
+        Some((cap, flush != 0))
     }
 }
 
 fn xfer(dev: &BlkDev, dma: *mut Dma, write: bool, sector: u64, buf: &mut [u8; SECTOR]) -> bool {
-    if !dev.ready || sector >= dev.capacity {
+    xfer_op(dev, dma, if write { BLK_T_OUT } else { BLK_T_IN }, sector, buf)
+}
+
+/// One virtio-blk request: `BLK_T_IN` / `BLK_T_OUT` (3 descriptors) or
+/// `BLK_T_FLUSH` (2 descriptors, no data; ADR-114 R2d).
+fn xfer_op(dev: &BlkDev, dma: *mut Dma, ty: u32, sector: u64, buf: &mut [u8; SECTOR]) -> bool {
+    let write = ty == BLK_T_OUT;
+    let flush = ty == BLK_T_FLUSH;
+    if !dev.ready || (!flush && sector >= dev.capacity) || (flush && !dev.flush) {
         return false;
     }
     unsafe {
         let last = (*dma).used.idx;
-        (*dma).req.type_ = if write { BLK_T_OUT } else { BLK_T_IN };
+        (*dma).req.type_ = ty;
         (*dma).req.reserved = 0;
         (*dma).req.sector = sector;
         (*dma).status = 0xFF;
@@ -356,18 +375,27 @@ fn xfer(dev: &BlkDev, dma: *mut Dma, write: bool, sector: u64, buf: &mut [u8; SE
             flags: DESC_NEXT,
             next: 1,
         };
-        (*dma).desc[1] = Desc {
-            addr: data_pa,
-            len: SECTOR as u32,
-            flags: DESC_NEXT | if write { 0 } else { DESC_WRITE },
-            next: 2,
-        };
-        (*dma).desc[2] = Desc {
-            addr: st_pa,
-            len: 1,
-            flags: DESC_WRITE,
-            next: 0,
-        };
+        if flush {
+            (*dma).desc[1] = Desc {
+                addr: st_pa,
+                len: 1,
+                flags: DESC_WRITE,
+                next: 0,
+            };
+        } else {
+            (*dma).desc[1] = Desc {
+                addr: data_pa,
+                len: SECTOR as u32,
+                flags: DESC_NEXT | if write { 0 } else { DESC_WRITE },
+                next: 2,
+            };
+            (*dma).desc[2] = Desc {
+                addr: st_pa,
+                len: 1,
+                flags: DESC_WRITE,
+                next: 0,
+            };
+        }
 
         let aidx = (*dma).avail.idx;
         (*dma).avail.ring[(aidx as usize) % QSZ] = 0;
@@ -393,7 +421,7 @@ fn xfer(dev: &BlkDev, dma: *mut Dma, write: bool, sector: u64, buf: &mut [u8; SE
         if (*dma).status != BLK_S_OK {
             return false;
         }
-        if !write {
+        if !write && !flush {
             buf.copy_from_slice(&(*dma).data);
         }
         true
@@ -414,6 +442,7 @@ fn timer_ticks(secs: u64) -> u64 {
 /// Discover + program the first virtio-mmio block device.
 pub fn init() {
     READY.store(false, Ordering::SeqCst);
+    FLUSH_OK.store(false, Ordering::SeqCst);
     CAP.store(0, Ordering::SeqCst);
     RW_OK.store(false, Ordering::SeqCst);
     let mut dev = DEV.lock();
@@ -421,12 +450,14 @@ pub fn init() {
     let Some((base, ver)) = find_blk() else {
         return;
     };
-    let Some(cap) = setup(base, ver, addr_of_mut!(DMA)) else {
+    let Some((cap, flush)) = setup(base, ver, addr_of_mut!(DMA)) else {
         return;
     };
     dev.base = base;
     dev.capacity = cap;
     dev.ready = true;
+    dev.flush = flush;
+    FLUSH_OK.store(flush, Ordering::SeqCst);
     READY.store(true, Ordering::SeqCst);
     CAP.store(cap, Ordering::SeqCst);
 }
@@ -444,7 +475,7 @@ pub fn init2() {
     if base == DEV.lock().base {
         return;
     }
-    let Some(cap) = setup(base, ver, addr_of_mut!(DMA2)) else {
+    let Some((cap, _flush)) = setup(base, ver, addr_of_mut!(DMA2)) else {
         return;
     };
     dev.base = base;
@@ -486,6 +517,22 @@ pub fn write_sector(sector: u64, buf: &[u8; SECTOR]) -> bool {
     let mut tmp = [0u8; SECTOR];
     tmp.copy_from_slice(buf);
     xfer(&dev, addr_of_mut!(DMA), true, sector, &mut tmp)
+}
+
+/// ADR-114 R2d: ask the primary disk to persist every write it has already
+/// completed (`VIRTIO_BLK_T_FLUSH`). `false` when the device did not offer
+/// `VIRTIO_BLK_F_FLUSH`, the request timed out, or the status was not OK:
+/// fail closed, never "assumed durable".
+pub fn flush() -> bool {
+    let dev = DEV.lock();
+    let mut tmp = [0u8; SECTOR];
+    xfer_op(&dev, addr_of_mut!(DMA), BLK_T_FLUSH, 0, &mut tmp)
+}
+
+/// ADR-114 R2d: the primary disk accepts `BLK_T_FLUSH`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn flush_supported() -> bool {
+    FLUSH_OK.load(Ordering::SeqCst)
 }
 
 fn sector_rw() -> bool {

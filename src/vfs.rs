@@ -435,6 +435,26 @@ pub fn unlink(path: &str) -> Result<(), FsError> {
     }
 }
 
+/// ADR-114 R2d: rename one flat file, replacing `new` if it exists. Both
+/// paths must resolve to the FAT16 mount; anything else (memfs, mixed) is
+/// `BadPath`. Not POSIX `rename`; not crash-atomic on FAT.
+pub fn rename(old: &str, new: &str) -> Result<(), FsError> {
+    match (resolve(old)?, resolve(new)?) {
+        (Backend::Fat16, Backend::Fat16) => crate::fat::rename(old, new),
+        _ => Err(FsError::BadPath),
+    }
+}
+
+/// ADR-114 R2d: durability point for an open FAT file (`fat::sync`). A memfs
+/// fd has nothing to persist and fails closed with `BadHandle`.
+pub fn sync(fd: u32) -> Result<(), FsError> {
+    if is_fat_fd(fd) {
+        crate::fat::sync(fat_inner(fd))
+    } else {
+        Err(FsError::BadHandle)
+    }
+}
+
 /// First path component as a flat `/name` (for mount resolve). Nested
 /// mkdir/rmdir paths are not `valid_path`; resolve uses the parent only.
 fn dir_op_root(path: &str) -> Result<&str, FsError> {

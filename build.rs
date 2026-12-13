@@ -585,8 +585,9 @@ fn assert_fat_payload(image: &[u8], ro: &[u8]) {
             panic!("fat-libctos encodes reserved SVC #{reserved} (ADR-013)");
         }
     }
-    // uart/yield/exit + open/read/close (create/write unused this mile).
-    for need in [16u32, 17, 18, 20, 21, 23] {
+    // uart/yield/exit + create/open/read/write/close + unlink/rename/sync
+    // (ADR-114 R2a / R2d).
+    for need in [16u32, 17, 18, 19, 20, 21, 22, 23, 29, 30, 31] {
         if !words.contains(&svc(need)) {
             panic!("fat-libctos missing SVC #{need}");
         }
@@ -596,6 +597,9 @@ fn assert_fat_payload(image: &[u8], ro: &[u8]) {
     }
     if !in_rodata_only(image, ro, b"libctos: fat-ok\n") {
         panic!("fat-libctos missing libctos: fat-ok");
+    }
+    if !in_rodata_only(image, ro, b"libctos: fat-rename\n") {
+        panic!("fat-libctos missing libctos: fat-rename (ADR-114 R2d)");
     }
 }
 
@@ -740,8 +744,9 @@ fn assert_work_payload(image: &[u8], ro: &[u8]) {
             panic!("work-libctos encodes reserved SVC #{reserved} (ADR-013)");
         }
     }
-    // exit/uart/yield + fs_create/open/read/write/close + fs_unlink
-    for need in [16u32, 17, 18, 19, 20, 21, 22, 23, 29] {
+    // exit/uart/yield + fs_create/open/read/write/close + fs_unlink +
+    // fs_rename + fs_sync (ADR-114 R2a / R2d)
+    for need in [16u32, 17, 18, 19, 20, 21, 22, 23, 29, 30, 31] {
         if !words.contains(&svc(need)) {
             panic!("work-libctos missing SVC #{need}");
         }
@@ -753,6 +758,7 @@ fn assert_work_payload(image: &[u8], ro: &[u8]) {
         &b"work: fail reason=io\n"[..],
         &b"/workin"[..],
         &b"/workout"[..],
+        &b"/worktmp"[..],
     ] {
         if !in_rodata_only(image, ro, s) {
             panic!("work-libctos missing rodata {:?}", core::str::from_utf8(s).unwrap_or("?"));

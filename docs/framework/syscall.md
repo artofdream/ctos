@@ -27,11 +27,13 @@ Reserved **0–2** are ADR-013 probes (`#0` first-mile return, `#1` standing, `#
 | 26 | `net_udp_dns` | none | Kernel-path ARP + UDP DNS probe vs SLIRP `10.0.2.3:53` ([ADR-071](../03-adr/ADR-071-n3x-el0-udp-svc.md)). DNS is probe bait only. Not sockets. Not a DNS product. | `0` on success, `u64::MAX` on fail. |
 | 27 | `fs_mkdir` | `x0` = path, `x1` = length | Create a FAT16 root directory via thin VFS ([ADR-075](../03-adr/ADR-075-el0-fs-mkdir.md)). Memfs / nested paths fail closed. Not POSIX `mkdir`. | `0` Ok, `1` Exists, `2` BadPath, `u64::MAX` other. |
 | 28 | `net_tcp_echo` | none | Kernel-path thin TCP echo vs QEMU `guestfwd` `10.0.2.4:7` ([ADR-076](../03-adr/ADR-076-el0-tcp-svc.md)). Same probe as ADR-074, quiet. Not sockets. Not listen/accept. | `0` on success, `u64::MAX` on fail. |
-| 29 | `fs_unlink` | `x0` = path, `x1` = length | Delete one flat file via thin VFS ([ADR-114 R2a](../03-adr/ADR-114-r2a-el0-fs-unlink.md)): FAT16 root file or memfs name; frees the FAT chain and drops open handles to that name. Directories are never matched (`1`); nested paths fail closed (`2`). Not POSIX `unlink`. No rename, no fsync. | `0` Ok, `1` Missing, `2` BadPath, `u64::MAX` other. |
+| 29 | `fs_unlink` | `x0` = path, `x1` = length | Delete one flat file via thin VFS ([ADR-114 R2a](../03-adr/ADR-114-r2a-el0-fs-unlink.md)): FAT16 root file or memfs name; frees the FAT chain and drops open handles to that name. Directories are never matched (`1`); nested paths fail closed (`2`). Not POSIX `unlink`. | `0` Ok, `1` Missing, `2` BadPath, `u64::MAX` other. |
+| 30 | `fs_rename` | `x0` = old path, `x1` = length, `x2` = new path, `x3` = length | Rename one flat FAT16 root file, replacing a file target ([ADR-114 R2d](../03-adr/ADR-114-r2d-rename-sync.md)). Same directory only; directories are never matched or replaced; memfs and mixed paths fail closed; a name onto itself is `2`. Open handles to either name are dropped. Not POSIX `rename`; **not crash-atomic on FAT** (see the ADR for what one stop can leave). | `0` Ok, `1` source Missing, `2` BadPath, `u64::MAX` other. |
+| 31 | `fs_sync` | `x0` = fd | Durability point for one open FAT file ([ADR-114 R2d](../03-adr/ADR-114-r2d-rename-sync.md)): the dirent must match the handle, then the virtio-blk device must complete a flush. Fails closed if the device has no flush. Not POSIX `fsync`; not power-loss proof. | `0` Ok, `u64::MAX` otherwise. |
 
 Unknown `SVC` immediates park (fail-closed). Not POSIX. Not Linux VFS.
 
-Track B B2 maps these numbers against Linux AArch64 (`svc #0`, `x8`): [linux-aarch64-syscall-gap.md](../research/linux-aarch64-syscall-gap.md). Track B B4 maps ELF / auxv / `PT_INTERP` against the freestanding loader: [ADR-033](../03-adr/ADR-033-linux-elf-auxv-pt-interp.md). Inspection only. **Not claiming Linux userspace.** **Not claiming dynamic Linux ELF.** Do not retarget 16–28 to Linux `x8`.
+Track B B2 maps these numbers against Linux AArch64 (`svc #0`, `x8`): [linux-aarch64-syscall-gap.md](../research/linux-aarch64-syscall-gap.md). Track B B4 maps ELF / auxv / `PT_INTERP` against the freestanding loader: [ADR-033](../03-adr/ADR-033-linux-elf-auxv-pt-interp.md). Inspection only. **Not claiming Linux userspace.** **Not claiming dynamic Linux ELF.** Do not retarget 16–31 to Linux `x8`.
 
 ## Probe
 
@@ -59,7 +61,7 @@ Same VFS `open` on virtio-blk ([ADR-028](../03-adr/ADR-028-virtio-blk-fat16.md))
 
 ## Sample recipes (A8)
 
-Rebuild recipes for the probed classes: [what-can-run.md](../overview/what-can-run.md), in-tree `user/README.md`. Coop UART, RX echo, standing EL0 / `libctos` hello; optional memfs + FAT16. N4 adds 24–25 ([ADR-068](../03-adr/ADR-068-el0-net-svc-sample.md)). N3.x adds 26 ([ADR-071](../03-adr/ADR-071-n3x-el0-udp-svc.md)). ADR-075 adds 27 (`fs_mkdir`). ADR-076 adds 28 (`net_tcp_echo`). ADR-114 R2a adds 29 (`fs_unlink`). File presence is not a new runtime.
+Rebuild recipes for the probed classes: [what-can-run.md](../overview/what-can-run.md), in-tree `user/README.md`. Coop UART, RX echo, standing EL0 / `libctos` hello; optional memfs + FAT16. N4 adds 24–25 ([ADR-068](../03-adr/ADR-068-el0-net-svc-sample.md)). N3.x adds 26 ([ADR-071](../03-adr/ADR-071-n3x-el0-udp-svc.md)). ADR-075 adds 27 (`fs_mkdir`). ADR-076 adds 28 (`net_tcp_echo`). ADR-114 R2a adds 29 (`fs_unlink`). ADR-114 R2d adds 30 (`fs_rename`) and 31 (`fs_sync`). File presence is not a new runtime.
 
 ## OS/app slots (A9)
 
