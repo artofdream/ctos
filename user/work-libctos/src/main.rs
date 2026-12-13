@@ -4,13 +4,20 @@
 //! `/workin`, keeps every valid `id,value` record (id 1-8 digits, copied
 //! verbatim; value an `i32` with an optional `-`), rejects every other line,
 //! and writes `id,canonical-value,crc16-ccitt-false-hex` lines plus the
-//! `ok=<n> rejected=<n>` trailer to FAT `/workout`. A stale `/workout` is
-//! deleted first with `fs_unlink` (ADR-114 R2a). Whole-run failures print
+//! `ok=<n> rejected=<n>` trailer. ADR-114 R2d: the result is written to the
+//! temp file `/worktmp` (a stale one from an earlier run is removed first
+//! with `fs_unlink`, R2a), made durable with `fs_sync`, and only then
+//! renamed over `/workout` with `fs_rename`. So `/workout` is never opened
+//! for writing: it is either the previous complete result or the new complete
+//! one, never half written (the FAT rename is one sector write when
+//! `/workout` is new and a short ordered sequence when it is replaced; not
+//! crash-atomic, see ADR-114 R2d). A failed run leaves the previous
+//! `/workout` untouched and removes its temp file. Whole-run failures print
 //! `work: fail reason=<token>` and exit 1; success prints
 //! `work: ok records=<ok> rejected=<rejected> ticks=<t>` and exits 0
 //! (ADR-114 R2c). `ticks=<t>` is the CNTPCT_EL0 count over `run()`
-//! (unlink + both passes + closes). Coarse QEMU TCG timing, not a
-//! benchmark; no pass/fail threshold here.
+//! (unlink + both passes + sync + rename + closes). Coarse QEMU TCG timing,
+//! not a benchmark; no pass/fail threshold here.
 //!
 //! No heap, no statics: one 64-byte read buffer, one 64-byte write buffer,
 //! one 20-byte line buffer and two counters, all on the EL0 stack.
@@ -24,14 +31,17 @@
 
 use core::arch::global_asm;
 use libctos::{
-    exit, fs_close, fs_create, fs_open, fs_read, fs_unlink, fs_write, uart_write, yield_now,
-    FS_UNLINK_MISSING, FS_UNLINK_OK,
+    exit, fs_close, fs_create, fs_open, fs_read, fs_rename, fs_sync, fs_unlink, fs_write,
+    uart_write, yield_now, FS_RENAME_OK, FS_SYNC_OK, FS_UNLINK_MISSING, FS_UNLINK_OK,
 };
 
 global_asm!(include_str!("../../../libctos/src/crt0.S"));
 
 const IN_PATH: &[u8] = b"/workin";
 const OUT_PATH: &[u8] = b"/workout";
+/// ADR-114 R2d temp name. The thin-VFS grammar is flat 8.3 with no dot, so
+/// `/workout.tmp` is not a legal path; this is the 7-char stand-in.
+const TMP_PATH: &[u8] = b"/worktmp";
 /// `vfs::FILE_MAX` on main: input and output must both fit.
 const FILE_MAX: usize = 1024;
 /// `FS_IO_MAX`: one `fs_read` / `fs_write` moves at most 64 bytes.
@@ -313,29 +323,51 @@ fn process(fin: u64, out: &mut Out, want_len: usize) -> Result<(u64, u64), Fail>
     Ok((ok, rejected))
 }
 
-fn run() -> Result<(u64, u64, u64), Fail> {
-    let t0 = cntpct();
-    // ADR-114 R2a: clear a stale /workout so a rerun never reads an old one.
-    let u = fs_unlink(OUT_PATH);
+/// Remove a stale or abandoned `/worktmp`. Missing is fine.
+fn clear_tmp() -> Result<(), Fail> {
+    let u = fs_unlink(TMP_PATH);
     if u != FS_UNLINK_OK && u != FS_UNLINK_MISSING {
         return Err(Fail::Io);
     }
+    Ok(())
+}
+
+fn run() -> Result<(u64, u64, u64), Fail> {
+    let t0 = cntpct();
+    // ADR-114 R2d: a /worktmp left by an earlier (crashed or failed) run is
+    // never reused or trusted; it is removed before anything is written.
+    clear_tmp()?;
     let want_len = input_len()?;
     let fin = fs_open(IN_PATH);
     if fin == 0 {
         return Err(Fail::InputMissing);
     }
-    let fout = fs_create(OUT_PATH);
+    let fout = fs_create(TMP_PATH);
     if fout == 0 {
         let _ = fs_close(fin);
         return Err(Fail::Io);
     }
     let mut out = Out { fd: fout, buf: [0u8; IO_MAX], len: 0, total: 0 };
     let r = process(fin, &mut out, want_len);
+    // Durability point (R2d): flush the finished temp file before it can
+    // become /workout. Skipped when the run already failed.
+    let synced = if r.is_ok() { fs_sync(fout) == FS_SYNC_OK } else { false };
     let c_in = fs_close(fin);
     let c_out = fs_close(fout);
-    let counts = r?;
-    if c_in != 0 || c_out != 0 {
+    let counts = match r {
+        Ok(c) if synced && c_in == 0 && c_out == 0 => c,
+        other => {
+            // The previous /workout (if any) is untouched; drop the partial.
+            let _ = fs_unlink(TMP_PATH);
+            return Err(match other {
+                Err(f) => f,
+                Ok(_) => Fail::Io,
+            });
+        }
+    };
+    // The visible switch: /worktmp becomes /workout (replacing an old one).
+    if fs_rename(TMP_PATH, OUT_PATH) != FS_RENAME_OK {
+        let _ = fs_unlink(TMP_PATH);
         return Err(Fail::Io);
     }
     let ticks = cntpct().wrapping_sub(t0);

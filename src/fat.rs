@@ -682,6 +682,38 @@ impl Fat16 {
         None
     }
 
+    /// ADR-114 R2d: locate a root **file** dirent (not deleted, not a volume
+    /// label / LFN / directory). Returns (root sector, byte offset, dirent).
+    fn find_file_dirent(&self, name83: &[u8; 11]) -> Option<(u32, usize, [u8; 32])> {
+        let root_secs = (self.root_ents as u32 * 32 + self.bps as u32 - 1) / self.bps as u32;
+        let mut buf = [0u8; SECTOR];
+        for s in 0..root_secs {
+            if !self.read_sector(self.root_sec + s, &mut buf) {
+                return None;
+            }
+            for i in 0..(self.bps as usize / 32) {
+                let off = i * 32;
+                let e = &buf[off..off + 32];
+                if e[0] == 0 {
+                    return None;
+                }
+                if e[0] == 0xE5 {
+                    continue;
+                }
+                let attr = e[11];
+                if attr & 0x08 != 0 || attr & 0x0F == 0x0F || attr & 0x10 != 0 {
+                    continue;
+                }
+                if &e[0..11] == name83 {
+                    let mut ent = [0u8; 32];
+                    ent.copy_from_slice(e);
+                    return Some((self.root_sec + s, off, ent));
+                }
+            }
+        }
+        None
+    }
+
     /// Free a FAT cluster chain (walks to EOC; multi-cluster after ADR-064).
     fn free_chain(&self, start: u16) -> bool {
         let mut cluster = start;
@@ -1080,6 +1112,114 @@ impl Fat16 {
     }
 }
 
+impl Fat16 {
+    /// ADR-114 R2d: rename one flat root file, same directory only (the
+    /// flat root is the only directory). If `new` exists as a file it is
+    /// replaced. Each step is one 512-byte sector write:
+    ///   * `new` absent: rewrite the 11 name bytes of the source dirent in
+    ///     place. That one write is the whole visible change.
+    ///   * `new` present and both dirents in the same root sector: delete
+    ///     the source dirent and point the target dirent at the source chain
+    ///     and size in **one** sector write, then free the old target chain.
+    ///   * `new` present, dirents in different sectors: (1) mark the source
+    ///     dirent `0xE5` (its chain stays allocated), (2) point the target
+    ///     dirent at that chain and size (the visible switch), (3) free the
+    ///     old target chain. Order chosen so that no stop point leaves two
+    ///     dirents on one chain (a later `unlink` of the leftover name would
+    ///     free the other file's data): a stop after (1) loses the new
+    ///     result (its clusters stay allocated, unreferenced) and keeps the
+    ///     old one; a stop after (2) keeps the new one and leaks the old
+    ///     chain.
+    /// Not crash-atomic: the leaks above are real and nothing repairs them.
+    /// It never exposes a half-new target. Assumes a 512-byte device write is
+    /// not torn (not proven here). Open handles to either name are dropped.
+    /// Not POSIX `rename`.
+    fn rename(&mut self, old: &str, new: &str) -> Result<(), FsError> {
+        if !self.mounted {
+            return Err(FsError::Missing);
+        }
+        let o = path_to_83(old).ok_or(FsError::BadPath)?;
+        let n = path_to_83(new).ok_or(FsError::BadPath)?;
+        if o == n {
+            return Err(FsError::BadPath);
+        }
+        let (osec, ooff, oent) = self.find_file_dirent(&o).ok_or(FsError::Missing)?;
+        if self.lookup_dir(&n).is_some() {
+            return Err(FsError::Exists);
+        }
+        match self.find_file_dirent(&n) {
+            None => {
+                let mut buf = [0u8; SECTOR];
+                if !self.read_sector(osec, &mut buf) {
+                    return Err(FsError::BadHandle);
+                }
+                buf[ooff..ooff + 11].copy_from_slice(&n);
+                if !self.write_sector(osec, &buf) {
+                    return Err(FsError::BadHandle);
+                }
+            }
+            Some((tsec, toff, tent)) => {
+                let old_chain = u16::from_le_bytes([tent[26], tent[27]]);
+                let mut buf = [0u8; SECTOR];
+                if !self.read_sector(osec, &mut buf) {
+                    return Err(FsError::BadHandle);
+                }
+                buf[ooff] = 0xE5;
+                if osec == tsec {
+                    // First cluster (26..28) and size (28..32); name and attrs stay.
+                    buf[toff + 26..toff + 32].copy_from_slice(&oent[26..32]);
+                    if !self.write_sector(osec, &buf) {
+                        return Err(FsError::BadHandle);
+                    }
+                } else {
+                    if !self.write_sector(osec, &buf) {
+                        return Err(FsError::BadHandle);
+                    }
+                    let mut tbuf = [0u8; SECTOR];
+                    if !self.read_sector(tsec, &mut tbuf) {
+                        return Err(FsError::BadHandle);
+                    }
+                    tbuf[toff + 26..toff + 32].copy_from_slice(&oent[26..32]);
+                    if !self.write_sector(tsec, &tbuf) {
+                        return Err(FsError::BadHandle);
+                    }
+                }
+                if old_chain >= 2 && !self.free_chain(old_chain) {
+                    return Err(FsError::BadHandle);
+                }
+            }
+        }
+        for h in self.handles.iter_mut() {
+            if h.used && (h.name == o || h.name == n) {
+                *h = FatHandle::empty();
+            }
+        }
+        Ok(())
+    }
+
+    /// ADR-114 R2d: durability point for one open file. Re-reads the dirent
+    /// and requires it to match the handle (first cluster and size), then asks
+    /// the device to persist every write it already completed
+    /// (`virtio::flush`). No kernel block cache exists, so there is nothing
+    /// else to write back. Fails closed if the device has no flush.
+    fn sync(&mut self, fd: u32) -> Result<(), FsError> {
+        let (name, cluster, size) = {
+            let h = self.handle_mut(fd)?;
+            (h.name, h.cluster, h.size)
+        };
+        let (_sec, _off, ent) = self.find_file_dirent(&name).ok_or(FsError::BadHandle)?;
+        let d_cluster = u16::from_le_bytes([ent[26], ent[27]]);
+        let d_size = u32::from_le_bytes([ent[28], ent[29], ent[30], ent[31]]);
+        if d_cluster != cluster || d_size != size {
+            return Err(FsError::BadHandle);
+        }
+        if !virtio::flush() {
+            return Err(FsError::BadHandle);
+        }
+        Ok(())
+    }
+}
+
 static FAT: Mutex<Fat16> = Mutex::new(Fat16::empty());
 static MOUNT_OK: AtomicBool = AtomicBool::new(false);
 static READ_OK: AtomicBool = AtomicBool::new(false);
@@ -1313,6 +1453,17 @@ pub fn readdir(out: &mut [[u8; PATH_MAX]], cap: usize) -> Result<usize, FsError>
 /// Delete a FAT16 root file behind the thin VFS. Not POSIX `unlink`.
 pub fn unlink(path: &str) -> Result<(), FsError> {
     FAT.lock().unlink(path)
+}
+
+/// ADR-114 R2d: rename a FAT16 root file, replacing `new` if it exists.
+/// Not POSIX `rename`; not crash-atomic (see `Fat16::rename`).
+pub fn rename(old: &str, new: &str) -> Result<(), FsError> {
+    FAT.lock().rename(old, new)
+}
+
+/// ADR-114 R2d: flush one open FAT file to the device. Not POSIX `fsync`.
+pub fn sync(fd: u32) -> Result<(), FsError> {
+    FAT.lock().sync(fd)
 }
 
 /// True if a FAT16 directory dirent exists for `path` (root or one nested).
@@ -2118,6 +2269,123 @@ fn fat16_unlink_missing_is_err() {
     assert_eq!(unlink("/missing"), Err(FsError::Missing));
     assert_eq!(unlink("bad"), Err(FsError::BadPath));
     assert_eq!(vfs::unlink("/missing"), Err(FsError::Missing));
+}
+
+#[cfg(test)]
+fn rn_make(path: &str, bytes: &[u8]) {
+    let fd = create(path).expect("rename test create");
+    assert_eq!(write(fd, bytes), Ok(bytes.len()));
+    assert_eq!(sync(fd), Ok(()), "flush must complete (VIRTIO_BLK_F_FLUSH)");
+    assert_eq!(close(fd), Ok(()));
+}
+
+#[cfg(test)]
+#[test_case]
+fn fat16_rename_moves_and_replaces() {
+    assert!(mounted());
+    assert!(virtio::flush_supported(), "QEMU virtio-blk must offer VIRTIO_BLK_F_FLUSH");
+    let _ = unlink("/rnsrc");
+    let _ = unlink("/rndst");
+    // Target absent: name switch only, bytes follow the file.
+    rn_make("/rnsrc", b"first");
+    assert_eq!(rename("/rnsrc", "/rndst"), Ok(()));
+    assert!(!has_name("/rnsrc"));
+    assert_eq!(read_file("/rndst", 64).as_deref(), Some(&b"first"[..]));
+    // Target present: replaced by the new bytes, old chain freed, src gone.
+    rn_make("/rnsrc", b"second-longer");
+    assert_eq!(rename("/rnsrc", "/rndst"), Ok(()));
+    assert!(!has_name("/rnsrc"));
+    assert_eq!(read_file("/rndst", 64).as_deref(), Some(&b"second-longer"[..]));
+    // Open handles to either name are dropped by the rename.
+    let fd = open("/rndst").unwrap();
+    rn_make("/rnsrc", b"third");
+    assert_eq!(rename("/rnsrc", "/rndst"), Ok(()));
+    let mut b = [0u8; 4];
+    assert_eq!(read(fd, &mut b), Err(FsError::BadHandle));
+    assert_eq!(read_file("/rndst", 64).as_deref(), Some(&b"third"[..]));
+    assert_eq!(unlink("/rndst"), Ok(()));
+    assert_eq!(rename("/rndst", "/rnsrc"), Err(FsError::Missing));
+}
+
+#[cfg(test)]
+fn rn_sector(path: &str) -> u32 {
+    let n = path_to_83(path).unwrap();
+    FAT.lock().find_file_dirent(&n).expect("dirent").0
+}
+
+/// Source and target dirents in different root sectors take the two-write
+/// order (source dirent first, then the target dirent, then free the old
+/// chain). Force that layout with filler files, then check the result.
+#[cfg(test)]
+#[test_case]
+fn fat16_rename_replace_across_root_sectors() {
+    assert!(mounted());
+    let _ = unlink("/rnsrc");
+    let _ = unlink("/rndst");
+    rn_make("/rndst", b"old-dst");
+    let mut fillers = 0usize;
+    let mut differ = false;
+    while fillers < 40 {
+        rn_make("/rnsrc", b"new-src");
+        if rn_sector("/rnsrc") != rn_sector("/rndst") {
+            differ = true;
+            break;
+        }
+        assert_eq!(unlink("/rnsrc"), Ok(()));
+        let name = alloc::format!("/rnf{}", fillers);
+        rn_make(&name, b"x");
+        fillers += 1;
+    }
+    assert!(differ, "could not place src and dst in different root sectors");
+    assert_eq!(rename("/rnsrc", "/rndst"), Ok(()));
+    assert!(!has_name("/rnsrc"));
+    assert_eq!(read_file("/rndst", 64).as_deref(), Some(&b"new-src"[..]));
+    assert_eq!(unlink("/rndst"), Ok(()));
+    for i in 0..fillers {
+        let name = alloc::format!("/rnf{}", i);
+        assert_eq!(unlink(&name), Ok(()));
+    }
+}
+
+#[cfg(test)]
+#[test_case]
+fn fat16_rename_refusals_change_nothing() {
+    assert!(mounted());
+    let _ = unlink("/rnkeep");
+    let _ = rmdir("/rndir");
+    rn_make("/rnkeep", b"keep");
+    assert_eq!(rename("/rnmiss", "/rnkeep"), Err(FsError::Missing));
+    assert_eq!(rename("bad", "/rnkeep"), Err(FsError::BadPath));
+    assert_eq!(rename("/rnkeep", "bad"), Err(FsError::BadPath));
+    assert_eq!(rename("/rnkeep", "/rnkeep"), Err(FsError::BadPath));
+    assert_eq!(rename("/rnkeep", "/rn.tmp"), Err(FsError::BadPath));
+    assert_eq!(rename("/rnkeep", "/waytoolongname"), Err(FsError::BadPath));
+    // vfs routes: memfs and mixed backends are refused.
+    assert_eq!(vfs::rename("/kprobe", "/rnkeep"), Err(FsError::BadPath));
+    assert_eq!(vfs::rename("/rnkeep", "/mem"), Err(FsError::BadPath));
+    // A directory is never a rename target and never a rename source.
+    assert_eq!(mkdir("/rndir"), Ok(()));
+    assert_eq!(rename("/rnkeep", "/rndir"), Err(FsError::Exists));
+    assert_eq!(rename("/rndir", "/rnkeep2"), Err(FsError::Missing));
+    assert_eq!(rmdir("/rndir"), Ok(()));
+    assert_eq!(read_file("/rnkeep", 64).as_deref(), Some(&b"keep"[..]));
+    assert_eq!(unlink("/rnkeep"), Ok(()));
+}
+
+#[cfg(test)]
+#[test_case]
+fn fat16_sync_fails_closed_on_bad_handles() {
+    assert!(mounted());
+    assert_eq!(sync(0), Err(FsError::BadHandle));
+    assert_eq!(sync(MAX_HANDLES as u32 + 1), Err(FsError::BadHandle));
+    let _ = unlink("/rnsync");
+    let fd = create("/rnsync").unwrap();
+    assert_eq!(sync(fd), Ok(()));
+    assert_eq!(close(fd), Ok(()));
+    assert_eq!(sync(fd), Err(FsError::BadHandle));
+    // memfs fds have nothing to flush: refused, not assumed durable.
+    assert_eq!(vfs::sync(1), Err(FsError::BadHandle));
+    assert_eq!(unlink("/rnsync"), Ok(()));
 }
 
 #[cfg(test)]

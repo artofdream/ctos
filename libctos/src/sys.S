@@ -89,3 +89,15 @@ ctos_net_tcp_echo:
 ctos_fs_unlink:
     svc #29
     ret
+
+    .global ctos_fs_rename
+    .type ctos_fs_rename, %function
+ctos_fs_rename:
+    svc #30
+    ret
+
+    .global ctos_fs_sync
+    .type ctos_fs_sync, %function
+ctos_fs_sync:
+    svc #31
+    ret

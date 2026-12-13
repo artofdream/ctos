@@ -28,6 +28,12 @@ After the guest run, --check-workout GOLDEN extracts 8.3 WORKOUT (VFS
 the R1 rule (trailer ok= equals the result-line count) and equal to GOLDEN
 byte for byte (ADR-114 R2b).
 
+With --stale-work the image also carries a stale 8.3 WORKTMP (VFS
+/worktmp, a 600-byte multi-cluster leftover with no trailer) and a stale,
+complete-looking 8.3 WORKOUT (VFS /workout, an old result). The R2d work
+app must remove the first and replace the second (ADR-114 R2d). The check
+below also requires WORKTMP to be gone after the run.
+
 After a guest FAT write mile (ADR-050), --check-write looks for 8.3 FWR
 = b'fat-nw' left by the guest create+/write probe.
 
@@ -63,6 +69,10 @@ TCPDEMO_NAME = b"TCPDEMO " + b"   "
 WORKAPP_NAME = b"WORKAPP " + b"   "
 WORKIN_NAME = b"WORKIN  " + b"   "
 WORKOUT_NAME = b"WORKOUT " + b"   "
+WORKTMP_NAME = b"WORKTMP " + b"   "
+# --stale-work leftovers (ADR-114 R2d): a half-written temp and an old result.
+STALE_WORKTMP = (b"stale-half-written-record-line\n" * 20)[:600]
+STALE_WORKOUT = b"1,5,0000\nok=1 rejected=0\n"
 WORKIN_MAX = 1024  # vfs::FILE_MAX
 FWR_NAME = b"FWR     " + b"   "
 FWR_BYTES = b"fat-nw"
@@ -236,7 +246,7 @@ def _put_data(img: bytearray, start_cluster: int, data: bytes) -> None:
     img[data_off : data_off + len(data)] = data
 
 
-def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None) -> bytearray:
+def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False) -> bytearray:
     clusters = cluster_count()
     if clusters < 4085 or clusters >= 65525:
         raise SystemExit(f"mkfat16: cluster count {clusters} is not FAT16")
@@ -439,6 +449,21 @@ def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = Non
         _write_chain(fat, next_cluster, nclus)
         _put_dirent(img, root, dir_index, WORKIN_NAME, next_cluster, len(workin))
         _put_data(img, next_cluster, workin)
+        next_cluster = last + 1
+        dir_index += 1
+
+    if stale_work:
+        # ADR-114 R2d: leftovers of an earlier crashed / older run.
+        for name, data in ((WORKTMP_NAME, STALE_WORKTMP), (WORKOUT_NAME, STALE_WORKOUT)):
+            nclus = clusters_for(len(data))
+            last = next_cluster + nclus - 1
+            if last >= cluster_count() + 2:
+                raise SystemExit("mkfat16: stale work files need clusters; volume too small")
+            _write_chain(fat, next_cluster, nclus)
+            _put_dirent(img, root, dir_index, name, next_cluster, len(data))
+            _put_data(img, next_cluster, data)
+            next_cluster = last + 1
+            dir_index += 1
 
     for i in range(NUM_FATS):
         off = (RESERVED + i * FAT_SZ) * BYTES_PER_SEC
@@ -548,6 +573,8 @@ def check_workout(path: str, golden_path: str) -> None:
     with open(golden_path, "rb") as f:
         golden = f.read()
     root = (first_data_sector() - (ROOT_ENTS * 32) // BYTES_PER_SEC) * BYTES_PER_SEC
+    if _find_dirent(img, root, WORKTMP_NAME) is not None:
+        raise SystemExit("mkfat16: WORKTMP still present (ADR-114 R2d: the temp file must be renamed away or removed)")
     ent = _find_dirent(img, root, WORKOUT_NAME)
     if ent is None:
         raise SystemExit("mkfat16: WORKOUT dirent missing (EL0 work app did not write /workout)")
@@ -809,6 +836,11 @@ def main() -> int:
         help="ADR-114 R1 golden input as FAT /workin. Default: CTOS_WORKIN or tests/fixtures/adr114/workin",
     )
     p.add_argument(
+        "--stale-work",
+        action="store_true",
+        help="also write a stale FAT /worktmp and a stale complete /workout (ADR-114 R2d)",
+    )
+    p.add_argument(
         "--require-app9",
         action="store_true",
         help="with --check, require FAT /workapp ELF and FAT /workin",
@@ -950,7 +982,7 @@ def main() -> int:
                 workin_bytes = f.read()
 
     os.makedirs(os.path.dirname(os.path.abspath(args.image)) or ".", exist_ok=True)
-    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes)
+    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work)
     with open(args.image, "wb") as f:
         f.write(img)
     extra = ""

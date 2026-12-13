@@ -32,7 +32,7 @@ No heap and no statics: one 64-byte read buffer, one 64-byte write buffer, the l
 | --- | --- | --- | --- |
 | Success marker | planned `work: ok records=<ok> rejected=<rejected> ticks=<t>` | `work: ok records=<ok> rejected=<rejected>` (no `ticks=` yet) | Timing is its own R2 slice; EL0 cannot read CNTPCT today. The timing slice appends `ticks=`. No number is printed that was not measured. |
 | `fs_unlink` failure | not listed (R1 predates `fs_unlink`) | `work: fail reason=io` | It is an I/O error on the output path; no new token invented. Not reachable on a fresh image. |
-| `output_too_big` | "no complete output" | stops before the write that would pass 1024 bytes, so `/workout` has no trailer and is **incomplete** under the R1 rule | Matches the R1 completeness rule; no truncate exists to remove it, and the next run unlinks it. |
+| `output_too_big` | "no complete output" | stops before the write that would pass 1024 bytes, so `/workout` has no trailer and is **incomplete** under the R1 rule | Matches the R1 completeness rule; no truncate exists to remove it, and the next run unlinks it. *(Later, 2026-12-13, [R2d](ADR-114-r2d-rename-sync.md): the app now writes `/worktmp` and renames it over `/workout`, so an over-sized run leaves the previous `/workout` untouched.)* |
 | Exit status on failure | "nonzero exit" | `1` | Smallest nonzero value; the loader records it. |
 
 ## Probes

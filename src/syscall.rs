@@ -8,6 +8,8 @@
 //! ADR-075 adds 27 (`fs_mkdir` — FAT16 root directory create via thin VFS).
 //! ADR-076 adds 28 (`net_tcp_echo` — quiet thin TCP guestfwd echo).
 //! ADR-114 R2a adds 29 (`fs_unlink` — delete one flat file via thin VFS).
+//! ADR-114 R2d adds 30 (`fs_rename` — rename one flat file, replacing the
+//! target) and 31 (`fs_sync` — flush one open file to the virtio disk).
 //! Not Linux. Not POSIX. Not app hosting. Not a TCP/UDP product stack.
 
 use core::fmt::Write;
@@ -60,6 +62,19 @@ pub const SYS_FS_MKDIR: u64 = 27;
 pub const SYS_NET_TCP_ECHO: u64 = 28;
 /// Delete one flat file via thin VFS (ADR-114 R2a). Not POSIX `unlink`.
 pub const SYS_FS_UNLINK: u64 = 29;
+/// Rename one flat file, replacing the target (ADR-114 R2d). Not POSIX `rename`.
+pub const SYS_FS_RENAME: u64 = 30;
+/// Flush one open FAT file to the virtio disk (ADR-114 R2d). Not POSIX `fsync`.
+pub const SYS_FS_SYNC: u64 = 31;
+
+/// `fs_rename` success.
+pub const FS_RENAME_OK: u64 = 0;
+/// `fs_rename` source file missing (directories are never matched).
+pub const FS_RENAME_MISSING: u64 = 1;
+/// `fs_rename` bad path (grammar / nested / unreadable pointer / memfs / same name).
+pub const FS_RENAME_BAD_PATH: u64 = 2;
+/// `fs_sync` success: dirent matches the handle and the device completed a flush.
+pub const FS_SYNC_OK: u64 = 0;
 
 /// `fs_mkdir` success.
 pub const FS_MKDIR_OK: u64 = 0;
@@ -109,6 +124,10 @@ const SVC27_A64: u32 = 0xD4000001 | ((SYS_FS_MKDIR as u32) << 5);
 const SVC28_A64: u32 = 0xD4000001 | ((SYS_NET_TCP_ECHO as u32) << 5);
 #[cfg(test)]
 const SVC29_A64: u32 = 0xD4000001 | ((SYS_FS_UNLINK as u32) << 5);
+#[cfg(test)]
+const SVC30_A64: u32 = 0xD4000001 | ((SYS_FS_RENAME as u32) << 5);
+#[cfg(test)]
+const SVC31_A64: u32 = 0xD4000001 | ((SYS_FS_SYNC as u32) << 5);
 
 const EL0_FS_PATH: &[u8] = b"/eprobe";
 const EL0_FS_BYTES: &[u8] = b"memfs-el0";
@@ -131,6 +150,8 @@ static NET_UDP_DNS_OK: crate::percpu::Banked<AtomicBool> = crate::banked!(Atomic
 static FS_MKDIR_LAST: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(u64::MAX));
 static NET_TCP_ECHO_OK: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
 static FS_UNLINK_LAST: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(u64::MAX));
+static FS_RENAME_LAST: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(u64::MAX));
+static FS_SYNC_LAST: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(u64::MAX));
 /// ADR-094: `x0` returned by the last public syscall other than `SYS_EXIT`.
 static LAST_SVC_RET: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(u64::MAX));
 
@@ -562,6 +583,33 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
             ctx.x[0] = code;
             Some(SvcAction::StayEl0)
         }
+        SYS_FS_RENAME => {
+            el0::note_active_while_standing();
+            // x0/x1 = old path ptr/len, x2/x3 = new path ptr/len. The old
+            // pointer is checked first, so one bad call is exactly one
+            // ADR-094 refusal; a bad new pointer is its own refusal.
+            let code = match path_from_user(ctx.x[0], ctx.x[1]) {
+                Some(old_buf) => match path_from_user(ctx.x[2], ctx.x[3]) {
+                    Some(new_buf) => match (path_str(&old_buf, ctx.x[1]), path_str(&new_buf, ctx.x[3])) {
+                        (Some(o), Some(n)) => fs_rename_code(vfs::rename(o, n)),
+                        _ => FS_RENAME_BAD_PATH,
+                    },
+                    None => FS_RENAME_BAD_PATH,
+                },
+                None => FS_RENAME_BAD_PATH,
+            };
+            FS_RENAME_LAST.store(code, Ordering::SeqCst);
+            ctx.x[0] = code;
+            Some(SvcAction::StayEl0)
+        }
+        SYS_FS_SYNC => {
+            // x0 = fd. No pointer, so not part of the ADR-094 sweep.
+            el0::note_active_while_standing();
+            let code = fs_sync_code(vfs::sync(ctx.x[0] as u32));
+            FS_SYNC_LAST.store(code, Ordering::SeqCst);
+            ctx.x[0] = code;
+            Some(SvcAction::StayEl0)
+        }
         _ => None,
     }
 }
@@ -574,6 +622,27 @@ fn fs_unlink_code(r: Result<(), vfs::FsError>) -> u64 {
         Ok(()) => FS_UNLINK_OK,
         Err(vfs::FsError::Missing) => FS_UNLINK_MISSING,
         Err(vfs::FsError::BadPath) => FS_UNLINK_BAD_PATH,
+        Err(_) => FS_ERR,
+    }
+}
+
+/// ADR-114 R2d: map a thin-VFS `rename` result to the `SYS_FS_RENAME` code.
+/// Fail closed: only a clean rename, "source missing" and "bad path" are
+/// distinguished; everything else (target is a directory, I/O) is `FS_ERR`.
+fn fs_rename_code(r: Result<(), vfs::FsError>) -> u64 {
+    match r {
+        Ok(()) => FS_RENAME_OK,
+        Err(vfs::FsError::Missing) => FS_RENAME_MISSING,
+        Err(vfs::FsError::BadPath) => FS_RENAME_BAD_PATH,
+        Err(_) => FS_ERR,
+    }
+}
+
+/// ADR-114 R2d: map a thin-VFS `sync` result to the `SYS_FS_SYNC` code.
+/// Only a completed flush is success; there is no "assumed durable".
+fn fs_sync_code(r: Result<(), vfs::FsError>) -> u64 {
+    match r {
+        Ok(()) => FS_SYNC_OK,
         Err(_) => FS_ERR,
     }
 }
@@ -599,6 +668,8 @@ pub(crate) fn reset_fs_flags() {
     NET_UDP_DNS_OK.store(false, Ordering::SeqCst);
     FS_MKDIR_LAST.store(u64::MAX, Ordering::SeqCst);
     FS_UNLINK_LAST.store(u64::MAX, Ordering::SeqCst);
+    FS_RENAME_LAST.store(u64::MAX, Ordering::SeqCst);
+    FS_SYNC_LAST.store(u64::MAX, Ordering::SeqCst);
     NET_TCP_ECHO_OK.store(false, Ordering::SeqCst);
 }
 
@@ -943,10 +1014,10 @@ fn sys_ptr_write_verdict(name: &str, intact: bool, checks: u64) -> bool {
     }
 }
 
-/// EL0 payload: `x0..x2 = a0..a2; SVC #nr; exit(0)`.
-fn write_svc3_payload(ptr: *mut u32, nr: u64, a0: u64, a1: u64, a2: u64) {
+/// EL0 payload: `x0..x3 = a0..a3; SVC #nr; exit(0)`.
+fn write_svc4_payload(ptr: *mut u32, nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) {
     let mut p = ptr;
-    for (rd, v) in [(0u32, a0), (1, a1), (2, a2)] {
+    for (rd, v) in [(0u32, a0), (1, a1), (2, a2), (3, a3)] {
         let n = write_imm64(p, rd, v);
         p = unsafe { p.add(n) };
     }
@@ -959,56 +1030,105 @@ fn write_svc3_payload(ptr: *mut u32, nr: u64, a0: u64, a1: u64, a2: u64) {
 
 /// Placeholder argument: "EL0's own execute-only text" (code page + 0x800).
 const XO_ARG: u64 = u64::MAX - 1;
+/// Placeholder argument: "EL0's own RW data page" (`EL0_DATA_VA`), which holds
+/// `SWEEP_DATA_PATH`. Lets a two-pointer syscall pass its first pointer and
+/// fail only on the second.
+const DATA_ARG: u64 = u64::MAX - 2;
+const SWEEP_DATA_PATH: &[u8] = b"/swpold";
+
+/// One ADR-094 sweep case: `(name, nr, a0..a3, access kind, target, error
+/// value, counts)`. `counts` is false for the second pointer of a syscall
+/// that already has a counted case (ADR-114 R2d `fs_rename`, which takes two
+/// pointers), so `syscalls=` still counts syscalls, not arguments.
+type SweepCase = (&'static str, u64, u64, u64, u64, u64, &'static str, &'static str, u64, bool);
 
 /// ADR-094 (G4): every syscall that takes a user pointer, pointed at a page
 /// EL0 may not access that way. Reads target the `_start` stub page; writes
 /// target the payload's own execute-only text. Each call must be refused by
 /// the EL0-permission check (exactly one `SYSPTR_DENIED` increment) and
-/// return that syscall's error value. One line per syscall, then a summary.
+/// return that syscall's error value. One line per case, then a summary.
 fn sys_ptr_sweep() -> bool {
     let stub = paging::KERNEL_TEXT;
-    let cases: [(&str, u64, u64, u64, u64, &str, &str, u64); 8] = [
-        ("uart_write", SYS_UART_WRITE, stub, 8, 0, "read", "kernel-stub", 0),
-        ("fs_create", SYS_FS_CREATE, stub, 8, 0, "read", "kernel-stub", 0),
-        ("fs_open", SYS_FS_OPEN, stub, 8, 0, "read", "kernel-stub", 0),
-        ("fs_mkdir", SYS_FS_MKDIR, stub, 8, 0, "read", "kernel-stub", FS_MKDIR_BAD_PATH),
-        ("fs_unlink", SYS_FS_UNLINK, stub, 8, 0, "read", "kernel-stub", FS_UNLINK_BAD_PATH),
-        ("fs_write", SYS_FS_WRITE, 1, stub, 8, "read", "kernel-stub", 0),
-        ("fs_read", SYS_FS_READ, 1, XO_ARG, 8, "write", "xo-text", FS_ERR),
-        ("net_mac", SYS_NET_MAC, XO_ARG, NET_MAC_LEN, 0, "write", "xo-text", 0),
+    let cases: [SweepCase; 10] = [
+        ("uart_write", SYS_UART_WRITE, stub, 8, 0, 0, "read", "kernel-stub", 0, true),
+        ("fs_create", SYS_FS_CREATE, stub, 8, 0, 0, "read", "kernel-stub", 0, true),
+        ("fs_open", SYS_FS_OPEN, stub, 8, 0, 0, "read", "kernel-stub", 0, true),
+        ("fs_mkdir", SYS_FS_MKDIR, stub, 8, 0, 0, "read", "kernel-stub", FS_MKDIR_BAD_PATH, true),
+        ("fs_unlink", SYS_FS_UNLINK, stub, 8, 0, 0, "read", "kernel-stub", FS_UNLINK_BAD_PATH, true),
+        ("fs_rename", SYS_FS_RENAME, stub, 8, stub, 8, "read", "kernel-stub", FS_RENAME_BAD_PATH, true),
+        ("fs_rename_new", SYS_FS_RENAME, DATA_ARG, SWEEP_DATA_PATH.len() as u64, stub, 8, "read", "kernel-stub", FS_RENAME_BAD_PATH, false),
+        ("fs_write", SYS_FS_WRITE, 1, stub, 8, 0, "read", "kernel-stub", 0, true),
+        ("fs_read", SYS_FS_READ, 1, XO_ARG, 8, 0, "write", "xo-text", FS_ERR, true),
+        ("net_mac", SYS_NET_MAC, XO_ARG, NET_MAC_LEN, 0, 0, "write", "xo-text", 0, true),
     ];
-    let mut denied = 0usize;
-    for &(name, nr, a0, a1, a2, kind, target, err) in cases.iter() {
+    let mut passed = [false; 10];
+    for (idx, &(name, nr, a0, a1, a2, a3, kind, target, err, _counts)) in cases.iter().enumerate() {
         let before = SYSPTR_DENIED.load(Ordering::SeqCst);
         LAST_SVC_RET.store(u64::MAX - 7, Ordering::SeqCst);
-        let ran = with_el0_page(|ptr, va| {
-            let fix = |v: u64| if v == XO_ARG { va + 0x800 } else { v };
-            write_svc3_payload(ptr, nr, fix(a0), fix(a1), fix(a2));
-            reset_probe_flags();
-            let user_sp = va + 4096;
-            el0::install_standing(va, user_sp, paging::user_ttbr0());
-            unsafe {
-                exception::eret_to_el0(black_box(va), 0, user_sp);
-            }
-            if el0::is_active() {
-                el0::clear_active();
-                return false;
-            }
-            EXIT_OK.load(Ordering::SeqCst)
-        });
+        let run_case = || {
+            with_el0_page(|ptr, va| {
+                let fix = |v: u64| match v {
+                    XO_ARG => va + 0x800,
+                    DATA_ARG => EL0_DATA_VA,
+                    _ => v,
+                };
+                write_svc4_payload(ptr, nr, fix(a0), fix(a1), fix(a2), fix(a3));
+                reset_probe_flags();
+                let user_sp = va + 4096;
+                el0::install_standing(va, user_sp, paging::user_ttbr0());
+                unsafe {
+                    exception::eret_to_el0(black_box(va), 0, user_sp);
+                }
+                if el0::is_active() {
+                    el0::clear_active();
+                    return false;
+                }
+                EXIT_OK.load(Ordering::SeqCst)
+            })
+        };
+        let ran = if a0 == DATA_ARG {
+            with_el0_data(|data| {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(SWEEP_DATA_PATH.as_ptr(), data, SWEEP_DATA_PATH.len());
+                }
+                run_case()
+            })
+        } else {
+            run_case()
+        };
         let checks = SYSPTR_DENIED.load(Ordering::SeqCst) - before;
         let r = LAST_SVC_RET.load(Ordering::SeqCst);
         let mut w = uart::raw();
         if ran && checks == 1 && r == err {
-            denied += 1;
+            passed[idx] = true;
             let _ = writeln!(w, "el0: sys-ptr denied sys={} nr={} {} {}", name, nr, kind, target);
         } else {
             let _ = writeln!(w, "el0: sys-ptr leaked sys={} nr={} {} {} checks={} ret={:#x}", name, nr, kind, target, checks, r);
         }
     }
+    // A syscall is denied only if its counted case and every follow-on
+    // pointer case of the same syscall were refused.
+    let mut syscalls = 0usize;
+    let mut denied = 0usize;
+    for (i, c) in cases.iter().enumerate() {
+        if !c.9 {
+            continue;
+        }
+        syscalls += 1;
+        let mut ok = passed[i];
+        for (j, d) in cases.iter().enumerate().skip(i + 1) {
+            if d.9 {
+                break;
+            }
+            ok &= passed[j];
+        }
+        if ok {
+            denied += 1;
+        }
+    }
     let mut w = uart::raw();
-    let _ = writeln!(w, "el0: sys-ptr sweep syscalls={} denied={}", cases.len(), denied);
-    denied == cases.len()
+    let _ = writeln!(w, "el0: sys-ptr sweep syscalls={} denied={}", syscalls, denied);
+    denied == syscalls && passed.iter().all(|&p| p)
 }
 
 /// ADR-097: the ADR-094 read check alone, for the live layout report
@@ -1275,9 +1395,26 @@ fn syscall_numbers_are_documented() {
     assert_eq!(svc_a64(SYS_NET_TCP_ECHO), SVC28_A64);
     assert_eq!(svc_a64(SYS_FS_UNLINK), SVC29_A64);
     assert_eq!(SYS_FS_UNLINK, 29);
+    assert_eq!(svc_a64(SYS_FS_RENAME), SVC30_A64);
+    assert_eq!(svc_a64(SYS_FS_SYNC), SVC31_A64);
+    assert_eq!((SYS_FS_RENAME, SYS_FS_SYNC), (30, 31));
     assert_ne!(SYS_EXIT, SVC_PROBE_RETURN);
     assert_ne!(SYS_EXIT, SVC_PROBE_STANDING);
     assert_ne!(SYS_EXIT, SVC_PROBE_RESTORE);
+}
+
+#[cfg(test)]
+#[test_case]
+fn fs_rename_and_sync_codes_fail_closed() {
+    assert_eq!(fs_rename_code(Ok(())), FS_RENAME_OK);
+    assert_eq!(fs_rename_code(Err(vfs::FsError::Missing)), FS_RENAME_MISSING);
+    assert_eq!(fs_rename_code(Err(vfs::FsError::BadPath)), FS_RENAME_BAD_PATH);
+    assert_eq!(fs_rename_code(Err(vfs::FsError::Exists)), FS_ERR);
+    assert_eq!(fs_rename_code(Err(vfs::FsError::BadHandle)), FS_ERR);
+    assert_eq!(fs_rename_code(Err(vfs::FsError::Full)), FS_ERR);
+    assert_eq!(fs_sync_code(Ok(())), FS_SYNC_OK);
+    assert_eq!(fs_sync_code(Err(vfs::FsError::BadHandle)), FS_ERR);
+    assert_eq!(fs_sync_code(Err(vfs::FsError::Missing)), FS_ERR);
 }
 
 #[cfg(test)]
