@@ -2189,14 +2189,46 @@ export CTOS_BLK_IMAGE="$img"
 echo "qemu-smoke: cargo test (semihosting exit)"
 # The cargo runner is scripts/qemu-aarch64.sh. Tests must exit themselves.
 # Belt: do not let a missed SYS_EXIT hang CI.
+test_log=$(mktemp)
 set +e
-timeout 30 cargo test -- --nocapture
+timeout 30 cargo test -- --nocapture >"$test_log" 2>&1
 test_ec=$?
 set -e
+cat "$test_log"
 if [ "$test_ec" -ne 0 ]; then
+    rm -f "$test_log"
     echo "qemu-smoke: cargo test failed (exit $test_ec)" >&2
     exit "$test_ec"
 fi
+# ADR-114 R3 (first slice): fail-closed fault tests (src/workfault.rs). Each
+# test prints one exact line only after every check passed; a missing line,
+# a changed shape or any `workfault: crash-sweep FAIL` fails the smoke.
+# (Group 1 is the leading anchor, so the write count is back-reference 2.)
+if grep -q "workfault: crash-sweep FAIL" "$test_log"; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R3 crash sweep reported a non-fail-closed stop point" >&2
+    exit 1
+fi
+for r3_re in \
+    'workfault: checkers reject half-written, cut, flipped, exit-0-fail, ok-exit-1' \
+    'workfault: injector stop refused=[1-9][0-9]* landed=0' \
+    'workfault: crash-sweep writes=([1-9][0-9]*) stops=\2 old=[1-9][0-9]* new=[0-9]+ torn=0 recovered=\2' \
+    'workfault: no-flush status=1 marker=io workout=old worktmp=gone' \
+    'workfault: input missing=input_missing empty=input_empty workout=old worktmp=gone'; do
+    if ! grep -E -q "(^|[[:space:]])${r3_re}[[:space:]]*\$" "$test_log"; then
+        rm -f "$test_log"
+        echo "qemu-smoke: missing exact ADR-114 R3 line matching '$r3_re'" >&2
+        exit 1
+    fi
+done
+# Negative control for the grep itself: a sweep line with torn=1 must not match.
+if echo "workfault: crash-sweep writes=26 stops=26 old=24 new=1 torn=1 recovered=26" | grep -E -q '(^|[[:space:]])workfault: crash-sweep writes=([1-9][0-9]*) stops=\2 old=[1-9][0-9]* new=[0-9]+ torn=0 recovered=\2[[:space:]]*$'; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R3 sweep check accepted torn=1 (check is not fail-closed)" >&2
+    exit 1
+fi
+echo "qemu-smoke: ADR-114 R3 fault tests ok ($(grep -E -o 'workfault: crash-sweep writes=[0-9]+ stops=[0-9]+ old=[0-9]+ new=[0-9]+ torn=0' "$test_log" | head -n 1); no-flush + missing/empty input fail closed; checker + injector negative controls)"
+rm -f "$test_log"
 
 # Force-fail rebuilds ctos with --features force-fail. On ubuntu-24.04-arm GHA
 # that recompile alone can take ~30s, and ADR-059 /fsdemo + ADR-061 /fatdemo + ADR-062 /yldemo + ADR-068 /netdemo + ADR-071 /udpdemo + ADR-075 /mkdemo + ADR-076 /tcpdemo also lengthen boot —

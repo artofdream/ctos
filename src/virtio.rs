@@ -513,6 +513,15 @@ pub fn read_sector(sector: u64, buf: &mut [u8; SECTOR]) -> bool {
 }
 
 pub fn write_sector(sector: u64, buf: &[u8; SECTOR]) -> bool {
+    // ADR-114 R3 (test builds only): deliberate fault injection.
+    #[cfg(test)]
+    if !fault::before_write(sector) {
+        return false;
+    }
+    write_sector_raw(sector, buf)
+}
+
+fn write_sector_raw(sector: u64, buf: &[u8; SECTOR]) -> bool {
     let dev = DEV.lock();
     let mut tmp = [0u8; SECTOR];
     tmp.copy_from_slice(buf);
@@ -524,9 +533,131 @@ pub fn write_sector(sector: u64, buf: &[u8; SECTOR]) -> bool {
 /// `VIRTIO_BLK_F_FLUSH`, the request timed out, or the status was not OK:
 /// fail closed, never "assumed durable".
 pub fn flush() -> bool {
+    #[cfg(test)]
+    if fault::flush_refused() {
+        return false;
+    }
     let dev = DEV.lock();
     let mut tmp = [0u8; SECTOR];
     xfer_op(&dev, addr_of_mut!(DMA), BLK_T_FLUSH, 0, &mut tmp)
+}
+
+/// ADR-114 R3: deliberate faults on the primary disk, `cargo test` builds
+/// only (never in the boot kernel). Models, in QEMU only:
+/// - a **stop** after `n` more sector writes (`stop_after_writes`): every
+///   later write and flush is refused and never reaches the image, so the
+///   image is exactly what a power cut at that point would leave (there is
+///   no kernel block cache; reads still work, as after a reboot);
+/// - a device **without `VIRTIO_BLK_F_FLUSH`** (`no_flush`).
+///
+/// An undo log records the old contents of every sector written while it is
+/// on, so a test can put the image back byte for byte. Not real hardware,
+/// not a torn-sector model (a 512-byte write is assumed whole).
+#[cfg(test)]
+pub mod fault {
+    use super::{read_sector, write_sector_raw, SECTOR};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use spin::Mutex;
+
+    const UNDO_MAX: usize = 160;
+    static BUDGET: AtomicU64 = AtomicU64::new(u64::MAX);
+    static NO_FLUSH: AtomicBool = AtomicBool::new(false);
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    static UNDO_ON: AtomicBool = AtomicBool::new(false);
+    static UNDO_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+    struct Undo {
+        n: usize,
+        lba: [u64; UNDO_MAX],
+        data: [[u8; SECTOR]; UNDO_MAX],
+    }
+    static UNDO: Mutex<Undo> = Mutex::new(Undo {
+        n: 0,
+        lba: [0; UNDO_MAX],
+        data: [[0; SECTOR]; UNDO_MAX],
+    });
+
+    /// Allow `n` more writes, then refuse every write and flush (a stop).
+    pub fn stop_after_writes(n: u64) {
+        BUDGET.store(n, Ordering::SeqCst);
+    }
+    pub fn no_flush(on: bool) {
+        NO_FLUSH.store(on, Ordering::SeqCst);
+    }
+    /// Clear injected faults (the undo log is untouched).
+    pub fn clear() {
+        BUDGET.store(u64::MAX, Ordering::SeqCst);
+        NO_FLUSH.store(false, Ordering::SeqCst);
+    }
+    pub fn refused() -> u64 {
+        REFUSED.load(Ordering::SeqCst)
+    }
+    pub fn writes() -> u64 {
+        WRITES.load(Ordering::SeqCst)
+    }
+    pub fn reset_counters() {
+        REFUSED.store(0, Ordering::SeqCst);
+        WRITES.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn flush_refused() -> bool {
+        if NO_FLUSH.load(Ordering::SeqCst) || BUDGET.load(Ordering::SeqCst) == 0 {
+            REFUSED.fetch_add(1, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn before_write(lba: u64) -> bool {
+        let b = BUDGET.load(Ordering::SeqCst);
+        if b == 0 {
+            REFUSED.fetch_add(1, Ordering::SeqCst);
+            return false;
+        }
+        if b != u64::MAX {
+            BUDGET.store(b - 1, Ordering::SeqCst);
+        }
+        if UNDO_ON.load(Ordering::SeqCst) {
+            let mut old = [0u8; SECTOR];
+            let mut u = UNDO.lock();
+            if u.n == UNDO_MAX || !read_sector(lba, &mut old) {
+                // Fail closed: a write the test could not undo never happens.
+                UNDO_OVERFLOW.store(true, Ordering::SeqCst);
+                REFUSED.fetch_add(1, Ordering::SeqCst);
+                return false;
+            }
+            let i = u.n;
+            u.lba[i] = lba;
+            u.data[i] = old;
+            u.n += 1;
+        }
+        WRITES.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// Start recording old sector contents (empties the log).
+    pub fn undo_begin() {
+        UNDO.lock().n = 0;
+        UNDO_OVERFLOW.store(false, Ordering::SeqCst);
+        UNDO_ON.store(true, Ordering::SeqCst);
+    }
+
+    /// Clear faults and write every logged sector back, newest first.
+    /// `false` if the log overflowed or a restore write failed.
+    pub fn undo_restore() -> bool {
+        clear();
+        UNDO_ON.store(false, Ordering::SeqCst);
+        let mut u = UNDO.lock();
+        let mut ok = !UNDO_OVERFLOW.load(Ordering::SeqCst);
+        while u.n > 0 {
+            u.n -= 1;
+            let i = u.n;
+            let (lba, data) = (u.lba[i], u.data[i]);
+            ok &= write_sector_raw(lba, &data);
+        }
+        ok
+    }
 }
 
 /// ADR-114 R2d: the primary disk accepts `BLK_T_FLUSH`.

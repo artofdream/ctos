@@ -632,6 +632,37 @@ pub(crate) fn run_image_expecting_uart_range(
         && syscall::yield_count() >= 1
 }
 
+/// ADR-114 R3 (test builds): map `elf`, `ERET`, and return the app's
+/// `SYS_EXIT` status, or `None` if it did not exit cleanly.
+#[cfg(test)]
+pub(crate) fn run_image_status(elf: &[u8]) -> Option<u64> {
+    if el0::is_active() || !paging::user_map_ready() {
+        return None;
+    }
+    let img = parse_elf64(elf).ok()?;
+    syscall::reset_probe_flags();
+    syscall::clear_last_uart_bytes();
+    let (entry, pages, stack) = load_image(elf, &img).ok()?;
+    let Some((stack_va, stack_pa)) = stack else {
+        teardown(&pages, None);
+        return None;
+    };
+    let user_sp = stack_va + PAGE;
+    el0::install_standing(entry, user_sp, paging::user_ttbr0());
+    unsafe {
+        exception::eret_to_el0(black_box(entry), 0, user_sp);
+    }
+    teardown(&pages, Some((stack_va, stack_pa)));
+    if el0::is_active() {
+        el0::clear_active();
+        return None;
+    }
+    if !syscall::exit_seen() {
+        return None;
+    }
+    Some(syscall::last_exit_status())
+}
+
 fn run_loaded() -> bool {
     let Some(elf) = hello_elf() else {
         return false;

@@ -1466,6 +1466,17 @@ pub fn sync(fd: u32) -> Result<(), FsError> {
     FAT.lock().sync(fd)
 }
 
+/// ADR-114 R3 (test builds): forget every open handle, as a reboot would.
+/// `Fat16` keeps only geometry and handles in RAM (no FAT / dirent / data
+/// cache), so after this every lookup reads the image as a fresh mount would.
+#[cfg(test)]
+pub fn drop_handles() {
+    let mut f = FAT.lock();
+    for h in f.handles.iter_mut() {
+        *h = FatHandle::empty();
+    }
+}
+
 /// True if a FAT16 directory dirent exists for `path` (root or one nested).
 pub fn has_dir(path: &str) -> bool {
     match parse_dir_path(path) {

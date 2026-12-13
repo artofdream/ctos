@@ -1,0 +1,274 @@
+//! ADR-114 R3 (first slice): fail-closed fault tests for the record app
+//! path (`/workapp`, `/workin`, `/worktmp`, `/workout`, `fs_rename` SYS 30,
+//! `fs_sync` SYS 31). `cargo test` builds only; QEMU `virt` only, not real
+//! hardware. Faults come from `virtio::fault` (a stop after N sector writes,
+//! a device without flush) and from replacing `/workin`.
+//!
+//! Fail closed here means, for every injected fault:
+//! - the app never prints `work: ok` and never exits 0;
+//! - its final marker is exactly the expected `work: fail reason=<token>`;
+//! - after a "reboot" (all handles dropped; the image read fresh) `/workout`
+//!   is byte for byte the previous complete result or the complete new one,
+//!   never anything else;
+//! - a clean re-run from that state prints `work: ok` and writes the golden
+//!   `/workout` with no `/worktmp` left.
+//!
+//! Not proven: torn 512-byte sector writes, power loss on a real device,
+//! reordering by a device cache. The FAT rename is **not crash-atomic** and
+//! `fs_sync` is **not power-loss proof**; this only shows that each stop
+//! point the kernel can produce leaves old-or-new. A **virtual SError**
+//! during a run is not injected here; it keeps the existing fail-closed path
+//! (ADR-053 / ADR-111 / ADR-112). ctos is a research / teaching kernel, not
+//! a secure OS.
+
+use alloc::vec::Vec;
+
+use crate::fat;
+use crate::println;
+use crate::syscall;
+use crate::virtio::fault;
+use crate::workapp;
+
+const OUT: &str = "/workout";
+const TMP: &str = "/worktmp";
+const IN: &str = "/workin";
+const IN_SAVE: &str = "/worksav";
+/// The committed R1 golden output (test-only compare data, not an app image).
+const NEW: &[u8] = include_bytes!("../tests/fixtures/adr114/workout");
+/// A synthetic previous complete result, different from `NEW`.
+const OLD: &[u8] = b"7,7,0000\nok=1 rejected=0\n";
+const OK_PREFIX: &[u8] = b"work: ok records=33 rejected=22 ticks=";
+const FAIL_IO: &[u8] = b"work: fail reason=io\n";
+const FAIL_MISSING: &[u8] = b"work: fail reason=input_missing\n";
+const FAIL_EMPTY: &[u8] = b"work: fail reason=input_empty\n";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Seen {
+    Old,
+    New,
+    Bad,
+}
+
+/// `/workout` must be exactly the old or the new complete file.
+fn classify(out: Option<&[u8]>) -> Seen {
+    match out {
+        Some(b) if b == OLD => Seen::Old,
+        Some(b) if b == NEW => Seen::New,
+        _ => Seen::Bad,
+    }
+}
+
+/// Success needs exit 0 **and** the exact golden marker shape.
+fn is_ok_run(status: Option<u64>, m: &[u8]) -> bool {
+    status == Some(0)
+        && m.len() > OK_PREFIX.len() + 1
+        && m.starts_with(OK_PREFIX)
+        && m[m.len() - 1] == b'\n'
+        && m[OK_PREFIX.len()] != b'0'
+        && m[OK_PREFIX.len()..m.len() - 1].iter().all(|c| c.is_ascii_digit())
+}
+
+/// Failure needs exit 1 **and** this exact marker.
+fn is_fail(status: Option<u64>, m: &[u8], want: &[u8]) -> bool {
+    status == Some(1) && m == want
+}
+
+fn run_app(elf: &[u8]) -> (Option<u64>, Vec<u8>) {
+    let st = crate::loader::run_image_status(elf);
+    let mut b = [0u8; syscall::UART_WRITE_MAX as usize];
+    let n = syscall::last_uart_bytes(&mut b);
+    (st, b[..n].to_vec())
+}
+
+fn get(path: &str) -> Option<Vec<u8>> {
+    fat::read_file(path, 1024)
+}
+
+fn put(path: &str, bytes: &[u8]) -> bool {
+    let _ = fat::unlink(path);
+    let Ok(fd) = fat::create(path) else {
+        return false;
+    };
+    let mut ok = true;
+    for c in bytes.chunks(64) {
+        ok &= fat::write(fd, c) == Ok(c.len());
+    }
+    fat::close(fd).is_ok() && ok
+}
+
+fn reboot() {
+    fat::drop_handles();
+}
+
+fn elf() -> Vec<u8> {
+    workapp::read_slot().expect("FAT /workapp must be the published work-libctos ELF")
+}
+
+/// Clean run: golden `/workout`, no `/worktmp`.
+fn clean_run_is_golden(elf: &[u8]) -> bool {
+    let (st, m) = run_app(elf);
+    reboot();
+    is_ok_run(st, &m) && classify(get(OUT).as_deref()) == Seen::New && !fat::has_name(TMP)
+}
+
+/// Previous complete `/workout` plus a stale two-cluster `/worktmp`.
+fn seed_old() {
+    assert!(put(OUT, OLD), "seed old /workout");
+    assert!(put(TMP, &[b'x'; 600]), "seed stale /worktmp");
+    reboot();
+    assert_eq!(classify(get(OUT).as_deref()), Seen::Old);
+}
+
+#[test_case]
+fn r3_checkers_catch_bad_states() {
+    // Negative controls: the checks below must reject these, or every
+    // R3 test would pass on a broken build.
+    assert_eq!(classify(None), Seen::Bad);
+    assert_eq!(classify(Some(&NEW[..NEW.len() / 2])), Seen::Bad, "half-written /workout");
+    let no_trailer = &NEW[..NEW.len() - 1];
+    assert_eq!(classify(Some(no_trailer)), Seen::Bad, "trailer cut");
+    let mut flipped = NEW.to_vec();
+    flipped[0] ^= 1;
+    assert_eq!(classify(Some(&flipped)), Seen::Bad, "one flipped byte");
+    assert!(!is_ok_run(Some(1), b"work: ok records=33 rejected=22 ticks=5\n"));
+    assert!(!is_ok_run(Some(0), b"work: fail reason=io\n"));
+    assert!(!is_ok_run(Some(0), b"work: ok records=33 rejected=22 ticks=0\n"));
+    assert!(!is_fail(Some(0), FAIL_IO, FAIL_IO), "exit 0 with a fail marker");
+    assert!(!is_fail(Some(1), b"work: ok records=33 rejected=22 ticks=5\n", FAIL_IO));
+    assert!(!is_fail(None, FAIL_IO, FAIL_IO), "no clean exit");
+    println!("workfault: checkers reject half-written, cut, flipped, exit-0-fail, ok-exit-1");
+}
+
+#[test_case]
+fn r3_injector_really_stops_writes() {
+    // Negative control for the injector itself: with a zero write budget a
+    // FAT create must fail and must not reach the image.
+    fault::undo_begin();
+    fault::reset_counters();
+    fault::stop_after_writes(0);
+    let made = put("/r3probe", b"must-not-land");
+    let refused = fault::refused();
+    fault::clear();
+    reboot();
+    let landed = fat::has_name("/r3probe");
+    assert!(fault::undo_restore());
+    reboot();
+    assert!(!made, "a write past the stop point must fail");
+    assert!(refused > 0, "the injector must have refused writes");
+    assert!(!landed, "a refused write must not reach the image");
+    println!("workfault: injector stop refused={} landed=0", refused);
+}
+
+/// ADR-114 R3 criterion 4 (interrupted write), in-guest form: stop the disk
+/// after k sector writes for every k a clean run makes.
+#[test_case]
+fn r3_crash_sweep_keeps_old_or_new_workout() {
+    let elf = elf();
+    seed_old();
+    // Count the writes of one clean run (then undo it).
+    fault::undo_begin();
+    fault::reset_counters();
+    let (st, m) = run_app(&elf);
+    let w = fault::writes();
+    reboot();
+    let got = classify(get(OUT).as_deref());
+    assert!(fault::undo_restore(), "undo log must restore the image");
+    reboot();
+    assert!(is_ok_run(st, &m), "control run must succeed");
+    assert_eq!(got, Seen::New, "control run must write the golden /workout");
+    assert!(w > 0, "a run must write");
+    assert_eq!(classify(get(OUT).as_deref()), Seen::Old, "undo must bring back the old /workout");
+
+    let (mut old_n, mut new_n) = (0u64, 0u64);
+    for k in 0..w {
+        fault::undo_begin();
+        fault::reset_counters();
+        fault::stop_after_writes(k);
+        let (st, m) = run_app(&elf);
+        let refused = fault::refused();
+        fault::clear();
+        reboot();
+        let seen = classify(get(OUT).as_deref());
+        let recovered = clean_run_is_golden(&elf);
+        let restored = fault::undo_restore();
+        reboot();
+        if !is_fail(st, &m, FAIL_IO) || refused == 0 || seen == Seen::Bad || !recovered || !restored {
+            println!(
+                "workfault: crash-sweep FAIL k={} of {} status={:?} marker={:?} refused={} seen={:?} recovered={} restored={}",
+                k,
+                w,
+                st,
+                core::str::from_utf8(&m).unwrap_or("?"),
+                refused,
+                seen,
+                recovered,
+                restored
+            );
+            panic!("ADR-114 R3 crash sweep not fail-closed");
+        }
+        match seen {
+            Seen::Old => old_n += 1,
+            _ => new_n += 1,
+        }
+    }
+    assert_eq!(classify(get(OUT).as_deref()), Seen::Old);
+    assert!(old_n > 0, "early stops must keep the old /workout");
+    assert!(clean_run_is_golden(&elf), "final clean run");
+    println!("workfault: crash-sweep writes={} stops={} old={} new={} torn=0 recovered={}", w, w, old_n, new_n, w);
+}
+
+/// A device without `VIRTIO_BLK_F_FLUSH`: `fs_sync` must fail, so the run
+/// must fail and never rename an unsynced temp over `/workout`.
+#[test_case]
+fn r3_no_flush_device_fails_closed() {
+    let elf = elf();
+    seed_old();
+    fault::reset_counters();
+    fault::no_flush(true);
+    let (st, m) = run_app(&elf);
+    let refused = fault::refused();
+    fault::clear();
+    reboot();
+    let seen = classify(get(OUT).as_deref());
+    let tmp_left = fat::has_name(TMP);
+    let recovered = clean_run_is_golden(&elf);
+    assert!(is_fail(st, &m, FAIL_IO), "no-flush run must print work: fail reason=io and exit 1");
+    assert!(refused > 0, "the flush must have been refused");
+    assert_eq!(seen, Seen::Old, "no-flush run must keep the previous /workout");
+    assert!(!tmp_left, "a failed run removes its /worktmp");
+    assert!(recovered);
+    println!("workfault: no-flush status=1 marker=io workout=old worktmp=gone");
+}
+
+/// R3 criterion 1 (whole-run input failures that fit `FILE_MAX`).
+#[test_case]
+fn r3_missing_and_empty_input_fail_closed() {
+    let elf = elf();
+    seed_old();
+    assert!(fat::rename(IN, IN_SAVE).is_ok(), "park /workin");
+    reboot();
+    let (st1, m1) = run_app(&elf);
+    reboot();
+    let seen1 = classify(get(OUT).as_deref());
+    let tmp1 = fat::has_name(TMP);
+    let empty_ok = match fat::create(IN) {
+        Ok(fd) => fat::close(fd).is_ok(),
+        Err(_) => false,
+    };
+    let (st2, m2) = run_app(&elf);
+    reboot();
+    let seen2 = classify(get(OUT).as_deref());
+    let tmp2 = fat::has_name(TMP);
+    let _ = fat::unlink(IN);
+    assert!(fat::rename(IN_SAVE, IN).is_ok(), "restore /workin");
+    reboot();
+    let recovered = clean_run_is_golden(&elf);
+    assert!(is_fail(st1, &m1, FAIL_MISSING), "missing /workin");
+    assert!(empty_ok, "create empty /workin");
+    assert!(is_fail(st2, &m2, FAIL_EMPTY), "empty /workin");
+    assert_eq!((seen1, seen2), (Seen::Old, Seen::Old), "input failures keep the previous /workout");
+    assert!(!tmp1, "missing-input run leaves no /worktmp");
+    assert!(!tmp2, "empty-input run leaves no /worktmp");
+    assert!(recovered);
+    println!("workfault: input missing=input_missing empty=input_empty workout=old worktmp=gone");
+}

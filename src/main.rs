@@ -22,6 +22,8 @@ mod udpdemo;
 mod mkdemo;
 mod tcpdemo;
 mod workapp;
+#[cfg(test)]
+mod workfault;
 mod tcpin;
 mod frame;
 mod gic;
