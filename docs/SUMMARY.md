@@ -147,7 +147,7 @@
   - [ADR-114 R2a: EL0 fs_unlink (SYS 29) (Proposed; no claim change)](03-adr/ADR-114-r2a-el0-fs-unlink.md)
   - [ADR-114 R2b: record-processing app work-libctos on FAT /workapp (Proposed; no claim change)](03-adr/ADR-114-r2b-work-app.md)
   - [ADR-114 R2c: run timing ticks= on the work: ok marker (Proposed; no claim change)](03-adr/ADR-114-r2c-ticks.md)
-  - [ADR-114 R2d: EL0 fs_rename (SYS 30) and fs_sync (SYS 31), replace and durability point (Proposed; no claim change)](03-adr/ADR-114-r2d-rename-sync.md)
+  - [ADR-114 R2d: EL0 fs_rename (SYS 30) and fs_sync (SYS 31), replace and durability point (Accepted 2026-12-13; no claim change)](03-adr/ADR-114-r2d-rename-sync.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap
