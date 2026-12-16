@@ -49,3 +49,4 @@ The **virtual SError** during an app run (next, separate PR); input over `FILE_M
 
 - Boot-kernel change in `src/fat.rs` (read errors in directory lookups are I/O errors). Test-only changes in `src/virtio.rs`; new tests in `src/workfault.rs`; smoke checks.
 - New ledger row **Unknown** until the user merges and main CI is green; then it can move by evidence.
+- CI note: the first CI run of this PR failed because `cargo test` hit the smoke's 30 s wall (exit 124) during the sticky sweep; the once sweep had passed. The wall is now `CTOS_TEST_TIMEOUT` (default 180 s), still only a belt against a hang.

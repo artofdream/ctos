@@ -2191,7 +2191,10 @@ echo "qemu-smoke: cargo test (semihosting exit)"
 # Belt: do not let a missed SYS_EXIT hang CI.
 test_log=$(mktemp)
 set +e
-timeout 30 cargo test -- --nocapture >"$test_log" 2>&1
+# ADR-114 R3b: the two read-error sweeps (250 faults each, plus a recovery run)
+# outgrew the old 30 s wall on CI (cargo test exit 124). Belt against a hang only.
+TEST_TIMEOUT_SECS="${CTOS_TEST_TIMEOUT:-180}"
+timeout "$TEST_TIMEOUT_SECS" cargo test -- --nocapture >"$test_log" 2>&1
 test_ec=$?
 set -e
 cat "$test_log"
