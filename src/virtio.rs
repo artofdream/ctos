@@ -508,6 +508,15 @@ pub fn capacity() -> u64 {
 }
 
 pub fn read_sector(sector: u64, buf: &mut [u8; SECTOR]) -> bool {
+    // ADR-114 R3b (test builds only): deliberate read-error injection.
+    #[cfg(test)]
+    if !fault::before_read(sector) {
+        return false;
+    }
+    read_sector_raw(sector, buf)
+}
+
+fn read_sector_raw(sector: u64, buf: &mut [u8; SECTOR]) -> bool {
     let dev = DEV.lock();
     xfer(&dev, addr_of_mut!(DMA), false, sector, buf)
 }
@@ -555,7 +564,7 @@ pub fn flush() -> bool {
 /// not a torn-sector model (a 512-byte write is assumed whole).
 #[cfg(test)]
 pub mod fault {
-    use super::{read_sector, write_sector_raw, SECTOR};
+    use super::{read_sector_raw, write_sector_raw, SECTOR};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use spin::Mutex;
 
@@ -566,6 +575,87 @@ pub mod fault {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     static UNDO_ON: AtomicBool = AtomicBool::new(false);
     static UNDO_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+    // ADR-114 R3b read faults. READ_AT = index of the first refused read
+    // (u64::MAX = none). READ_STICKY: refuse that read and every later one;
+    // otherwise refuse only that one read. Reads are counted from arming.
+    static READ_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static READ_STICKY: AtomicBool = AtomicBool::new(false);
+    static READS: AtomicU64 = AtomicU64::new(0);
+    static READ_REFUSED: AtomicU64 = AtomicU64::new(0);
+    /// 0 nothing, 1 metadata (FAT), 2 root dirent area, 3 data clusters, 4 other.
+    static READ_FAIL_CLASS: AtomicU64 = AtomicU64::new(0);
+    static GEO: Mutex<[u32; 3]> = Mutex::new([0; 3]); // reserved, root_sec, first_data
+
+    /// Refuse read number `k` (0-based) only.
+    pub fn fail_read_once(k: u64) {
+        READ_AT.store(k, Ordering::SeqCst);
+        READ_STICKY.store(false, Ordering::SeqCst);
+    }
+    /// Refuse read number `k` and every later read (a disk that stays bad).
+    pub fn fail_reads_from(k: u64) {
+        READ_AT.store(k, Ordering::SeqCst);
+        READ_STICKY.store(true, Ordering::SeqCst);
+    }
+    pub fn reads() -> u64 {
+        READS.load(Ordering::SeqCst)
+    }
+    pub fn read_refused() -> u64 {
+        READ_REFUSED.load(Ordering::SeqCst)
+    }
+    pub fn read_fail_class() -> u64 {
+        READ_FAIL_CLASS.load(Ordering::SeqCst)
+    }
+    pub fn reset_read_counters() {
+        READS.store(0, Ordering::SeqCst);
+        READ_REFUSED.store(0, Ordering::SeqCst);
+        READ_FAIL_CLASS.store(0, Ordering::SeqCst);
+    }
+
+    /// Classify an LBA on the FAT16 layout read from the boot sector.
+    fn classify(lba: u64) -> u64 {
+        let mut g = *GEO.lock();
+        if g[2] == 0 {
+            let mut b = [0u8; SECTOR];
+            if !read_sector_raw(0, &mut b) {
+                return 4;
+            }
+            let reserved = u16::from_le_bytes([b[14], b[15]]) as u32;
+            let fats = b[16] as u32;
+            let root_ents = u16::from_le_bytes([b[17], b[18]]) as u32;
+            let fat_sz = u16::from_le_bytes([b[22], b[23]]) as u32;
+            let root_sec = reserved + fats * fat_sz;
+            let root_secs = (root_ents * 32 + 511) / 512;
+            g = [reserved, root_sec, root_sec + root_secs];
+            *GEO.lock() = g;
+        }
+        if lba == 0 {
+            4
+        } else if lba < g[1] as u64 {
+            1
+        } else if lba < g[2] as u64 {
+            2
+        } else {
+            3
+        }
+    }
+
+    pub(super) fn before_read(lba: u64) -> bool {
+        let at = READ_AT.load(Ordering::SeqCst);
+        if at == u64::MAX {
+            return true;
+        }
+        let i = READS.fetch_add(1, Ordering::SeqCst);
+        let hit = if READ_STICKY.load(Ordering::SeqCst) { i >= at } else { i == at };
+        if hit {
+            READ_REFUSED.fetch_add(1, Ordering::SeqCst);
+            if READ_FAIL_CLASS.load(Ordering::SeqCst) == 0 {
+                READ_FAIL_CLASS.store(classify(lba), Ordering::SeqCst);
+            }
+            return false;
+        }
+        true
+    }
 
     struct Undo {
         n: usize,
@@ -589,6 +679,7 @@ pub mod fault {
     pub fn clear() {
         BUDGET.store(u64::MAX, Ordering::SeqCst);
         NO_FLUSH.store(false, Ordering::SeqCst);
+        READ_AT.store(u64::MAX, Ordering::SeqCst);
     }
     pub fn refused() -> u64 {
         REFUSED.load(Ordering::SeqCst)
@@ -621,7 +712,7 @@ pub mod fault {
         if UNDO_ON.load(Ordering::SeqCst) {
             let mut old = [0u8; SECTOR];
             let mut u = UNDO.lock();
-            if u.n == UNDO_MAX || !read_sector(lba, &mut old) {
+            if u.n == UNDO_MAX || !read_sector_raw(lba, &mut old) {
                 // Fail closed: a write the test could not undo never happens.
                 UNDO_OVERFLOW.store(true, Ordering::SeqCst);
                 REFUSED.fetch_add(1, Ordering::SeqCst);

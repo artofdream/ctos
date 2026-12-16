@@ -2,7 +2,8 @@
 //! path (`/workapp`, `/workin`, `/worktmp`, `/workout`, `fs_rename` SYS 30,
 //! `fs_sync` SYS 31). `cargo test` builds only; QEMU `virt` only, not real
 //! hardware. Faults come from `virtio::fault` (a stop after N sector writes,
-//! a device without flush) and from replacing `/workin`.
+//! a device without flush), from refusing virtio-blk reads (R3b: one
+//! read only, or that read and every later one) and from replacing `/workin`.
 //!
 //! Fail closed here means, for every injected fault:
 //! - the app never prints `work: ok` and never exits 0;
@@ -271,4 +272,213 @@ fn r3_missing_and_empty_input_fail_closed() {
     assert!(!tmp2, "empty-input run leaves no /worktmp");
     assert!(recovered);
     println!("workfault: input missing=input_missing empty=input_empty workout=old worktmp=gone");
+}
+
+// ---------------------------------------------------------------------------
+// ADR-114 R3b: read I/O errors during the work app run.
+// ---------------------------------------------------------------------------
+
+fn class_char(c: u64) -> char {
+    match c {
+        1 => 'f', // FAT (metadata)
+        2 => 'd', // root directory (dirents)
+        3 => 'c', // data clusters
+        _ => 'o', // boot sector / other
+    }
+}
+
+fn tok(m: &[u8]) -> &'static str {
+    match m {
+        FAIL_IO => "io",
+        FAIL_MISSING => "input_missing",
+        FAIL_EMPTY => "input_empty",
+        _ if m.starts_with(b"work: ok ") => "ok",
+        _ if m.starts_with(b"work: fail ") => "other-fail",
+        _ => "other",
+    }
+}
+
+/// Count the primary-disk reads one clean run makes (then undo it).
+fn count_reads(elf: &[u8]) -> u64 {
+    fault::undo_begin();
+    fault::clear();
+    fault::fail_read_once(u64::MAX - 1); // arm counting, never hit
+    fault::reset_read_counters();
+    let (st, m) = run_app(elf);
+    let r = fault::reads();
+    fault::clear();
+    reboot();
+    let got = classify(get(OUT).as_deref());
+    assert!(fault::undo_restore());
+    reboot();
+    assert!(is_ok_run(st, &m), "control run must succeed");
+    assert_eq!(got, Seen::New);
+    r
+}
+
+struct ReadOutcome {
+    status: Option<u64>,
+    marker: Vec<u8>,
+    refused: u64,
+    class: u64,
+    seen: Seen,
+    tmp_left: bool,
+    recovered: bool,
+    restored: bool,
+}
+
+fn read_fault_run(elf: &[u8], k: u64, sticky: bool) -> ReadOutcome {
+    fault::undo_begin();
+    fault::clear();
+    if sticky {
+        fault::fail_reads_from(k);
+    } else {
+        fault::fail_read_once(k);
+    }
+    fault::reset_read_counters();
+    let (status, marker) = run_app(elf);
+    let refused = fault::read_refused();
+    let class = fault::read_fail_class();
+    fault::clear();
+    reboot();
+    let seen = classify(get(OUT).as_deref());
+    let tmp_left = fat::has_name(TMP);
+    let recovered = clean_run_is_golden(elf);
+    let restored = fault::undo_restore();
+    reboot();
+    ReadOutcome { status, marker, refused, class, seen, tmp_left, recovered, restored }
+}
+
+/// Count live root dirents named `WORKOUT` (duplicates are damage).
+fn workout_dirents() -> usize {
+    let mut b = [0u8; 512];
+    let g = |o: u64, b: &mut [u8; 512]| crate::virtio::read_sector(o, b);
+    if !g(0, &mut b) {
+        return usize::MAX;
+    }
+    let reserved = u16::from_le_bytes([b[14], b[15]]) as u64;
+    let fats = b[16] as u64;
+    let root_ents = u16::from_le_bytes([b[17], b[18]]) as u64;
+    let fat_sz = u16::from_le_bytes([b[22], b[23]]) as u64;
+    let root = reserved + fats * fat_sz;
+    let mut n = 0;
+    for s in 0..(root_ents * 32 + 511) / 512 {
+        if !g(root + s, &mut b) {
+            return usize::MAX;
+        }
+        for i in 0..16 {
+            let e = &b[i * 32..i * 32 + 32];
+            if e[0] == 0 {
+                return n;
+            }
+            if e[0] != 0xE5 && &e[0..11] == b"WORKOUT    " {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+struct SweepTally {
+    io_old: u64,
+    io_new: u64,
+    missing: u64,
+    tmp_left: u64,
+}
+
+/// One read-error sweep. `sticky`: refuse read `k` and every later read;
+/// otherwise refuse only read `k`. Checks, for every `k` in `0..r`:
+/// - the injected read was really refused;
+/// - exit 1 and exactly `work: fail reason=io`, or (proposed default, see
+///   ADR-114 R3b) `work: fail reason=input_missing` when the failed read was
+///   in the root directory while opening `/workin` (EL0 `fs_open` returns 0
+///   for every failure);
+/// - never `work: ok` / exit 0;
+/// - `/workout` byte for byte the old or the golden new file, and exactly one
+///   live `WORKOUT` dirent;
+/// - a clean re-run gives the golden `/workout` and no `/worktmp`.
+fn read_sweep(elf: &[u8], r: u64, sticky: bool) -> SweepTally {
+    let mut t = SweepTally { io_old: 0, io_new: 0, missing: 0, tmp_left: 0 };
+    for k in 0..r {
+        let o = read_fault_run(elf, k, sticky);
+        let names = workout_dirents();
+        let io = is_fail(o.status, &o.marker, FAIL_IO);
+        let missing = is_fail(o.status, &o.marker, FAIL_MISSING) && o.class == 2;
+        let good = o.refused > 0
+            && (io || missing)
+            && (o.seen == Seen::Old || o.seen == Seen::New)
+            && names == 1
+            && o.recovered
+            && o.restored;
+        if !good {
+            println!(
+                "workfault: read-sweep FAIL {} k={} of {} status={:?} marker={} refused={} class={} seen={:?} workout_dirents={} recovered={} restored={}",
+                if sticky { "sticky" } else { "once" },
+                k, r, o.status, tok(&o.marker), o.refused, class_char(o.class), o.seen, names, o.recovered, o.restored
+            );
+            panic!("ADR-114 R3b read sweep not fail-closed");
+        }
+        if missing {
+            t.missing += 1;
+        } else if o.seen == Seen::Old {
+            t.io_old += 1;
+        } else {
+            t.io_new += 1;
+        }
+        if o.tmp_left {
+            t.tmp_left += 1;
+        }
+    }
+    t
+}
+
+/// Negative control for the read injector: with read 0 refused, opening
+/// `/workin` must fail to find it.
+#[test_case]
+fn r3b_read_injector_really_refuses() {
+    fault::clear();
+    fault::fail_read_once(0);
+    fault::reset_read_counters();
+    let opened = fat::open(IN).is_ok();
+    let refused = fault::read_refused();
+    fault::clear();
+    let opened_after = fat::open(IN).map(|fd| fat::close(fd).is_ok()).unwrap_or(false);
+    assert!(!opened, "a refused read must make the lookup fail");
+    assert!(refused > 0, "the injector must have refused a read");
+    assert!(opened_after, "after clearing, /workin opens again");
+    println!("workfault: read injector refused={} opened=0 reopened=1", refused);
+}
+
+/// ADR-114 R3b: fail one virtio-blk read of the run, for every read the run
+/// makes (250 today).
+#[test_case]
+fn r3b_read_error_once_sweep_fails_closed() {
+    let elf = elf();
+    seed_old();
+    let r = count_reads(&elf);
+    assert!(r > 0);
+    let t = read_sweep(&elf, r, false);
+    assert_eq!(t.io_old + t.io_new + t.missing, r);
+    assert!(clean_run_is_golden(&elf));
+    println!(
+        "workfault: read-once-sweep reads={} faults={} io_old={} io_new={} missing_old={} ok=0 dup=0 tmp_left={} recovered={}",
+        r, r, t.io_old, t.io_new, t.missing, t.tmp_left, r
+    );
+}
+
+/// ADR-114 R3b: fail read `k` and every later read (a disk that stays bad),
+/// for every `k`.
+#[test_case]
+fn r3b_read_error_sticky_sweep_fails_closed() {
+    let elf = elf();
+    seed_old();
+    let r = count_reads(&elf);
+    assert!(r > 0);
+    let t = read_sweep(&elf, r, true);
+    assert_eq!(t.io_old + t.io_new + t.missing, r);
+    assert!(clean_run_is_golden(&elf));
+    println!(
+        "workfault: read-sticky-sweep reads={} faults={} io_old={} io_new={} missing_old={} ok=0 dup=0 tmp_left={} recovered={}",
+        r, r, t.io_old, t.io_new, t.missing, t.tmp_left, r
+    );
 }
