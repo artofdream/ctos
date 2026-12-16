@@ -2259,6 +2259,29 @@ if echo "workfault: read-once-sweep reads=250 faults=250 io_old=245 io_new=3 mis
     exit 1
 fi
 echo "qemu-smoke: ADR-114 R3b read-error tests ok ($(grep -E -o 'workfault: read-(once|sticky)-sweep reads=[0-9]+ faults=[0-9]+ io_old=[0-9]+ io_new=[0-9]+ missing_old=0 ok=0 dup=0 tmp_left=[0-9]+ recovered=[0-9]+' "$test_log" | tr '\n' ';'))"
+# ADR-114 R3c: a virtual SError during the work app run. EL0 and EL1 run
+# with PSTATE.A masked, so the kernel checks ISR_EL1.A before every public
+# SVC and after an EL0 run, and hard-stops (park) if an SError is pending.
+# The default boot cannot raise one; here: no false stop (exact line), and
+# the two checks must still be wired. The positive sweep (EL2 shim) is the
+# opt-in scripts/workapp-vserror-smoke.sh.
+if ! grep -E -q '(^|[[:space:]])workfault: serror-pending idle=0 clean-run=golden[[:space:]]*$' "$test_log"; then
+    rm -f "$test_log"
+    echo "qemu-smoke: missing exact ADR-114 R3c line 'workfault: serror-pending idle=0 clean-run=golden'" >&2
+    exit 1
+fi
+if ! grep -q '^    crate::exception::stop_if_serror_pending_svc(nr);$' "$ROOT/src/syscall.rs" \
+    || [ "$(grep -c '^    exception::stop_if_serror_pending_return();$' "$ROOT/src/loader.rs")" -lt 3 ]; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R3c pending-SError checks are not wired (src/syscall.rs dispatch + src/loader.rs el0 returns)" >&2
+    exit 1
+fi
+if grep -q '^default = .*workapp-vserror' "$ROOT/Cargo.toml"; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R3c test feature workapp-vserror must stay opt-in" >&2
+    exit 1
+fi
+echo "qemu-smoke: ADR-114 R3c pending-SError hard stop wired (svc + el0-return); workfault: serror-pending idle=0 clean-run=golden"
 rm -f "$test_log"
 
 # Force-fail rebuilds ctos with --features force-fail. On ubuntu-24.04-arm GHA

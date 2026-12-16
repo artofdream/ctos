@@ -9,8 +9,10 @@ extern crate alloc;
 
 mod asid;
 mod el0;
-#[cfg(feature = "el2-vserror")]
+#[cfg(any(feature = "el2-vserror", feature = "workapp-vserror"))]
 mod el2;
+#[cfg(feature = "workapp-vserror")]
+mod wvserror;
 mod exception;
 mod fat;
 mod fat32;

@@ -375,7 +375,13 @@ fn mov_reg(rd: u32, rn: u32) -> u32 {
 /// Dispatch a public ABI `SVC`. Probe immediates 0–2 stay in `exception`.
 pub fn dispatch(ctx: &mut ExceptionContext) -> Option<SvcAction> {
     let nr = ctx.esr & 0xffff;
+    // ADR-114 R3c: EL0 and EL1 run with PSTATE.A masked, so an SError that
+    // became pending while the app ran is never taken on its own. Check
+    // ISR_EL1.A before every public call and hard-stop (fail closed).
+    crate::exception::stop_if_serror_pending_svc(nr);
     let r = dispatch_inner(ctx, nr);
+    #[cfg(feature = "workapp-vserror")]
+    crate::wvserror::after_svc(nr);
     if r.is_some() && nr != SYS_EXIT {
         LAST_SVC_RET.store(ctx.x[0], Ordering::SeqCst);
     }

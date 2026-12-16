@@ -614,9 +614,16 @@ pub(crate) fn run_image_expecting_uart_range(
     };
     let user_sp = stack_va + PAGE;
     el0::install_standing(entry, user_sp, paging::user_ttbr0());
+    #[cfg(feature = "workapp-vserror")]
+    crate::wvserror::before_eret();
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
     }
+    // ADR-114 R3c: an SError that became pending during the last call
+    // (SYS_EXIT) is not taken either; hard-stop before trusting the run.
+    exception::stop_if_serror_pending_return();
+    #[cfg(feature = "workapp-vserror")]
+    crate::wvserror::after_run();
     teardown(&pages, Some((stack_va, stack_pa)));
     if el0::is_active() {
         el0::clear_active();
@@ -652,6 +659,7 @@ pub(crate) fn run_image_status(elf: &[u8]) -> Option<u64> {
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
     }
+    exception::stop_if_serror_pending_return();
     teardown(&pages, Some((stack_va, stack_pa)));
     if el0::is_active() {
         el0::clear_active();
@@ -701,6 +709,7 @@ pub(crate) fn run_hello_as_task() -> bool {
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
     }
+    exception::stop_if_serror_pending_return();
     teardown(&pages, Some((stack_va, stack_pa)));
     if el0::is_active() {
         el0::clear_active();

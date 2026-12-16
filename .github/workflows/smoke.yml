@@ -112,7 +112,7 @@ jobs:
     # full image, plus three negatives. NOT a required check; no claim change.
     name: QEMU EL2 shim virtual SError (opt-in, ADR-111; not required)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
@@ -129,3 +129,9 @@ jobs:
 
       - name: Virtual SError via EL2 shim + negatives
         run: ./scripts/el2-vserror-smoke.sh
+
+      # ADR-114 R3c: a virtual SError while the EL0 record app runs, at every
+      # SVC of the run, through the same shim. Fail-closed sweep + planted bad
+      # states + the workapp-vserror-nostop broken-build control.
+      - name: Virtual SError during the record app run (ADR-114 R3c)
+        run: ./scripts/workapp-vserror-smoke.sh

@@ -129,7 +129,10 @@ def prepare_fat16(root: str) -> str:
             "--app6",
             app6,
             img,
-        ],
+        ]
+        # ADR-114 R3c: opt-in extra mkfat16 flags (e.g. --stale-work
+        # --wvse-at K). Unset = argv unchanged.
+        + shlex.split(os.environ.get("CTOS_MKFAT16_EXTRA", "")),
         stdout=subprocess.DEVNULL,
     )
     return img
@@ -334,7 +337,9 @@ def main() -> int:
             return 1
         cmd[1:1] = ["-smp", smp]
     # ADR-104: optional early stop once this serial text appears (opt-in).
-    stop_at = os.environ.get("CTOS_QEMU_STOP_AT", "").encode()
+    # ADR-114 R3c: several cues may be given, separated by "||" (any one
+    # stops the run). A single cue behaves as before.
+    stop_at = [c for c in os.environ.get("CTOS_QEMU_STOP_AT", "").encode().split(b"||") if c]
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -380,7 +385,7 @@ def main() -> int:
                 sys.stdout.buffer.write(chunk)
                 sys.stdout.buffer.flush()
                 buf += chunk
-                if stop_at and stop_at in buf:
+                if stop_at and any(c in buf for c in stop_at):
                     break
                 if tcpin_thread is None and TCPIN_CUE in buf:
                     tcpin_thread = threading.Thread(

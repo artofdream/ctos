@@ -74,6 +74,10 @@ pub fn observe_probe() -> bool {
     // EL0PCTEN is also set in timer::init; set it here so a test that
     // calls observe_probe without going through boot still works.
     timer::enable_el0_cntpct();
+    #[cfg(feature = "workapp-vserror")]
+    crate::wvserror::arm();
+    #[cfg(feature = "workapp-vserror")]
+    crate::wvserror::arm();
     if !loader::run_image_expecting_uart_range(&bytes, WORKAPP_UART_MIN, WORKAPP_UART_MAX) {
         return false;
     }

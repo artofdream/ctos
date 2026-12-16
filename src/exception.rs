@@ -1777,6 +1777,38 @@ pub extern "C" fn handle_serror_lower_el(_ctx: &mut ExceptionContext) {
     park();
 }
 
+/// ADR-114 R3c: `ISR_EL1.A`, an SError is pending (a physical one, or a
+/// **virtual SError** when EL2 set `HCR_EL2.VSE` with `AMO`). ctos runs EL1
+/// and the EL0 apps with PSTATE.A masked (SPSR 0x340), so such an SError is
+/// never taken during an app run; this is the only place it shows.
+#[allow(dead_code)] // unused in the workapp-vserror-nostop control build
+pub fn serror_pending() -> bool {
+    let isr: u64;
+    unsafe { core::arch::asm!("mrs {}, isr_el1", out(reg) isr, options(nomem, nostack)) };
+    isr & (1 << 8) != 0
+}
+
+/// ADR-114 R3c: before a public EL0 call runs, hard-stop if an SError is
+/// pending (fail closed, ADR-053 hard stop kept; no recovery, no retry).
+pub fn stop_if_serror_pending_svc(nr: u64) {
+    #[cfg(not(feature = "workapp-vserror-nostop"))]
+    if serror_pending() {
+        let _ = writeln!(uart::raw(), "exception: serror pending at=svc nr={}; hard stop", nr);
+        park();
+    }
+    let _ = nr;
+}
+
+/// ADR-114 R3c: after an EL0 run returned to the kernel (after `SYS_EXIT`),
+/// hard-stop if an SError is pending, before the run's result is trusted.
+pub fn stop_if_serror_pending_return() {
+    #[cfg(not(feature = "workapp-vserror-nostop"))]
+    if serror_pending() {
+        uart::write_str_raw("exception: serror pending at=el0-return; hard stop\n");
+        park();
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn handle_unhandled_exception(kind: u64) -> ! {
     uart::write_str_raw("exception: unhandled vector\n");
