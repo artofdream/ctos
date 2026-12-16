@@ -70,6 +70,7 @@ WORKAPP_NAME = b"WORKAPP " + b"   "
 WORKIN_NAME = b"WORKIN  " + b"   "
 WORKOUT_NAME = b"WORKOUT " + b"   "
 WORKTMP_NAME = b"WORKTMP " + b"   "
+WVSEAT_NAME = b"WVSEAT  " + b"   "  # ADR-114 R3c opt-in point file
 # --stale-work leftovers (ADR-114 R2d): a half-written temp and an old result.
 STALE_WORKTMP = (b"stale-half-written-record-line\n" * 20)[:600]
 STALE_WORKOUT = b"1,5,0000\nok=1 rejected=0\n"
@@ -246,7 +247,7 @@ def _put_data(img: bytearray, start_cluster: int, data: bytes) -> None:
     img[data_off : data_off + len(data)] = data
 
 
-def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False) -> bytearray:
+def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None) -> bytearray:
     clusters = cluster_count()
     if clusters < 4085 or clusters >= 65525:
         raise SystemExit(f"mkfat16: cluster count {clusters} is not FAT16")
@@ -465,6 +466,19 @@ def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = Non
             next_cluster = last + 1
             dir_index += 1
 
+    if wvse_at is not None:
+        # ADR-114 R3c (opt-in `workapp-vserror` builds only): the virtual
+        # SError point for the record app run, as decimal text.
+        nclus = clusters_for(len(wvse_at))
+        last = next_cluster + nclus - 1
+        if last >= cluster_count() + 2:
+            raise SystemExit("mkfat16: wvseat needs a cluster; volume too small")
+        _write_chain(fat, next_cluster, nclus)
+        _put_dirent(img, root, dir_index, WVSEAT_NAME, next_cluster, len(wvse_at))
+        _put_data(img, next_cluster, wvse_at)
+        next_cluster = last + 1
+        dir_index += 1
+
     for i in range(NUM_FATS):
         off = (RESERVED + i * FAT_SZ) * BYTES_PER_SEC
         img[off : off + len(fat)] = fat
@@ -592,6 +606,51 @@ def check_workout(path: str, golden_path: str) -> None:
         )
     trailer = data[:-1].rsplit(b"\n", 1)[-1].decode("ascii")
     print(f"mkfat16: check-workout ok file=/workout bytes={size} trailer={trailer!r} golden={golden_path}")
+
+
+def _live_dirents(img: bytes, root: int, name: bytes) -> list[bytes]:
+    """Every live root dirent named ``name`` (does not stop at the first)."""
+    out = []
+    for i in range(ROOT_ENTS):
+        ent = img[root + i * 32 : root + i * 32 + 32]
+        if ent[0] == 0:
+            break
+        if ent[0] == 0xE5:
+            continue
+        if ent[0:11] == name:
+            out.append(ent)
+    return out
+
+
+def work_state(path: str, golden_path: str) -> str:
+    """ADR-114 R3c host check after a stopped run: exactly one live WORKOUT,
+    byte for byte either the --stale-work old file or GOLDEN (never torn,
+    never a third content). Returns `old` or `new`; fails closed otherwise."""
+    with open(path, "rb") as f:
+        img = f.read()
+    if len(img) != TOTAL_SEC * BYTES_PER_SEC:
+        raise SystemExit(f"mkfat16: bad size {len(img)}")
+    with open(golden_path, "rb") as f:
+        golden = f.read()
+    root = (first_data_sector() - (ROOT_ENTS * 32) // BYTES_PER_SEC) * BYTES_PER_SEC
+    outs = _live_dirents(img, root, WORKOUT_NAME)
+    if len(outs) != 1:
+        raise SystemExit(f"mkfat16: work-state live WORKOUT dirents={len(outs)} (want exactly 1)")
+    ent = outs[0]
+    size = int.from_bytes(ent[28:32], "little")
+    cluster = int.from_bytes(ent[26:28], "little")
+    if size == 0 or size > WORKIN_MAX:
+        raise SystemExit(f"mkfat16: work-state WORKOUT size {size} not in 1..={WORKIN_MAX}")
+    data = _read_chain(img, cluster, size)
+    if data == STALE_WORKOUT:
+        state = "old"
+    elif data == golden:
+        state = "new"
+    else:
+        raise SystemExit(f"mkfat16: work-state WORKOUT is neither the old file nor the golden ({size} bytes): torn")
+    tmp = len(_live_dirents(img, root, WORKTMP_NAME))
+    print(f"mkfat16: work-state workout={state} live=1 tmp={tmp}")
+    return state
 
 
 def check(path: str, require_app: bool, require_app2: bool = False, require_app3: bool = False, require_app4: bool = False, require_app5: bool = False, require_app6: bool = False, require_app7: bool = False, require_app8: bool = False, require_app9: bool = False) -> None:
@@ -841,6 +900,16 @@ def main() -> int:
         help="also write a stale FAT /worktmp and a stale complete /workout (ADR-114 R2d)",
     )
     p.add_argument(
+        "--wvse-at",
+        metavar="K",
+        help="also write FAT /wvseat = K (ADR-114 R3c virtual SError point; opt-in builds only)",
+    )
+    p.add_argument(
+        "--work-state",
+        metavar="GOLDEN",
+        help="after a stopped run: exactly one live /workout, equal to the --stale-work old file or GOLDEN (ADR-114 R3c)",
+    )
+    p.add_argument(
         "--require-app9",
         action="store_true",
         help="with --check, require FAT /workapp ELF and FAT /workin",
@@ -863,6 +932,9 @@ def main() -> int:
     args = p.parse_args()
     if args.check_write:
         check_write(args.image)
+        return 0
+    if args.work_state:
+        work_state(args.image, args.work_state)
         return 0
     if args.check_workout:
         check_workout(args.image, args.check_workout)
@@ -982,7 +1054,7 @@ def main() -> int:
                 workin_bytes = f.read()
 
     os.makedirs(os.path.dirname(os.path.abspath(args.image)) or ".", exist_ok=True)
-    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work)
+    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None)
     with open(args.image, "wb") as f:
         f.write(img)
     extra = ""

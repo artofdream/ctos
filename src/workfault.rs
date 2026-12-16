@@ -506,3 +506,19 @@ fn r3b_open_tells_read_error_from_missing() {
     assert!(refused > 0);
     println!("workfault: open read-error=io missing=missing present=fd");
 }
+
+/// ADR-114 R3c: the pending-SError hard stop must never fire without an
+/// SError. In a plain QEMU boot `ISR_EL1.A` is clear, and a full work app
+/// run passes every public-SVC check and the el0-return check (a false
+/// positive would park here). The positive side (a **virtual SError** from
+/// the ADR-111 EL2 shim at every SVC of the run) is the opt-in
+/// `scripts/workapp-vserror-smoke.sh`; this test cannot raise one.
+#[test_case]
+fn r3c_no_false_serror_hard_stop() {
+    fault::clear();
+    assert!(!crate::exception::serror_pending(), "no SError may be pending in a plain boot");
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "clean run through every SVC check must stay golden");
+    assert!(!crate::exception::serror_pending());
+    println!("workfault: serror-pending idle=0 clean-run=golden");
+}

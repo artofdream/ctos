@@ -1,6 +1,6 @@
 //! ADR-111 (N2): talk to the EL2 shim (`tools/el2-shim`) for a **virtual
 //! SError** (HCR_EL2.VSE). Opt-in (`el2-vserror`). The shim only changes x0.
-#![cfg(feature = "el2-vserror")]
+#![cfg(any(feature = "el2-vserror", feature = "workapp-vserror"))]
 
 const HVC_SHIM_MAGIC: u64 = 0x5E2E_1D00;
 
@@ -28,6 +28,7 @@ pub fn set_vse() -> bool {
 }
 
 /// Ask the shim to clear HCR_EL2.VSE (tidy after a masked or missed run).
+#[allow(dead_code)] // unused in workapp-vserror-only builds (ADR-114 R3c)
 pub fn clear_vse() {
     let _ = shim_call(2);
 }
