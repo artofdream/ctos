@@ -444,10 +444,17 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
             el0::note_active_while_standing();
             let ptr = ctx.x[0];
             let len = ctx.x[1];
-            let fd = path_from_user(ptr, len)
-                .and_then(|buf| path_str(&buf, len).and_then(|p| vfs::open(p).ok()))
-                .unwrap_or(0);
-            FS_OPEN.store(fd as u64, Ordering::SeqCst);
+            // ADR-114 R3b (user, 2026-12-16 13:05 CET): a read error while
+            // looking the name up is `u64::MAX` (FS_ERR), so EL0 can tell it
+            // from "no such file" (`0`). Every other failure stays `0`.
+            let fd = match path_from_user(ptr, len).and_then(|buf| {
+                path_str(&buf, len).map(|p| vfs::open(p))
+            }) {
+                Some(Ok(fd)) => fd as u64,
+                Some(Err(vfs::FsError::BadHandle)) => FS_ERR,
+                _ => 0,
+            };
+            FS_OPEN.store(fd, Ordering::SeqCst);
             ctx.x[0] = fd as u64;
             Some(SvcAction::StayEl0)
         }

@@ -2235,6 +2235,7 @@ echo "qemu-smoke: ADR-114 R3 fault tests ok ($(grep -E -o 'workfault: crash-swee
 # One refused read (once) or that read and every later one (sticky), for every
 # read the run makes. Each sweep line is exact: faults = reads, ok=0 (never
 # `work: ok` / exit 0), dup=0 (exactly one live WORKOUT dirent), recovered = reads.
+# missing_old=0: a read error is never reported as `input_missing` (user, 2026-12-16 13:05 CET).
 if grep -q "workfault: read-sweep FAIL" "$test_log"; then
     rm -f "$test_log"
     echo "qemu-smoke: ADR-114 R3b read sweep reported a non-fail-closed read fault" >&2
@@ -2242,8 +2243,9 @@ if grep -q "workfault: read-sweep FAIL" "$test_log"; then
 fi
 for r3b_re in \
     'workfault: read injector refused=[1-9][0-9]* opened=0 reopened=1' \
-    'workfault: read-once-sweep reads=([1-9][0-9]*) faults=\2 io_old=[0-9]+ io_new=[0-9]+ missing_old=[0-9]+ ok=0 dup=0 tmp_left=[0-9]+ recovered=\2' \
-    'workfault: read-sticky-sweep reads=([1-9][0-9]*) faults=\2 io_old=[0-9]+ io_new=[0-9]+ missing_old=[0-9]+ ok=0 dup=0 tmp_left=[0-9]+ recovered=\2'; do
+    'workfault: open read-error=io missing=missing present=fd' \
+    'workfault: read-once-sweep reads=([1-9][0-9]*) faults=\2 io_old=[0-9]+ io_new=[0-9]+ missing_old=0 ok=0 dup=0 tmp_left=[0-9]+ recovered=\2' \
+    'workfault: read-sticky-sweep reads=([1-9][0-9]*) faults=\2 io_old=[0-9]+ io_new=[0-9]+ missing_old=0 ok=0 dup=0 tmp_left=[0-9]+ recovered=\2'; do
     if ! grep -E -q "(^|[[:space:]])${r3b_re}[[:space:]]*\$" "$test_log"; then
         rm -f "$test_log"
         echo "qemu-smoke: missing exact ADR-114 R3b line matching '$r3b_re'" >&2
@@ -2251,12 +2253,12 @@ for r3b_re in \
     fi
 done
 # Negative control for the grep itself: a sweep line with ok=1 must not match.
-if echo "workfault: read-once-sweep reads=250 faults=250 io_old=245 io_new=3 missing_old=2 ok=1 dup=0 tmp_left=2 recovered=250" | grep -E -q '(^|[[:space:]])workfault: read-once-sweep reads=([1-9][0-9]*) faults=\2 io_old=[0-9]+ io_new=[0-9]+ missing_old=[0-9]+ ok=0 dup=0 tmp_left=[0-9]+ recovered=\2[[:space:]]*$'; then
+if echo "workfault: read-once-sweep reads=250 faults=250 io_old=245 io_new=3 missing_old=0 ok=1 dup=0 tmp_left=2 recovered=250" | grep -E -q '(^|[[:space:]])workfault: read-once-sweep reads=([1-9][0-9]*) faults=\2 io_old=[0-9]+ io_new=[0-9]+ missing_old=0 ok=0 dup=0 tmp_left=[0-9]+ recovered=\2[[:space:]]*$'; then
     rm -f "$test_log"
     echo "qemu-smoke: ADR-114 R3b sweep check accepted ok=1 (check is not fail-closed)" >&2
     exit 1
 fi
-echo "qemu-smoke: ADR-114 R3b read-error tests ok ($(grep -E -o 'workfault: read-(once|sticky)-sweep reads=[0-9]+ faults=[0-9]+ io_old=[0-9]+ io_new=[0-9]+ missing_old=[0-9]+ ok=0 dup=0 tmp_left=[0-9]+ recovered=[0-9]+' "$test_log" | tr '\n' ';'))"
+echo "qemu-smoke: ADR-114 R3b read-error tests ok ($(grep -E -o 'workfault: read-(once|sticky)-sweep reads=[0-9]+ faults=[0-9]+ io_old=[0-9]+ io_new=[0-9]+ missing_old=0 ok=0 dup=0 tmp_left=[0-9]+ recovered=[0-9]+' "$test_log" | tr '\n' ';'))"
 rm -f "$test_log"
 
 # Force-fail rebuilds ctos with --features force-fail. On ubuntu-24.04-arm GHA

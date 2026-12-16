@@ -18,7 +18,7 @@ Reserved **0–2** are ADR-013 probes (`#0` first-mile return, `#1` standing, `#
 | 17 | `uart_write` | `x0` = pointer, `x1` = length | Write up to 64 user-mapped **and** kernel-mapped bytes to the virt PL011. `\n` → `\r\n`. Reject (including non-canonical / TTBR1 aliases) → `x0 = 0`. |
 | 18 | `yield` | none | Dispatch-only hint; return to EL0. Does not switch EL1 tasks ([ADR-010](../03-adr/ADR-010-cooperative-rr-el1.md)). |
 | 19 | `fs_create` | `x0` = path, `x1` = length | Create an empty memfs name and a handle. Path `/` + `[a-z0-9_-]`. | fd `>= 1`, or `0`. |
-| 20 | `fs_open` | `x0` = path, `x1` = length | Open an existing memfs name. | fd `>= 1`, or `0`. |
+| 20 | `fs_open` | `x0` = path, `x1` = length | Open an existing memfs or FAT16 name. | fd `>= 1`, or `0`. Since ADR-114 R3b: `u64::MAX` when a disk read failed while looking the name up (not "missing"); other failures stay `0`. |
 | 21 | `fs_read` | `x0` = fd, `x1` = buf, `x2` = length | Copy from the handle offset into a user-mapped **and** kernel-mapped range (cap 64). | bytes, or `u64::MAX` if rejected. `0` is a valid empty read. |
 | 22 | `fs_write` | `x0` = fd, `x1` = buf, `x2` = length | Copy into the file at the handle offset (cap 64, file cap 256). | bytes, or `0`. |
 | 23 | `fs_close` | `x0` = fd | Drop the handle. The file stays. | `0` on success, `u64::MAX` if rejected. |

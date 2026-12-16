@@ -14,10 +14,10 @@ R3a stopped the disk after *k* writes. What happens when the disk instead fails 
 ## What was added
 
 - `virtio::fault` (test builds only) can refuse virtio-blk reads of the primary disk in two ways: **once** (only read *k* fails) and **sticky** (read *k* and every later read fail, a disk that stays bad). Reads are counted from arming. The undo log's own reads bypass the fault.
-- `src/workfault.rs`: `r3b_read_error_once_sweep_fails_closed`, `r3b_read_error_sticky_sweep_fails_closed` and the negative control `r3b_read_injector_really_refuses`. Start state as in R3a: a previous complete `/workout` (synthetic) and a stale two-cluster `/worktmp`. A clean run makes **250** reads.
-- `scripts/qemu-smoke.sh` requires the exact lines `workfault: read-once-sweep reads=<R> faults=<R> io_old=<a> io_new=<b> missing_old=<c> ok=0 dup=0 tmp_left=<t> recovered=<R>` and the same for `read-sticky-sweep`, plus the injector line; any `workfault: read-sweep FAIL` fails the smoke; a planted `ok=1` line must not match.
+- `src/workfault.rs`: `r3b_read_error_once_sweep_fails_closed`, `r3b_read_error_sticky_sweep_fails_closed`, the negative control `r3b_read_injector_really_refuses`, and `r3b_open_tells_read_error_from_missing` (kernel open: read error = `BadHandle`, missing = `Missing`, present = fd). Start state as in R3a: a previous complete `/workout` (synthetic) and a stale two-cluster `/worktmp`. A clean run makes **250** reads.
+- `scripts/qemu-smoke.sh` requires the exact lines `workfault: read-once-sweep reads=<R> faults=<R> io_old=<a> io_new=<b> missing_old=0 ok=0 dup=0 tmp_left=<t> recovered=<R>` and the same for `read-sticky-sweep`, plus the injector line; any `workfault: read-sweep FAIL` fails the smoke; a planted `ok=1` line must not match.
 
-For every *k*, the sweep requires: the read was really refused; exit 1 with exactly `work: fail reason=io`, or `work: fail reason=input_missing` only when the failed read was in the root directory while opening `/workin` (proposed choice 1); never `work: ok`; after dropping all handles `/workout` is byte for byte the old or the golden new file, and exactly one live `WORKOUT` dirent exists; a clean re-run gives the golden `/workout` with no `/worktmp`.
+For every *k*, the sweep requires: the read was really refused; exit 1 with exactly `work: fail reason=io`, including a read error while opening `/workin` (user's choice 1 answer), and never `input_missing` for a read fault; never `work: ok`; after dropping all handles `/workout` is byte for byte the old or the golden new file, and exactly one live `WORKOUT` dirent exists; a clean re-run gives the golden `/workout` with no `/worktmp`.
 
 ## Bug found and fixed
 
@@ -28,14 +28,26 @@ On main `c26b918e` the once sweep was **not** fail closed. The FAT16 directory l
 
 Fix (boot kernel, `src/fat.rs`): checked variants of those lookups report a read error separately. `open`, `create`, `unlink` and `rename` (SYS 30) then return an I/O error instead of treating the name as missing or free. After the fix both sweeps pass, and the new sweeps fail on the unfixed kernel (`read-sweep FAIL once k=18 … marker=ok`). The sweeps stay as the permanent regression tests (antifragile rule).
 
-Result after the fix, both sweeps: `reads=250 faults=250 io_old=245 io_new=3 missing_old=2 ok=0 dup=0`, `tmp_left=2` (once) and `tmp_left=47` (sticky), `recovered=250`. The 3 `io_new` are reads after the rename made the new `/workout` visible (R3a accepted choice 1: `work: fail reason=io`, exit 1).
+Result after the fix and the choice 1 change, both sweeps: `reads=250 faults=250 io_old=247 io_new=3 missing_old=0 ok=0 dup=0`, `tmp_left=2` (once) and `tmp_left=47` (sticky), `recovered=250`. Before the choice 1 change, `missing_old=2` (k = 8 and 17, root directory reads while opening `/workin`); those two now report `io`. The 3 `io_new` are reads after the rename made the new `/workout` visible (R3a accepted choice 1: `work: fail reason=io`, exit 1). With the syscall mapping put back to `0`, the once sweep fails at k = 8 with `marker=input_missing`. The R3a missing-input test still requires `input_missing` for a truly missing `/workin`.
 
-## Spec choices for the user (Proposed)
+## Spec choices for the user
 
-1. **Read error while opening `/workin`** (k = 8 and 17, root directory read): the run fails closed, but with `work: fail reason=input_missing`, not `io`. EL0 `fs_open` returns 0 for every failure, so the app cannot tell a read error from a missing file. Proposed default: accept `input_missing` here (still exit 1, previous `/workout` kept). Alternative: give `fs_open` a distinct I/O error, an ABI change.
-2. **Leftover `/worktmp` after a failed run:** when reads keep failing, the app's cleanup `fs_unlink /worktmp` can fail too, so `/worktmp` stays (2 once-cases, 47 sticky cases). It is never trusted: the next run removes it first (R2d). Proposed default: accept a leftover `/worktmp` after such a failure.
-3. **Two fault models:** one failed read (once) and a read that fails and keeps failing (sticky). Proposed default: keep both.
-4. **Read error after the rename made the new `/workout` visible:** reported as `work: fail reason=io`, exit 1, `/workout` the complete new file. Proposed default: same as the accepted R3a choice 1.
+Answered by the user on **2026-12-16 13:05 CET**:
+
+1. **Rejected (No).** A read error while opening `/workin` must report `work: fail reason=io`, not `input_missing`. A truly missing `/workin` stays `input_missing`. The first draft proposed accepting `input_missing` here.
+2. **Approved (yes).** A leftover `/worktmp` after such a failure is acceptable; it is never trusted, and the next run removes it first.
+3. **Approved (yes).** Keep both fault models, once and sticky.
+4. **Approved (yes).** A read error after the rename made the new `/workout` visible reports `work: fail reason=io` and exit 1, as in the accepted R3a choice 1.
+
+The page stays **Proposed** until the user merges; the Accepted / Verified docs step comes after the merge.
+
+### ABI change for choice 1
+
+- `SYS_FS_OPEN` (20) now returns **`u64::MAX`** when a disk read failed while looking the name up (FAT16 `FsError::BadHandle` from the R3b checked lookup). Before, it returned `0` for every failure. Success is still fd `>= 1`; not found, bad path, a bad user pointer and a full handle table stay `0`. This follows the existing convention that `u64::MAX` means "other error" (`fs_read`, `fs_close`, `fs_unlink`, `fs_rename`, `fs_sync`). `fs_create` (19) is unchanged.
+- `libctos` adds `FS_OPEN_IO = u64::MAX`; `fs_open` itself is unchanged and passes the value through.
+- The work app treats `FS_OPEN_IO` as `work: fail reason=io` (exit 1) at both `/workin` opens; `0` is still `input_missing`. Other EL0 samples only test `== 0`; none of them opens a file while a read fails.
+- No new syscall, no new pointer, so the ADR-094 sweep is unchanged (`syscalls=9 denied=9`).
+- `docs/framework/syscall.md` row 20 notes the new value.
 
 ## Caveats
 

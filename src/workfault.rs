@@ -389,10 +389,10 @@ struct SweepTally {
 /// One read-error sweep. `sticky`: refuse read `k` and every later read;
 /// otherwise refuse only read `k`. Checks, for every `k` in `0..r`:
 /// - the injected read was really refused;
-/// - exit 1 and exactly `work: fail reason=io`, or (proposed default, see
-///   ADR-114 R3b) `work: fail reason=input_missing` when the failed read was
-///   in the root directory while opening `/workin` (EL0 `fs_open` returns 0
-///   for every failure);
+/// - exit 1 and exactly `work: fail reason=io`, including a read error while
+///   opening `/workin` (user decision, 2026-12-16 13:05 CET: `fs_open`
+///   returns `u64::MAX` for a read error, so the app reports `io`; a truly
+///   missing `/workin` stays `input_missing`);
 /// - never `work: ok` / exit 0;
 /// - `/workout` byte for byte the old or the golden new file, and exactly one
 ///   live `WORKOUT` dirent;
@@ -403,7 +403,9 @@ fn read_sweep(elf: &[u8], r: u64, sticky: bool) -> SweepTally {
         let o = read_fault_run(elf, k, sticky);
         let names = workout_dirents();
         let io = is_fail(o.status, &o.marker, FAIL_IO);
-        let missing = is_fail(o.status, &o.marker, FAIL_MISSING) && o.class == 2;
+        // A read fault must never be reported as a missing input: any
+        // `input_missing` marker fails the sweep.
+        let missing = false;
         let good = o.refused > 0
             && (io || missing)
             && (o.seen == Seen::Old || o.seen == Seen::New)
@@ -481,4 +483,26 @@ fn r3b_read_error_sticky_sweep_fails_closed() {
         "workfault: read-sticky-sweep reads={} faults={} io_old={} io_new={} missing_old={} ok=0 dup=0 tmp_left={} recovered={}",
         r, r, t.io_old, t.io_new, t.missing, t.tmp_left, r
     );
+}
+
+/// ADR-114 R3b (user, 2026-12-16 13:05 CET): the kernel `fs_open` lookup
+/// reports a read error as `BadHandle` (EL0 sees `u64::MAX`), a missing name
+/// as `Missing` (EL0 sees 0), and a present name opens.
+#[test_case]
+fn r3b_open_tells_read_error_from_missing() {
+    fault::clear();
+    assert_eq!(fat::open("/nosuch"), Err(crate::vfs::FsError::Missing));
+    let present = fat::open(IN);
+    assert!(present.is_ok());
+    if let Ok(fd) = present {
+        let _ = fat::close(fd);
+    }
+    fault::fail_read_once(0);
+    fault::reset_read_counters();
+    let r = fat::open(IN);
+    let refused = fault::read_refused();
+    fault::clear();
+    assert_eq!(r, Err(crate::vfs::FsError::BadHandle), "read error must not look like missing");
+    assert!(refused > 0);
+    println!("workfault: open read-error=io missing=missing present=fd");
 }

@@ -31,7 +31,7 @@
 
 use core::arch::global_asm;
 use libctos::{
-    exit, fs_close, fs_create, fs_open, fs_read, fs_rename, fs_sync, fs_unlink, fs_write,
+    exit, fs_close, fs_create, fs_open, fs_read, fs_rename, fs_sync, fs_unlink, fs_write, FS_OPEN_IO,
     uart_write, yield_now, FS_RENAME_OK, FS_SYNC_OK, FS_UNLINK_MISSING, FS_UNLINK_OK,
 };
 
@@ -85,6 +85,11 @@ fn read_chunk(fd: u64, buf: &mut [u8]) -> Result<usize, Fail> {
 /// before any output exists (same order as the R1 oracle).
 fn input_len() -> Result<usize, Fail> {
     let fd = fs_open(IN_PATH);
+    // ADR-114 R3b (user, 2026-12-16 13:05 CET): a read error while opening
+    // /workin is `io`; only a truly missing /workin is `input_missing`.
+    if fd == FS_OPEN_IO {
+        return Err(Fail::Io);
+    }
     if fd == 0 {
         return Err(Fail::InputMissing);
     }
@@ -339,6 +344,9 @@ fn run() -> Result<(u64, u64, u64), Fail> {
     clear_tmp()?;
     let want_len = input_len()?;
     let fin = fs_open(IN_PATH);
+    if fin == FS_OPEN_IO {
+        return Err(Fail::Io);
+    }
     if fin == 0 {
         return Err(Fail::InputMissing);
     }
