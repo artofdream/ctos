@@ -159,6 +159,10 @@ pub fn fs_open(path: &[u8]) -> u64 {
     unsafe { ctos_fs_open(path.as_ptr(), path.len()) }
 }
 
+/// ADR-114 R3b: `SYS_FS_OPEN` result for a read error while looking the name
+/// up (same `u64::MAX` the other fs calls use for "other" errors).
+pub const FS_OPEN_IO: u64 = u64::MAX;
+
 /// `SYS_FS_READ`. Returns bytes copied, or `u64::MAX` if rejected.
 #[inline]
 pub fn fs_read(fd: u64, buf: &mut [u8]) -> u64 {

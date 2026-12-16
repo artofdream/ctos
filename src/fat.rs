@@ -183,19 +183,25 @@ impl Fat16 {
     }
 
     fn lookup(&self, name83: &[u8; 11]) -> Option<(u16, u32)> {
+        self.lookup_checked(name83).ok().flatten()
+    }
+
+    /// ADR-114 R3b: like `lookup`, but `Err(())` when a root sector read
+    /// failed, so a read error is never mistaken for "no such file".
+    fn lookup_checked(&self, name83: &[u8; 11]) -> Result<Option<(u16, u32)>, ()> {
         if !self.mounted {
-            return None;
+            return Ok(None);
         }
         let root_secs = (self.root_ents as u32 * 32 + self.bps as u32 - 1) / self.bps as u32;
         let mut buf = [0u8; SECTOR];
         for s in 0..root_secs {
             if !self.read_sector(self.root_sec + s, &mut buf) {
-                return None;
+                return Err(());
             }
             for i in 0..(self.bps as usize / 32) {
                 let e = &buf[i * 32..i * 32 + 32];
                 if e[0] == 0 {
-                    return None;
+                    return Ok(None);
                 }
                 if e[0] == 0xE5 {
                     continue;
@@ -207,28 +213,33 @@ impl Fat16 {
                 if &e[0..11] == name83 {
                     let cluster = u16::from_le_bytes([e[26], e[27]]);
                     let size = u32::from_le_bytes([e[28], e[29], e[30], e[31]]);
-                    return Some((cluster, size));
+                    return Ok(Some((cluster, size)));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// Look up a root **directory** dirent (ATTR_DIR). Returns start cluster.
     fn lookup_dir(&self, name83: &[u8; 11]) -> Option<u16> {
+        self.lookup_dir_checked(name83).ok().flatten()
+    }
+
+    /// ADR-114 R3b: like `lookup_dir`, but `Err(())` on a failed read.
+    fn lookup_dir_checked(&self, name83: &[u8; 11]) -> Result<Option<u16>, ()> {
         if !self.mounted {
-            return None;
+            return Ok(None);
         }
         let root_secs = (self.root_ents as u32 * 32 + self.bps as u32 - 1) / self.bps as u32;
         let mut buf = [0u8; SECTOR];
         for s in 0..root_secs {
             if !self.read_sector(self.root_sec + s, &mut buf) {
-                return None;
+                return Err(());
             }
             for i in 0..(self.bps as usize / 32) {
                 let e = &buf[i * 32..i * 32 + 32];
                 if e[0] == 0 {
-                    return None;
+                    return Ok(None);
                 }
                 if e[0] == 0xE5 {
                     continue;
@@ -241,16 +252,23 @@ impl Fat16 {
                     continue;
                 }
                 if &e[0..11] == name83 {
-                    return Some(u16::from_le_bytes([e[26], e[27]]));
+                    return Ok(Some(u16::from_le_bytes([e[26], e[27]])));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// True if a root file **or** directory dirent uses this 8.3 name.
     fn name_taken(&self, name83: &[u8; 11]) -> bool {
         self.lookup(name83).is_some() || self.lookup_dir(name83).is_some()
+    }
+
+    /// ADR-114 R3b: `name_taken`, but `Err(())` when a read failed, so a
+    /// create never treats an unreadable root as "name free" (which could add
+    /// a second dirent with the same name).
+    fn name_taken_checked(&self, name83: &[u8; 11]) -> Result<bool, ()> {
+        Ok(self.lookup_checked(name83)?.is_some() || self.lookup_dir_checked(name83)?.is_some())
     }
 
     /// Write `.` and `..` into a freshly allocated directory cluster.
@@ -648,18 +666,28 @@ impl Fat16 {
     }
 
     /// Mark a root dirent deleted (first byte `0xE5`). Returns (cluster, size).
+    #[allow(dead_code)]
     fn mark_dirent_deleted(&self, name83: &[u8; 11]) -> Option<(u16, u32)> {
+        self.mark_dirent_deleted_checked(name83).ok().flatten()
+    }
+
+    /// ADR-114 R3b: like `mark_dirent_deleted`, but `Err(())` when a read
+    /// failed (nothing was marked deleted in that case).
+    fn mark_dirent_deleted_checked(
+        &self,
+        name83: &[u8; 11],
+    ) -> Result<Option<(u16, u32)>, ()> {
         let root_secs = (self.root_ents as u32 * 32 + self.bps as u32 - 1) / self.bps as u32;
         let mut buf = [0u8; SECTOR];
         for s in 0..root_secs {
             if !self.read_sector(self.root_sec + s, &mut buf) {
-                return None;
+                return Err(());
             }
             for i in 0..(self.bps as usize / 32) {
                 let off = i * 32;
                 let e = &buf[off..off + 32];
                 if e[0] == 0 {
-                    return None;
+                    return Ok(None);
                 }
                 if e[0] == 0xE5 {
                     continue;
@@ -673,29 +701,37 @@ impl Fat16 {
                     let size = u32::from_le_bytes([e[28], e[29], e[30], e[31]]);
                     buf[off] = 0xE5;
                     if !self.write_sector(self.root_sec + s, &buf) {
-                        return None;
+                        return Ok(None);
                     }
-                    return Some((cluster, size));
+                    return Ok(Some((cluster, size)));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// ADR-114 R2d: locate a root **file** dirent (not deleted, not a volume
     /// label / LFN / directory). Returns (root sector, byte offset, dirent).
     fn find_file_dirent(&self, name83: &[u8; 11]) -> Option<(u32, usize, [u8; 32])> {
+        self.find_file_dirent_checked(name83).ok().flatten()
+    }
+
+    /// ADR-114 R3b: like `find_file_dirent`, but `Err(())` on a failed read.
+    fn find_file_dirent_checked(
+        &self,
+        name83: &[u8; 11],
+    ) -> Result<Option<(u32, usize, [u8; 32])>, ()> {
         let root_secs = (self.root_ents as u32 * 32 + self.bps as u32 - 1) / self.bps as u32;
         let mut buf = [0u8; SECTOR];
         for s in 0..root_secs {
             if !self.read_sector(self.root_sec + s, &mut buf) {
-                return None;
+                return Err(());
             }
             for i in 0..(self.bps as usize / 32) {
                 let off = i * 32;
                 let e = &buf[off..off + 32];
                 if e[0] == 0 {
-                    return None;
+                    return Ok(None);
                 }
                 if e[0] == 0xE5 {
                     continue;
@@ -707,11 +743,11 @@ impl Fat16 {
                 if &e[0..11] == name83 {
                     let mut ent = [0u8; 32];
                     ent.copy_from_slice(e);
-                    return Some((self.root_sec + s, off, ent));
+                    return Ok(Some((self.root_sec + s, off, ent)));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// Free a FAT cluster chain (walks to EOC; multi-cluster after ADR-064).
@@ -1018,8 +1054,11 @@ impl VfsOps for Fat16 {
             return Err(FsError::Missing);
         }
         let name = path_to_83(path).ok_or(FsError::BadPath)?;
-        if self.name_taken(&name) {
-            return Err(FsError::Exists);
+        // ADR-114 R3b: a read error while checking the name is an I/O error.
+        match self.name_taken_checked(&name) {
+            Ok(true) => return Err(FsError::Exists),
+            Ok(false) => {}
+            Err(()) => return Err(FsError::BadHandle),
         }
         let cluster = self.find_free_cluster().ok_or(FsError::Full)?;
         let (sec, off) = self.find_free_dirent().ok_or(FsError::Full)?;
@@ -1054,7 +1093,10 @@ impl VfsOps for Fat16 {
 
     fn open(&mut self, path: &str) -> Result<u32, FsError> {
         let name = path_to_83(path).ok_or(FsError::BadPath)?;
-        let (cluster, size) = self.lookup(&name).ok_or(FsError::Missing)?;
+        // ADR-114 R3b: a read error is not "missing" (EL0 open returns 0 for
+        // both, but the app then never sees a successful open of nothing).
+        let found = self.lookup_checked(&name).map_err(|()| FsError::BadHandle)?;
+        let (cluster, size) = found.ok_or(FsError::Missing)?;
         self.alloc_handle(name, cluster, size)
     }
 
@@ -1099,7 +1141,12 @@ impl Fat16 {
             return Err(FsError::Missing);
         }
         let name = path_to_83(path).ok_or(FsError::BadPath)?;
-        let (cluster, _size) = self.mark_dirent_deleted(&name).ok_or(FsError::Missing)?;
+        // ADR-114 R3b: a read error is an I/O error, not "missing" (the app
+        // treats a missing /worktmp as fine).
+        let deleted = self
+            .mark_dirent_deleted_checked(&name)
+            .map_err(|()| FsError::BadHandle)?;
+        let (cluster, _size) = deleted.ok_or(FsError::Missing)?;
         for h in self.handles.iter_mut() {
             if h.used && h.name == name {
                 *h = FatHandle::empty();
@@ -1143,11 +1190,22 @@ impl Fat16 {
         if o == n {
             return Err(FsError::BadPath);
         }
-        let (osec, ooff, oent) = self.find_file_dirent(&o).ok_or(FsError::Missing)?;
-        if self.lookup_dir(&n).is_some() {
+        let found = self
+            .find_file_dirent_checked(&o)
+            .map_err(|()| FsError::BadHandle)?;
+        let (osec, ooff, oent) = found.ok_or(FsError::Missing)?;
+        // ADR-114 R3b: a read error is not "no directory" / "no target". Before
+        // this, a failed read of the target's dirent made rename take the
+        // "new name absent" path and rename the source in place, leaving two
+        // dirents named `new` and reporting success.
+        if self
+            .lookup_dir_checked(&n)
+            .map_err(|()| FsError::BadHandle)?
+            .is_some()
+        {
             return Err(FsError::Exists);
         }
-        match self.find_file_dirent(&n) {
+        match self.find_file_dirent_checked(&n).map_err(|()| FsError::BadHandle)? {
             None => {
                 let mut buf = [0u8; SECTOR];
                 if !self.read_sector(osec, &mut buf) {
