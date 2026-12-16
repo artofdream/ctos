@@ -149,7 +149,7 @@
   - [ADR-114 R2c: run timing ticks= on the work: ok marker (Proposed; no claim change)](03-adr/ADR-114-r2c-ticks.md)
   - [ADR-114 R2d: EL0 fs_rename (SYS 30) and fs_sync (SYS 31), replace and durability point (Accepted 2026-12-13; no claim change)](03-adr/ADR-114-r2d-rename-sync.md)
   - [ADR-114 R3a: first fail-closed fault tests for the record app (Accepted 2026-12-13; no claim change)](03-adr/ADR-114-r3a-fault-tests.md)
-  - [ADR-114 R3b: read I/O errors during the record app run (Proposed)](03-adr/ADR-114-r3b-read-errors.md)
+  - [ADR-114 R3b: read I/O errors during the record app run (Accepted 2026-12-16; no claim change)](03-adr/ADR-114-r3b-read-errors.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap

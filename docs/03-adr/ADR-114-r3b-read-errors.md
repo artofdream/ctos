@@ -1,11 +1,21 @@
 # ADR-114 R3b — Read I/O errors during the record app run
 
-- Status: **Proposed.** No claim changes. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted.** No claim changes. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-16 (CET)
 - Base: main `c26b918e` (after [#189](https://github.com/artofdream/ctos/pull/189); R3a Accepted and Verified).
 - Asked by: the user, 2026-12-16 11:27 CET ("go for the next R3 slices (read I/O errors first, then a virtual SError during an app run)"). This page is the read-error slice only; the **virtual SError** slice is a separate later PR.
 - Machine: on-prem amd64 throwaway clone, QEMU TCG. No cloud, no CloudAgent.
 - Related: [ADR-114](ADR-114-first-target-workload-record-processing.md) R3, [R2d](ADR-114-r2d-rename-sync.md), [R3a](ADR-114-r3a-fault-tests.md).
+- Accepted: **2026-12-16 13:05 CET**, by the user, who answered the four spec choices below (choice 1 **No**, choices 2–4 **yes**). [#190](https://github.com/artofdream/ctos/pull/190) was merged by the user on 2026-12-16 at 15:45 CET as `c3a87468`. The parent [ADR-114](ADR-114-first-target-workload-record-processing.md) page stays **Proposed**; this page records the user's acceptance of R3b only.
+
+## Accepted spec choices (user, 2026-12-16 13:05 CET)
+
+1. **A read error while opening `/workin` reports `work: fail reason=io`, not `input_missing`.** A truly missing `/workin` stays `input_missing`.
+2. **A leftover `/worktmp` after such a failure is acceptable.**
+3. **Both fault models stay, once and sticky.**
+4. **A read error after the rename made the new `/workout` visible reports `work: fail reason=io` and exit 1,** as in the accepted R3a choice 1.
+
+Acceptance does not change the caveats on this page: QEMU only, not real hardware; the FAT16 rename is **not crash-atomic**; the `fs_sync` flush is **not power-loss proof**; a **virtual SError** during a run is not injected here and keeps the existing fail-closed path. ctos is a research / teaching kernel, not a "secure OS". The deferred slices below stay open.
 
 ## Question
 
@@ -30,7 +40,7 @@ Fix (boot kernel, `src/fat.rs`): checked variants of those lookups report a read
 
 Result after the fix and the choice 1 change, both sweeps: `reads=250 faults=250 io_old=247 io_new=3 missing_old=0 ok=0 dup=0`, `tmp_left=2` (once) and `tmp_left=47` (sticky), `recovered=250`. Before the choice 1 change, `missing_old=2` (k = 8 and 17, root directory reads while opening `/workin`); those two now report `io`. The 3 `io_new` are reads after the rename made the new `/workout` visible (R3a accepted choice 1: `work: fail reason=io`, exit 1). With the syscall mapping put back to `0`, the once sweep fails at k = 8 with `marker=input_missing`. The R3a missing-input test still requires `input_missing` for a truly missing `/workin`.
 
-## Spec choices for the user
+## Spec choices (as proposed; answered by the user, 2026-12-16 13:05 CET)
 
 Answered by the user on **2026-12-16 13:05 CET**:
 
@@ -39,7 +49,7 @@ Answered by the user on **2026-12-16 13:05 CET**:
 3. **Approved (yes).** Keep both fault models, once and sticky.
 4. **Approved (yes).** A read error after the rename made the new `/workout` visible reports `work: fail reason=io` and exit 1, as in the accepted R3a choice 1.
 
-The page stays **Proposed** until the user merges; the Accepted / Verified docs step comes after the merge.
+After the merge of #190 as `c3a87468` and green main CI, this page is **Accepted**.
 
 ### ABI change for choice 1
 
