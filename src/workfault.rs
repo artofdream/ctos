@@ -514,11 +514,18 @@ fn r3b_open_tells_read_error_from_missing() {
 /// the ADR-111 EL2 shim at every SVC of the run) is the opt-in
 /// `scripts/workapp-vserror-smoke.sh`; this test cannot raise one.
 #[test_case]
-fn r3c_no_false_serror_hard_stop() {
+fn r3c_no_false_serror_stop() {
+    use crate::exception::classify_serror as c;
     fault::clear();
     assert!(!crate::exception::serror_pending(), "no SError may be pending in a plain boot");
     let bytes = elf();
     assert!(clean_run_is_golden(&bytes), "clean run through every SVC check must stay golden");
     assert!(!crate::exception::serror_pending());
-    println!("workfault: serror-pending idle=0 clean-run=golden");
+    assert!(!crate::syscall::app_killed(), "a clean run must not be killed");
+    // Choice 1 = B classification (DFSC 0x11, IDS 0): CE/UEO/UER contain; the rest park.
+    assert_eq!((c(0x1811), c(0x0811), c(0x0c11)), (Some("ce"), Some("ueo"), Some("uer")));
+    for iss in [0x0011u64, 0x0411, 0x1000c11, 0x0c10, 0x1c11, 0x1411] {
+        assert_eq!(c(iss), None, "syndrome {:#x} must park", iss);
+    }
+    println!("workfault: serror-pending idle=0 clean-run=golden killed=0 classify=contain:ce,ueo,uer park:uc,ueu,ids,dfsc");
 }

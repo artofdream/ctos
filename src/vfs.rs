@@ -263,6 +263,32 @@ pub fn reset() {
     FS.lock().reset();
 }
 
+/// ADR-114 R3c: (FAT, memfs) handle-in-use bitmasks, taken before an EL0 run.
+pub fn handle_masks() -> (u8, u8) {
+    let fs = FS.lock();
+    let mut m = 0u8;
+    for (i, h) in fs.handles.iter().enumerate() {
+        if h.used {
+            m |= 1 << i;
+        }
+    }
+    (crate::fat::handle_mask(), m)
+}
+
+/// ADR-114 R3c: release the handles a killed EL0 app opened (in use now, not
+/// in `keep`). No flush, no write. Returns how many were released.
+pub fn release_handles_except(keep: (u8, u8)) -> u32 {
+    let mut n = crate::fat::release_handles_except(keep.0);
+    let mut fs = FS.lock();
+    for (i, h) in fs.handles.iter_mut().enumerate() {
+        if h.used && keep.1 & (1 << i) == 0 {
+            *h = Handle::empty();
+            n += 1;
+        }
+    }
+    n
+}
+
 pub fn valid_path(path: &str) -> bool {
     let b = path.as_bytes();
     if b.len() < 2 || b.len() > PATH_MAX || b[0] != b'/' {

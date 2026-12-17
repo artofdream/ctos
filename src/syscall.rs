@@ -372,13 +372,43 @@ fn mov_reg(rd: u32, rn: u32) -> u32 {
     0xAA0003E0 | (rn << 16) | rd
 }
 
+/// ADR-114 R3c: per-run state for containing a virtual SError to one app.
+static APP_KEEP: AtomicU64 = AtomicU64::new(0);
+static APP_KILLED: AtomicBool = AtomicBool::new(false);
+
+/// ADR-114 R3c: called by the loader just before an EL0 run: remember which
+/// handles the kernel already holds, so a kill releases only the app's.
+pub fn app_run_begin() {
+    let (f, m) = vfs::handle_masks();
+    APP_KEEP.store(((f as u64) << 8) | m as u64, Ordering::SeqCst);
+    APP_KILLED.store(false, Ordering::SeqCst);
+}
+
+/// ADR-114 R3c: kill the current EL0 app after a contained SError: release
+/// its handles (no flush, no write), record exit status 1, mark it killed.
+pub fn kill_app() {
+    let k = APP_KEEP.load(Ordering::SeqCst);
+    let _ = vfs::release_handles_except(((k >> 8) as u8, k as u8));
+    EXIT_STATUS.store(1, Ordering::SeqCst);
+    APP_KILLED.store(true, Ordering::SeqCst);
+}
+
+/// ADR-114 R3c: true if the last EL0 run was killed after a contained SError.
+pub fn app_killed() -> bool {
+    APP_KILLED.load(Ordering::SeqCst)
+}
+
 /// Dispatch a public ABI `SVC`. Probe immediates 0–2 stay in `exception`.
 pub fn dispatch(ctx: &mut ExceptionContext) -> Option<SvcAction> {
     let nr = ctx.esr & 0xffff;
     // ADR-114 R3c: EL0 and EL1 run with PSTATE.A masked, so an SError that
-    // became pending while the app ran is never taken on its own. Check
-    // ISR_EL1.A before every public call and hard-stop (fail closed).
-    crate::exception::stop_if_serror_pending_svc(nr);
+    // became pending while the app ran is never taken on its own. Check it
+    // before every public call: containable = kill only this app (the call
+    // does not run); anything else parks inside the check.
+    if crate::exception::serror_at_svc(nr) {
+        kill_app();
+        return Some(SvcAction::ReturnEl1);
+    }
     let r = dispatch_inner(ctx, nr);
     #[cfg(feature = "workapp-vserror")]
     crate::wvserror::after_svc(nr);

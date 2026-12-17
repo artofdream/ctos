@@ -1780,33 +1780,119 @@ pub extern "C" fn handle_serror_lower_el(_ctx: &mut ExceptionContext) {
 /// ADR-114 R3c: `ISR_EL1.A`, an SError is pending (a physical one, or a
 /// **virtual SError** when EL2 set `HCR_EL2.VSE` with `AMO`). ctos runs EL1
 /// and the EL0 apps with PSTATE.A masked (SPSR 0x340), so such an SError is
-/// never taken during an app run; this is the only place it shows.
-#[allow(dead_code)] // unused in the workapp-vserror-nostop control build
+/// never taken during an app run; this is where it shows.
 pub fn serror_pending() -> bool {
     let isr: u64;
     unsafe { core::arch::asm!("mrs {}, isr_el1", out(reg) isr, options(nomem, nostack)) };
     isr & (1 << 8) != 0
 }
 
-/// ADR-114 R3c: before a public EL0 call runs, hard-stop if an SError is
-/// pending (fail closed, ADR-053 hard stop kept; no recovery, no retry).
-pub fn stop_if_serror_pending_svc(nr: u64) {
-    #[cfg(not(feature = "workapp-vserror-nostop"))]
-    if serror_pending() {
-        let _ = writeln!(uart::raw(), "exception: serror pending at=svc nr={}; hard stop", nr);
-        park();
-    }
-    let _ = nr;
+/// FEAT_RAS (`ID_AA64PFR0_EL1.RAS != 0`): ESB defers a pending SError into
+/// `DISR_EL1` (for a virtual SError: `VDISR_EL2` with the `VSESR_EL2` syndrome).
+fn ras_present() -> bool {
+    let pfr0: u64;
+    unsafe { core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack)) };
+    (pfr0 >> 28) & 0xf != 0
 }
 
-/// ADR-114 R3c: after an EL0 run returned to the kernel (after `SYS_EXIT`),
-/// hard-stop if an SError is pending, before the run's result is trusted.
-pub fn stop_if_serror_pending_return() {
-    #[cfg(not(feature = "workapp-vserror-nostop"))]
-    if serror_pending() {
-        uart::write_str_raw("exception: serror pending at=el0-return; hard stop\n");
-        park();
+/// ADR-114 R3c: take the pending SError in a controlled way at EL1 with the
+/// RAS Error Synchronization Barrier (as Linux does at EL0 entry): `ESB`
+/// with PSTATE.A masked defers it, clears it, and records its syndrome in
+/// `DISR_EL1`. Returns the ISS (`DISR_EL1[24:0]`: IDS, AET, EA, DFSC), or
+/// `None` without FEAT_RAS or with no deferred record (unknown syndrome).
+fn defer_serror() -> Option<u64> {
+    if !ras_present() {
+        return None;
     }
+    let disr: u64;
+    unsafe {
+        core::arch::asm!(
+            "hint #16",                 // ESB
+            "mrs {d}, S3_0_C12_C1_1",   // DISR_EL1
+            "msr S3_0_C12_C1_1, xzr",
+            "isb",
+            d = out(reg) disr,
+            options(nostack),
+        );
+    }
+    if disr & (1 << 31) == 0 {
+        return None;
+    }
+    Some(disr & 0x1ff_ffff)
+}
+
+/// ADR-114 R3c classification of an SError syndrome (ESR/DISR ISS).
+/// Containable (kill only the EL0 app): IDS = 0, DFSC = 0x11 (asynchronous
+/// SError) and AET = UEO (0b010), UER (0b011) or CE (0b110). Everything else
+/// parks: AET = UC (0b000) or UEU (0b001; conservative: the PE state may be
+/// wrong, so the kernel is not trusted to go on), IDS = 1 (implementation
+/// defined), another DFSC, or no syndrome at all.
+pub fn classify_serror(iss: u64) -> Option<&'static str> {
+    if iss & (1 << 24) != 0 || iss & 0x3f != 0x11 {
+        return None;
+    }
+    match (iss >> 10) & 0x7 {
+        0b010 => Some("ueo"),
+        0b011 => Some("uer"),
+        0b110 => Some("ce"),
+        _ => None,
+    }
+}
+
+/// ADR-114 R3c: at an EL0 boundary (`nr` = Some(public SVC) at entry, None
+/// after the run returned), check for a pending SError. None pending: false.
+/// Containable: print `exception: serror contained at=… aet=…; app killed`
+/// and return true (the caller kills only that app). Otherwise park with the
+/// hard-stop marker (fail closed, ADR-053).
+fn serror_at_boundary(nr: Option<u64>) -> bool {
+    if !serror_pending() {
+        return false;
+    }
+    #[cfg(feature = "workapp-vserror")]
+    let policy = crate::wvserror::policy();
+    #[cfg(not(feature = "workapp-vserror"))]
+    let policy = 0u8;
+    // Test-build controls only (workapp-vserror): 1 = ignore it (nostop),
+    // 2 = park even if containable, 3 = contain even if not containable.
+    if policy == 1 {
+        return false;
+    }
+    let mut contain = defer_serror().and_then(classify_serror);
+    if policy == 2 {
+        contain = None;
+    } else if policy == 3 && contain.is_none() {
+        contain = Some("unc");
+    }
+    let mut w = uart::raw();
+    match (contain, nr) {
+        (Some(aet), Some(nr)) => {
+            let _ = writeln!(w, "exception: serror contained at=svc nr={} aet={}; app killed", nr, aet);
+            true
+        }
+        (Some(aet), None) => {
+            let _ = writeln!(w, "exception: serror contained at=el0-return aet={}; app killed", aet);
+            true
+        }
+        (None, Some(nr)) => {
+            let _ = writeln!(w, "exception: serror pending at=svc nr={}; hard stop", nr);
+            park();
+        }
+        (None, None) => {
+            uart::write_str_raw("exception: serror pending at=el0-return; hard stop\n");
+            park();
+        }
+    }
+}
+
+/// ADR-114 R3c: before a public EL0 call runs. True = contained, kill the app.
+pub fn serror_at_svc(nr: u64) -> bool {
+    serror_at_boundary(Some(nr))
+}
+
+/// ADR-114 R3c: after an EL0 run returned (after `SYS_EXIT`). True = contained,
+/// the run's result must not be trusted.
+pub fn serror_at_el0_return() -> bool {
+    serror_at_boundary(None)
 }
 
 #[no_mangle]

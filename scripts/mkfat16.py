@@ -901,8 +901,8 @@ def main() -> int:
     )
     p.add_argument(
         "--wvse-at",
-        metavar="K",
-        help="also write FAT /wvseat = K (ADR-114 R3c virtual SError point; opt-in builds only)",
+        metavar="SPEC",
+        help="also write FAT /wvseat = SPEC, '<k> <syndrome> [policy]' (ADR-114 R3c virtual SError point; opt-in builds only)",
     )
     p.add_argument(
         "--work-state",

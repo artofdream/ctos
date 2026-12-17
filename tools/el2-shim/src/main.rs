@@ -11,6 +11,9 @@
 //!   0 = query  -> x0 = 0x5E2E_1D00 (shim present)
 //!   1 = set HCR_EL2.VSE (virtual SError pending) -> x0 = 0
 //!   2 = clear HCR_EL2.VSE                        -> x0 = 0
+//!   3 = VSESR_EL2 = x1 (the virtual SError syndrome; ADR-114 R3c). Needs
+//!       FEAT_RAS (ID_AA64PFR0_EL1.RAS != 0) -> x0 = 0, else x0 = -1 and
+//!       nothing is written.
 //! Any other HVC (ctos PSCI `hvc #0`) is forwarded as `smc #0` to QEMU's PSCI.
 //! Anything else taken at EL2 prints `el2-shim: unexpected` and parks.
 //! No RAM is used: the only scratch is TPIDR_EL2.
@@ -96,6 +99,8 @@ shim_vec:
     b.eq shim_set
     cmp x0, #2
     b.eq shim_clr
+    cmp x0, #3
+    b.eq shim_vsesr
     mov x0, #-1
     b shim_out
 .balign 0x80
@@ -124,6 +129,17 @@ shim_clr:
     bic x9, x9, #(1 << 8)
     msr hcr_el2, x9
     mov x0, #0
+    b shim_out
+shim_vsesr:
+    // ADR-114 R3c: set the syndrome only if FEAT_RAS (VSESR_EL2 exists).
+    mrs x9, id_aa64pfr0_el1
+    ubfx x9, x9, #28, #4
+    cbz x9, 4f
+    and x9, x1, #0x1ffffff
+    msr S3_4_C5_C2_3, x9        // VSESR_EL2
+    mov x0, #0
+    b shim_out
+4:  mov x0, #-1
 shim_out:
     mrs x9, tpidr_el2
     isb

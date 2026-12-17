@@ -1524,6 +1524,33 @@ pub fn sync(fd: u32) -> Result<(), FsError> {
     FAT.lock().sync(fd)
 }
 
+/// ADR-114 R3c: bitmask of FAT handles in use (bit i = handle i).
+pub fn handle_mask() -> u8 {
+    let f = FAT.lock();
+    let mut m = 0u8;
+    for (i, h) in f.handles.iter().enumerate() {
+        if h.used {
+            m |= 1 << i;
+        }
+    }
+    m
+}
+
+/// ADR-114 R3c: forget the handles in use now that are not in `keep` (the
+/// handles a killed EL0 app opened). Nothing is written: the image stays as
+/// the app's completed calls left it. Returns how many were released.
+pub fn release_handles_except(keep: u8) -> u32 {
+    let mut f = FAT.lock();
+    let mut n = 0;
+    for (i, h) in f.handles.iter_mut().enumerate() {
+        if h.used && keep & (1 << i) == 0 {
+            *h = FatHandle::empty();
+            n += 1;
+        }
+    }
+    n
+}
+
 /// ADR-114 R3 (test builds): forget every open handle, as a reboot would.
 /// `Fat16` keeps only geometry and handles in RAM (no FAT / dirent / data
 /// cache), so after this every lookup reads the image as a fresh mount would.
