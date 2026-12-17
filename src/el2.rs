@@ -32,3 +32,12 @@ pub fn set_vse() -> bool {
 pub fn clear_vse() {
     let _ = shim_call(2);
 }
+
+/// ADR-114 R3c: ask the shim to set VSESR_EL2 (the syndrome a virtual SError
+/// reports, ESR/DISR ISS bits [24:0]). Needs FEAT_RAS; false if refused.
+#[allow(dead_code)] // used by the workapp-vserror build only
+pub fn set_vsesr(syn: u64) -> bool {
+    let mut x0: u64 = 3;
+    unsafe { core::arch::asm!("hvc #0xc7", inout("x0") x0, in("x1") syn, options(nostack)) };
+    x0 == 0
+}

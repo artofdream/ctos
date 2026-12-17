@@ -1,7 +1,7 @@
 # ADR-114 R3c — A virtual SError during the record app run
 
-- Status: **Proposed.** No claim changes. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
-- Date: 2026-12-16 (CET)
+- Status: **Proposed.** No claim changes. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)). All seven spec choices are **decided** by the user (2026-12-17 CET, see below); the status stays Proposed until the user merges and main CI is green.
+- Date: 2026-12-16 (CET); reworked 2026-12-17 (CET) for choice 1 = B (contain to the app)
 - Base: main `b00e77e3` (after [#191](https://github.com/artofdream/ctos/pull/191); R3a and R3b Accepted and Verified).
 - Asked by: the user, 2026-12-16 11:27 CET ("go for the next R3 slices (read I/O errors first, then a virtual SError during an app run)"). R3b was the read-error slice; this page is the **virtual SError** slice.
 - Machine: on-prem amd64 throwaway clone, stock QEMU 10.2.1 TCG. No cloud, no CloudAgent.
@@ -31,66 +31,86 @@ A related latent issue, **not fixed here** (separate finding, see Follow-ups): i
 
 ## Fix (this PR, one finding)
 
-The conservative default, which keeps the existing hard stop ([ADR-053](ADR-053-taken-serror-hard-stop.md)), fails closed and keeps the old `/workout` whenever the rename has not run:
+First version (commit `1cca704`): hard stop (park) at the next kernel entry whenever `ISR_EL1.A` is set. The user then chose **1 = B** (2026-12-17 CET): *do not hard-stop the whole machine; contain the virtual SError to the specific app*. The fix is now:
 
-- `exception::serror_pending()` reads `ISR_EL1.A`.
-- `syscall::dispatch` checks it **before every public SVC**. If an SError is pending, it prints `exception: serror pending at=svc nr=<n>; hard stop` and parks.
-- The three loader EL0 run paths check it **after the EL0 run returns** (after `SYS_EXIT`), before the run's result is trusted. If an SError is pending, they print `exception: serror pending at=el0-return; hard stop` and park.
-- There is no recovery, no retry and no attempt to "kill only the app". This applies to every EL0 app, not only `/workapp`.
+- **Where it is noticed** (choice 2): at the next kernel entry from the app. `syscall::dispatch` checks `ISR_EL1.A` **before every public SVC**, and the three loader EL0 run paths check it **after the EL0 run returns** (after `SYS_EXIT`), before the run's result is trusted. This applies to every EL0 app (choice 7).
+- **How it is taken** (`exception::serror_at_svc` / `serror_at_el0_return`): with PSTATE.A still masked at EL1, the kernel runs the RAS Error Synchronization Barrier (`ESB`, `hint #16`). On a FEAT_RAS CPU this *defers* the pending SError: it is cleared, and its syndrome is recorded in `DISR_EL1` (for a virtual SError with `HCR_EL2.AMO` set: `VDISR_EL2`, filled from `VSESR_EL2`). The kernel reads and clears `DISR_EL1`. Without FEAT_RAS, or with no valid record, the syndrome is **unknown**.
+  - *Deviation from the brief's "briefly unmask PSTATE.A":* unmasking A at EL1 would take the SError on the current-EL SError vector, which in ctos is `handle_unhandled_exception` / `fatal_enter` (park). ESB is the Linux-style RAS way to take it in a controlled way at EL1 and read the same syndrome (ISS: IDS, AET, EA, DFSC). Physical SErrors would also go through ESB; only virtual ones are tested.
+- **Classification** (`exception::classify_serror`, ISS bits [24:0]):
+
+| Syndrome | IDS | DFSC | AET | Action |
+|---|---|---|---|---|
+| `0x1811` | 0 | `0x11` (async SError) | CE (corrected, `0b110`) | contain |
+| `0x0811` | 0 | `0x11` | UEO (restartable, `0b010`) | contain |
+| `0x0c11` | 0 | `0x11` | UER (recoverable, `0b011`) | contain |
+| `0x0011` | 0 | `0x11` | UC (uncontainable, `0b000`) | hard stop |
+| `0x0411` | 0 | `0x11` | **UEU** (unrecoverable, `0b001`) | hard stop |
+| any with bit 24 | 1 (implementation defined) | – | – | hard stop |
+| e.g. `0x0c10` | 0 | not `0x11` | – | hard stop |
+| no FEAT_RAS / no `DISR_EL1` record | – | – | unknown | hard stop |
+
+  **UEU decision: uncontainable** (conservative). UEU means the PE state may be corrupt and the error was not contained to the app's context, so the kernel is not trusted to keep running (Linux treats UEU as fatal as well).
+- **Containable:** print `exception: serror contained at=svc nr=<n> aet=<ce|ueo|uer>; app killed` (or `exception: serror contained at=el0-return aet=<x>; app killed`), then kill **only that app** (`syscall::kill_app`): the SVC that was about to run does **not** run, the app's FAT and memfs handles are released without any write (handles the kernel held before the run are kept), its exit status is 1, and the loader tears down its pages. The run's result is never trusted. The slot prints `workapp: fail reason=serror exit=1` (R3b style; the app itself cannot print `work: fail`, because it is killed). The filesystem is left as is: `/workout` is the old or the new file (never torn), and a leftover `/worktmp` is acceptable (choice 6). The kernel keeps running.
+- **Uncontainable, or any SError while the kernel itself runs outside the EL0 boundary:** park with the #192 markers `exception: serror pending at=svc nr=<n>; hard stop` / `exception: serror pending at=el0-return; hard stop` (ADR-053). An SError taken on the current-EL vector (EL1 with A clear) still parks there as before.
+- **Attribution caveat.** With PSTATE.A masked at EL1, an SError that becomes pending while a syscall body runs (for example during the app's own disk write) is noticed at the next kernel entry and attributed to that app. That is the R3c scope (choice 4). It is not evidence that the error came from the app.
+- **Injection path** (test-only `workapp-vserror`): FAT `/wvseat` holds `<k> <syndrome> [policy]`. The shim gets a new command 3, which sets `VSESR_EL2` (FEAT_RAS only, else it returns -1), before `HCR_EL2.VSE` is set. `policy` is for the negative controls only: `nostop` (ignore it), `parkall` (park even if containable), `containall` (contain even if not). The old `workapp-vserror-nostop` feature is gone; `nostop` replaces it.
 
 ## Result after the fix
 
-The local sweep over every point (`scripts/workapp-vserror-smoke.sh`, stock QEMU 10.2.1):
+The local run of `scripts/workapp-vserror-smoke.sh` (stock QEMU 10.2.1, `-cpu cortex-a76` with FEAT_RAS, `-smp 1`):
 
 ```
-workapp-vserror: clean svcs=38 workapp=ok workout=new
-workapp-vserror: sweep points=39 stops=39 svc_stops=38 return_stops=1 old=36 new=3 torn=0 workapp_ok=0 work_ok_before_stop=2 rename_k=36
-workapp-vserror: planted caught=4/4 (workapp-ok, no-stop, torn, new-before-rename)
+workapp-vserror: clean svcs=38 workapp=ok workout=golden
+workapp-vserror: contain sweep points=39 contained=39 svc_contained=38 return_contained=1 hard_stops=0 old=36 new=3 torn=0 rerun_golden=39 kernel_alive=39 work_ok_before_kill=2 rename_k=36
+workapp-vserror: contain aet=ce,ueo rows=4/4 contained
+workapp-vserror: park syn=uc,ueu,ids,dfsc rows=16 hard_stops=16 contained=0 workapp_ok=0 old=8 new=8 torn=0
+workapp-vserror: planted caught=11/11 (contain: no-contained-line, also-parked, no-rerun, no-asid, torn-line, torn-image, old-for-new; park: workapp-ok, no-stop, contained-line, torn-image)
 workapp-vserror: nostop control rejected=4/4
+workapp-vserror: parkall control rejected=4/4
+workapp-vserror: containall control rejected=4/4
 ```
 
-- *k* = 0..35, before `fs_rename` ran: hard stop at the next SVC; `/workout` is the **old** file. A leftover `/worktmp` stays at some points (never trusted; the next run removes it, as in R3b choice 2).
-- *k* = 36, after the `fs_rename` body: hard stop at the next SVC (the marker `uart_write`); `/workout` is the complete **new** file, and no `work: ok` is printed.
-- *k* = 37, after the app's `work: ok` write: hard stop at `SYS_EXIT`; new `/workout`. *k* = 38, after `SYS_EXIT`: hard stop at `el0-return`; new `/workout`. At these two points the app's own `work: ok` line is already on serial (choice 5).
-- Never `workapp: ok`, never a torn `/workout`, always exactly one live `WORKOUT` dirent.
-- **Negative controls.** The planted bad states are a `workapp: ok` line added, the stop line removed, one flipped byte in `/workout`, and a new file where the old one is required; the row checker rejects all four. The broken-build control `workapp-vserror-nostop` (the same build without the two checks) is rejected at 4 of 4 points (0, 35, 36, 38): `work: ok`, `workapp: ok`, no stop. That is main's behaviour.
-- **Default boot.** The `cargo test` `r3c_no_false_serror_hard_stop` prints `workfault: serror-pending idle=0 clean-run=golden`: nothing is pending in a plain boot, and a full work app run passes every check. `qemu-smoke.sh` requires that exact line and that both checks stay wired.
+- **Contain sweep** (AET UER at every point *k* = 0..38). Each row needs: exactly one contained line and no hard stop; `workapp: fail reason=serror exit=1`; `workapp: virtual serror killed k=<k> workout=old|new live=1 tmp=0|1` (old for *k* = 0..35, before `fs_rename` ran; new from *k* = 36); then a **second clean run of the work app in the same boot** gives the golden 447-byte `/workout` (`workapp: virtual serror rerun exit=0 workout=golden bytes=447`), followed by `workapp: ok`, and the boot goes on to the next slot (`asid:`): the kernel is alive. The host checks the image too (`mkfat16.py --work-state` and `--check-workout`).
+- *k* = 37 and 38: the app's own `work: ok` is already on serial before the kill (choice 5: still fail closed). *k* = 38 (after `SYS_EXIT`) is the `el0-return` row.
+- **CE and UEO** rows at *k* = 1 and *k* = 36 are contained the same way.
+- **Park rows**: AET UC, AET UEU, IDS = 1 and DFSC `0x10`, each at *k* = 0, 35, 36 and 38. Each has exactly one hard-stop line, no contained line and no `workapp: ok`; the host `/workout` is old before the rename point and new from it on, never torn.
+- **Negative controls.** 11 planted bad logs or images, each rejected by the row checkers. Three wrong policies in the same build, each rejected at 4 of 4 points (0, 35, 36, 38): `nostop` (main's behaviour: `work: ok`, `workapp: ok`, nothing reported), `parkall` (a build that parks on a containable SError), `containall` (a build that keeps going on UC).
+- **Default boot.** The `cargo test` `r3c_no_false_serror_stop` prints `workfault: serror-pending idle=0 clean-run=golden killed=0 classify=contain:ce,ueo,uer park:uc,ueu,ids,dfsc`: nothing pending, a full work app run passes every check without a kill, and the classification table holds. `qemu-smoke.sh` requires that exact line and that both checks (and the per-run handle snapshot) stay wired.
 
 ## CI
 
-- `scripts/workapp-vserror-smoke.sh` runs in the existing opt-in job `QEMU EL2 shim virtual SError (opt-in, ADR-111; not required)`, after `el2-vserror-smoke.sh`. The job timeout goes from 30 to 50 minutes.
-- `qemu-serial-inject.py` gets two opt-ins: `CTOS_MKFAT16_EXTRA` (extra `mkfat16.py` flags) and several `CTOS_QEMU_STOP_AT` cues separated by `||`. When unset, the argv and the stop behaviour are unchanged.
-- `mkfat16.py` gets `--wvse-at K` and `--work-state GOLDEN`.
-- The NMI pin smokes (pinned QEMU, `CTOS_REQUIRE_TAKEN_SERROR=1`) still run the default build. The host NMI lands in the A-clear window there. A host NMI that arrived while A is masked would now hard-stop at the next app SVC instead of staying pending silently.
+- `scripts/workapp-vserror-smoke.sh` runs in the existing opt-in job `QEMU EL2 shim virtual SError (opt-in, ADR-111; not required)`, after `el2-vserror-smoke.sh`. The job timeout is 50 minutes.
+- `qemu-serial-inject.py` has two opt-ins: `CTOS_MKFAT16_EXTRA` (extra `mkfat16.py` flags) and several `CTOS_QEMU_STOP_AT` cues separated by `||`. When unset, the argv and the stop behaviour are unchanged.
+- `mkfat16.py` has `--wvse-at SPEC` and `--work-state GOLDEN`.
+- The NMI pin smokes (pinned QEMU, `CTOS_REQUIRE_TAKEN_SERROR=1`) still run the default build. The host NMI lands in the A-clear window there.
 
-## Spec choices for the user (Proposed)
+## Spec choices (decided by the user, 2026-12-17 CET)
 
-The implementation takes the conservative default where a choice blocked it (flagged **default**). Recommendations are in *italics*.
-
-1. **Hard stop or recover?** **Default:** hard stop (park), as ADR-053. The alternative is to end only the app (`work: fail reason=serror`, exit 1) and keep the kernel running. *Recommend: keep the hard stop. Recovery would need evidence that the SError is contained to the app, which QEMU cannot give.*
-2. **How is the SError noticed?** **Default:** check `ISR_EL1.A` at kernel entry (before each public SVC, and after an EL0 run). The alternatives are to ERET apps with A clear so the SError is taken as an exception (this needs the latent handler issue fixed first), or both. A pure compute loop that makes no SVC is only stopped when it next calls the kernel or exits. *Recommend: keep the ISR check now. Adding the same check on the timer IRQ entry, to bound that delay, is a later slice.*
-3. **Serial marker.** **Default:** `exception: serror pending at=svc nr=<n>; hard stop` and `exception: serror pending at=el0-return; hard stop`. The alternative is to reuse `exception: unhandled lower serror`, which is less exact because the SError was not taken. *Recommend: keep the new lines.*
-4. **Which injection points count?** **Default:** *k* = 0 (before the ERET) and right after each public SVC body (38 points), on `-smp 1` only. Mid-instruction and mid-sector points are not separate: with A masked at EL1, the kernel's disk work is never interrupted. *Recommend: accept as the R3c scope.*
-5. **App marker printed before the stop.** At *k* = 37 and 38 the app's `work: ok` line is on serial before the hard stop. The slot never prints `workapp: ok`, and `/workout` is the complete new file. **Default:** counts as fail closed, consistent with R3a choice 1 and R3b choice 4. The trusted success marker is the kernel's `workapp: ok`. *Recommend: accept. Holding the app's UART output until a clean exit is possible later but not done.*
-6. **Leftover `/worktmp` after a stop.** **Default:** acceptable, as R3b choice 2. *Recommend: yes.*
-7. **Scope of the kernel change.** The check applies to every EL0 app, not only `/workapp`. *Recommend: yes. A pending SError is not specific to one app.*
+1. **Hard stop or recover? Decided: B, contain to the app.** A containable SError (DFSC `0x11`, AET CE/UEO/UER, IDS 0) kills only that app; uncontainable (UC, UEU, IDS = 1, other DFSC, unknown) or in-kernel parks. See the table above.
+2. **How is the SError noticed? Decided: yes,** at the next kernel entry (before each public SVC, and after an EL0 run). The same check on the timer IRQ entry, to bound the delay for compute-only apps, is a later slice.
+3. **Serial markers. Decided: yes,** `exception: serror contained at=svc nr=<n> aet=<x>; app killed` / `… at=el0-return aet=<x>; app killed`, and `exception: serror pending at=svc nr=<n>; hard stop` / `… at=el0-return; hard stop`.
+4. **Which injection points count? Decided: yes,** *k* = 0 plus after each of the 38 public SVC bodies, `-smp 1`.
+5. **App marker printed before the stop. Decided: yes,** the app's own `work: ok` before the kill or stop still counts as fail closed; the trusted marker is the kernel's `workapp: ok`, and after a kill the slot prints `workapp: fail reason=serror exit=1`.
+6. **Leftover `/worktmp`. Decided: yes,** acceptable (as R3b choice 2).
+7. **Scope. Decided: yes,** the check covers every EL0 app.
 
 ## Caveats
 
-- QEMU `virt` TCG only, not real hardware. The SError is a **virtual SError** raised by the repo's EL2 shim (ADR-111), not a physical SError or hardware RAS. `-smp 1` only (the shim does not wrap PSCI `CPU_ON`).
+- QEMU `virt` TCG only, not real hardware. The SError is a **virtual SError** raised by the repo's EL2 shim (ADR-111) with a syndrome the test picks; it is not a physical SError or hardware RAS. "Containable" here means the syndrome *says* so; nothing proves the error really was confined to the app. `-smp 1` only (the shim does not wrap PSCI `CPU_ON`).
 - The check is at kernel entry, so delivery is deferred to the next SVC or EL0 return.
+- Killing an app does not roll back its disk writes. The R2 write-then-rename rule keeps `/workout` old or new; other files the app writes are left as written.
 - The FAT16 rename is **not crash-atomic**, and `fs_sync` is **not power-loss proof**. A hard stop is not a power cut: QEMU keeps the image as written.
 - This makes no claim that EL0 is isolated, on one core or two. ctos is a research / teaching kernel, not a "secure OS", not production, not POSIX.
 
 ## Follow-ups (one finding, one PR each)
 
-- The latent silent resume in `handle_serror_lower_el` for an unexpected SError taken while an EL0 app is active (see above). It only matters if choice 2 moves to A-clear apps.
-- A pending-SError check on the IRQ entry (choice 2), if the user wants bounded delay for compute-only apps.
+- The latent silent resume in `handle_serror_lower_el` for an unexpected SError taken while an EL0 app is active (see above; F2). It only matters if apps ever run with A clear.
+- A pending-SError check on the IRQ entry (choice 2), for bounded delay with compute-only apps.
 - Other deferred R3 slices are unchanged: input over `FILE_MAX`; host-side QEMU kill mid-run plus `fsck.fat -n`; torn-sector and reordered-write models; memory exhaustion; app crash / fault survival.
 
 ## Consequences
 
-- Boot-kernel change: `src/exception.rs` (`serror_pending`, the two hard-stop checks), `src/syscall.rs` (the check before each public SVC) and `src/loader.rs` (the check after the EL0 run returns).
-- Opt-in and test-only: `src/wvserror.rs`, the `workapp-vserror` / `workapp-vserror-nostop` features, and `src/el2.rs` compiled for both features.
+- Boot-kernel change: `src/exception.rs` (`serror_pending`, ESB/`DISR_EL1` deferral, `classify_serror`, the contain-or-park checks), `src/syscall.rs` (the check before each public SVC; `app_run_begin`, `kill_app`, `app_killed`), `src/loader.rs` (handle snapshot before the ERET, the check after the EL0 run returns, a killed run is never a success), `src/workapp.rs` (`workapp: fail reason=serror exit=1`), `src/fat.rs` / `src/vfs.rs` (release only the app's handles).
+- Opt-in and test-only: `src/wvserror.rs`, the `workapp-vserror` feature, `src/el2.rs` compiled for it, and EL2 shim command 3 (`VSESR_EL2`).
 - Scripts: `scripts/workapp-vserror-smoke.sh`, `mkfat16.py` flags, `qemu-serial-inject.py` opt-ins, and a `qemu-smoke.sh` R3c block. Workflow: one step in the opt-in EL2 job.
-- New ledger row **Unknown** until the user merges and main CI is green.
+- The ledger row stays **Unknown** until the user merges and main CI is green.

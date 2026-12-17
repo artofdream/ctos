@@ -36,7 +36,6 @@ el2-vserror-masked = ["el2-vserror"]
 # setup as el2-vserror. `-nostop` is the local broken-build control: it skips
 # the pending-SError hard stop, so the R3c rows must fail on it.
 workapp-vserror = []
-workapp-vserror-nostop = ["workapp-vserror"]
 # ADR-102 S2 negative builds (each implies smp2-probe). The checker must
 # fail on each and the named miss line must appear.
 # neg-pan: cpu1 skips `msr pan, #1` -> `smp: cpu1 pan lost (pstate pan=0)`.

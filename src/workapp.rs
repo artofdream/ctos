@@ -76,9 +76,25 @@ pub fn observe_probe() -> bool {
     timer::enable_el0_cntpct();
     #[cfg(feature = "workapp-vserror")]
     crate::wvserror::arm();
-    #[cfg(feature = "workapp-vserror")]
-    crate::wvserror::arm();
     if !loader::run_image_expecting_uart_range(&bytes, WORKAPP_UART_MIN, WORKAPP_UART_MAX) {
+        // ADR-114 R3c: a contained virtual SError killed only this app; the
+        // kernel goes on. The killed run is fail closed (exit status 1).
+        if crate::syscall::app_killed() {
+            let _ = writeln!(w, "workapp: fail reason=serror exit=1");
+            // Test build: check what the killed app left on disk, then run
+            // the app once more in the same boot; it must give the golden file.
+            #[cfg(feature = "workapp-vserror")]
+            {
+                let left_ok = crate::wvserror::report_killed();
+                let again = loader::run_image_expecting_uart_range(&bytes, WORKAPP_UART_MIN, WORKAPP_UART_MAX);
+                if crate::wvserror::report_rerun(again) && left_ok {
+                    let _ = writeln!(w, "workapp: mapped segs={} entry={:#x}", img.nseg, img.entry);
+                    let _ = writeln!(w, "workapp: ok");
+                    LOAD_OK.store(true, Ordering::SeqCst);
+                    return true;
+                }
+            }
+        }
         return false;
     }
     let _ = writeln!(w, "workapp: mapped segs={} entry={:#x}", img.nseg, img.entry);

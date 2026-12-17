@@ -616,12 +616,15 @@ pub(crate) fn run_image_expecting_uart_range(
     el0::install_standing(entry, user_sp, paging::user_ttbr0());
     #[cfg(feature = "workapp-vserror")]
     crate::wvserror::before_eret();
+    syscall::app_run_begin();
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
     }
     // ADR-114 R3c: an SError that became pending during the last call
-    // (SYS_EXIT) is not taken either; hard-stop before trusting the run.
-    exception::stop_if_serror_pending_return();
+    // (SYS_EXIT) is not taken either; check it before trusting the run.
+    if exception::serror_at_el0_return() {
+        syscall::kill_app();
+    }
     #[cfg(feature = "workapp-vserror")]
     crate::wvserror::after_run();
     teardown(&pages, Some((stack_va, stack_pa)));
@@ -633,6 +636,7 @@ pub(crate) fn run_image_expecting_uart_range(
     syscall::yield_seen()
         && syscall::uart_seen()
         && syscall::exit_seen()
+        && !syscall::app_killed()
         && n >= min_uart_len
         && n <= max_uart_len
         && syscall::last_exit_status() == 0
@@ -656,16 +660,19 @@ pub(crate) fn run_image_status(elf: &[u8]) -> Option<u64> {
     };
     let user_sp = stack_va + PAGE;
     el0::install_standing(entry, user_sp, paging::user_ttbr0());
+    syscall::app_run_begin();
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
     }
-    exception::stop_if_serror_pending_return();
+    if exception::serror_at_el0_return() {
+        syscall::kill_app();
+    }
     teardown(&pages, Some((stack_va, stack_pa)));
     if el0::is_active() {
         el0::clear_active();
         return None;
     }
-    if !syscall::exit_seen() {
+    if !syscall::exit_seen() || syscall::app_killed() {
         return None;
     }
     Some(syscall::last_exit_status())
@@ -706,10 +713,13 @@ pub(crate) fn run_hello_as_task() -> bool {
         el0::clear_active();
         return false;
     }
+    syscall::app_run_begin();
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
     }
-    exception::stop_if_serror_pending_return();
+    if exception::serror_at_el0_return() {
+        syscall::kill_app();
+    }
     teardown(&pages, Some((stack_va, stack_pa)));
     if el0::is_active() {
         el0::clear_active();
@@ -720,6 +730,7 @@ pub(crate) fn run_hello_as_task() -> bool {
         && syscall::yield_seen()
         && syscall::uart_seen()
         && syscall::exit_seen()
+        && !syscall::app_killed()
         && syscall::last_uart_write() == 12
         && syscall::last_exit_status() == 0
         && syscall::yield_count() >= 1

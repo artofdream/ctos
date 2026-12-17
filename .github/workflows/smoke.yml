@@ -131,7 +131,8 @@ jobs:
         run: ./scripts/el2-vserror-smoke.sh
 
       # ADR-114 R3c: a virtual SError while the EL0 record app runs, at every
-      # SVC of the run, through the same shim. Fail-closed sweep + planted bad
-      # states + the workapp-vserror-nostop broken-build control.
+      # SVC of the run, through the same shim. Containable syndromes kill only
+      # the app (kernel alive, rerun golden); uncontainable ones hard-stop.
+      # Planted bad states + nostop/parkall/containall policy controls.
       - name: Virtual SError during the record app run (ADR-114 R3c)
         run: ./scripts/workapp-vserror-smoke.sh
