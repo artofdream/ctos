@@ -175,7 +175,8 @@ for syn in UC UEU IDS DFSC; do
 done
 echo "workapp-vserror: park syn=uc,ueu,ids,dfsc rows=$prow hard_stops=$pstops contained=0 workapp_ok=0 old=$pold new=$pnew torn=0"
 
-# Planted bad states: the checkers must reject each one.
+# Planted bad states: the checkers must reject each one. A QEMU log can end
+# mid-line (QEMU is stopped at a cue), so planted lines start on a new line.
 last=$svcs r=$rename_k
 cp "$WORK/k$last.img" "$WORK/torn.img"
 python3 - "$WORK/torn.img" "$GOLDEN" <<'PY'
@@ -191,7 +192,7 @@ if n == 0:
 open(sys.argv[1], "wb").write(img)
 PY
 grep -avE "$CONT_RE" "$WORK/k$last.log" >"$WORK/c1.log" || true                       # no contained line
-{ cat "$WORK/k$last.log"; echo "exception: serror pending at=el0-return; hard stop"; } >"$WORK/c2.log"   # also parked
+{ cat "$WORK/k$last.log"; printf '\n%s\n' "exception: serror pending at=el0-return; hard stop"; } >"$WORK/c2.log"   # also parked
 grep -av '^workapp: virtual serror rerun ' "$WORK/k$last.log" >"$WORK/c3.log" || true  # no golden rerun
 grep -av '^asid: ' "$WORK/k$last.log" >"$WORK/c4.log" || true                          # kernel did not go on
 sed 's/workout=old live=1/workout=torn live=1/' "$WORK/k0.log" >"$WORK/c5.log"           # torn left behind
@@ -204,9 +205,9 @@ contain_ok "$WORK/c5.log" "$WORK/k0.img" old || caught=$((caught + 1))
 contain_ok "$WORK/k$last.log" "$WORK/torn.img" new || caught=$((caught + 1))
 contain_ok "$WORK/k0.log" "$WORK/k0.img" new || caught=$((caught + 1))                  # old where new is required
 q="$WORK/qUC$r"
-{ cat "$q.log"; echo "workapp: ok"; } >"$WORK/d1.log"
+{ cat "$q.log"; printf '\n%s\n' "workapp: ok"; } >"$WORK/d1.log"
 grep -avE "$STOP_RE" "$q.log" >"$WORK/d2.log" || true
-{ cat "$q.log"; echo "exception: serror contained at=svc nr=30 aet=uer; app killed"; } >"$WORK/d3.log"
+{ cat "$q.log"; printf '\n%s\n' "exception: serror contained at=svc nr=30 aet=uer; app killed"; } >"$WORK/d3.log"
 park_ok "$WORK/d1.log" "$q.img" new || caught=$((caught + 1))
 park_ok "$WORK/d2.log" "$q.img" new || caught=$((caught + 1))
 park_ok "$WORK/d3.log" "$q.img" new || caught=$((caught + 1))
