@@ -1,11 +1,12 @@
 # ADR-114 R4 — Soak and restart tests for the record app
 
-- Status: **Proposed.** Nothing in this document changes a claim; the honesty-ledger row for R4 starts **Unknown** until the user merges and main CI is green. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted.** Nothing in this document changes a claim. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-19 (CET)
 - Base: main `aeef12f4` (after [#193](https://github.com/artofdream/ctos/pull/193)).
 - Machine: on-prem amd64 throwaway clone (QEMU `virt` TCG). No cloud, no CloudAgent, no AWS call.
 - Related: [ADR-114](ADR-114-first-target-workload-record-processing.md) (first target workload, Proposed), [R1 spec](ADR-114-r1-record-spec.md), [R2d](ADR-114-r2d-rename-sync.md) (`fs_rename` + `fs_sync`), [R3a](ADR-114-r3a-fault-tests.md) (write-stop / no-flush / input faults), [R3b](ADR-114-r3b-read-errors.md) (read I/O error sweeps), [R3c](ADR-114-r3c-virtual-serror.md) (virtual SError during the record app run).
 - Not touched: `user/`, `libctos/`, non-test kernel paths, `src/workfault.rs`, required checks, R3c docs/ledger, or the ADR-091 / ADR-052 sentences.
+- Accepted: **2026-12-19 18:53 CET**, when the user merged [#195](https://github.com/artofdream/ctos/pull/195) (head `254b6b10`) as `e3ba1153`. Main CI on `e3ba1153e145395e32715ad37bbd2c88d676a173` is green: smoke [50520018038](https://github.com/artofdream/ctos/actions/runs/50520018038) (all five jobs), archify-honesty [50520018094](https://github.com/artofdream/ctos/actions/runs/50520018094), pages [50520018071](https://github.com/artofdream/ctos/actions/runs/50520018071). The parent [ADR-114](ADR-114-first-target-workload-record-processing.md) page stays **Proposed**; this page records the acceptance of R4 (soak and restart) only. Acceptance does not change the caveats below: QEMU `virt` TCG only, not real hardware; per-app resource quotas stay a separate slice; ctos is a research / teaching kernel, not a "secure OS".
 
 ## Question
 
