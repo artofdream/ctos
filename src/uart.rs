@@ -171,6 +171,16 @@ pub fn raw() -> Pl011 {
     Pl011 { base: UART0_BASE }
 }
 
+/// Lock-free PL011 init for pre-MMU boot (`SCTLR_EL1.M == 0`).
+///
+/// With the MMU off, arm64 treats all data accesses as Device-nGnRnE where
+/// exclusive monitors (`ldaxrb`/`stlxrb` inside `spin::Mutex`) always fail on
+/// real hardware (observed on Cortex-A76 under KVM). Single-core early boot
+/// therefore initializes PL011 directly via `raw()` before `paging::init()`.
+pub fn init_early() {
+    raw().init();
+}
+
 pub fn write_str_raw(s: &str) {
     raw().write_string(s);
 }

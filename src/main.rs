@@ -96,7 +96,7 @@ pub extern "C" fn kernel_main() -> ! {
     // the hang after MMU-on (run 3: TTBR1 TG1 reserved encoding).
     #[cfg(feature = "b2-serror")]
     uart::write_str_raw("b2: e0 entry\n");
-    uart::UART.lock().init();
+    uart::init_early();
     #[cfg(feature = "b2-serror")]
     uart::write_str_raw("b2: e1 uart\n");
     exception::init();
@@ -480,7 +480,9 @@ extern "C" fn kernel_main_high() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    println!("{}", info);
+    // Lock-free: a panic may fire pre-MMU (where `spin::Mutex` exclusives fail
+    // on real hardware) or while the interrupted context holds `UART`.
+    let _ = core::fmt::Write::write_fmt(&mut uart::raw(), format_args!("{}\n", info));
     #[cfg(any(test, feature = "force-fail"))]
     qemu::exit_failure();
     #[cfg(not(any(test, feature = "force-fail")))]

@@ -1402,12 +1402,18 @@ pub fn init() {
     }
     let el = current_el();
     if el != 1 {
-        println!("exception: need EL1, CurrentEL={}", el);
+        let _ = core::fmt::Write::write_fmt(
+            &mut uart::raw(),
+            format_args!("exception: need EL1, CurrentEL={}\n", el),
+        );
         park();
     }
     let vbar = vector_table_addr();
     if vbar & 0x7ff != 0 {
-        println!("exception: VBAR misaligned {:#x}", vbar);
+        let _ = core::fmt::Write::write_fmt(
+            &mut uart::raw(),
+            format_args!("exception: VBAR misaligned {:#x}\n", vbar),
+        );
         park();
     }
     let exc_top = exc_stack_top();
@@ -1418,7 +1424,7 @@ pub fn init() {
         || fatal_stack_bottom() >= fatal_stack_top()
         || thread_stack_bottom() >= thread_stack_top()
     {
-        println!("exception: stack range invalid");
+        uart::write_str_raw("exception: stack range invalid\n");
         park();
     }
     // SP_EL1 is not an MRS/MSR-accessible register at EL1 (UNDEF).
