@@ -674,7 +674,8 @@ pub mod fault {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use spin::Mutex;
 
-    const UNDO_MAX: usize = 160;
+    /// Unique-LBA undo log capacity (ADR-115: covers full 64 KiB file writes + temp).
+    const UNDO_MAX: usize = 384;
     static BUDGET: AtomicU64 = AtomicU64::new(u64::MAX);
     static NO_FLUSH: AtomicBool = AtomicBool::new(false);
     static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -816,18 +817,20 @@ pub mod fault {
             BUDGET.store(b - 1, Ordering::SeqCst);
         }
         if UNDO_ON.load(Ordering::SeqCst) {
-            let mut old = [0u8; SECTOR];
             let mut u = UNDO.lock();
-            if u.n == UNDO_MAX || !read_sector_raw(lba, &mut old) {
-                // Fail closed: a write the test could not undo never happens.
-                UNDO_OVERFLOW.store(true, Ordering::SeqCst);
-                REFUSED.fetch_add(1, Ordering::SeqCst);
-                return false;
+            if !u.lba[..u.n].contains(&lba) {
+                let mut old = [0u8; SECTOR];
+                if u.n == UNDO_MAX || !read_sector_raw(lba, &mut old) {
+                    // Fail closed: a write the test could not undo never happens.
+                    UNDO_OVERFLOW.store(true, Ordering::SeqCst);
+                    REFUSED.fetch_add(1, Ordering::SeqCst);
+                    return false;
+                }
+                let i = u.n;
+                u.lba[i] = lba;
+                u.data[i] = old;
+                u.n += 1;
             }
-            let i = u.n;
-            u.lba[i] = lba;
-            u.data[i] = old;
-            u.n += 1;
         }
         WRITES.fetch_add(1, Ordering::SeqCst);
         true

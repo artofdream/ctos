@@ -2321,6 +2321,20 @@ if grep -q '^default = .*worksoak-1000' "$ROOT/Cargo.toml"; then
     exit 1
 fi
 echo "qemu-smoke: ADR-114 R4 soak and restart tests ok ($(grep -E -o 'worksoak: soak runs=[0-9]+ mismatches=0 frame_leaks=0 handle_leaks=0 cluster_leaks=0 dirent_leaks=0 fat_mirror_err=0 tmp_left=0' "$test_log" | head -n 1); $(grep -E -o 'worksoak: restart cycles=[0-9]+ write_stop=[0-9]+ read_err=[0-9]+ stale_tmp=[0-9]+ bad_input=[0-9]+ recovered=[0-9]+ leaks=0' "$test_log" | head -n 1))"
+# ADR-115: 64 KiB FAT16 file-size cap tests and targeted fault stops (src/fat64k.rs).
+for f64_re in \
+    'fat64k: full bytes=65536 remount=ok mirror=ok leaks=0' \
+    'fat64k: over-cap max=65536 refused=TooBig leaks=0' \
+    'fat64k: overwrite-shrink old_clusters=80 new_clusters=3 mirror=ok leaks=0' \
+    'fat64k: el0-workapp in=28000 out=63019 records=7000 io_max=512 leaks=0' \
+    'fat64k: faults stops=5 writes=[1-9][0-9]* recovered=true undo_ok=true leaks=0'; do
+    if ! grep -E -q "(^|[[:space:]])${f64_re}[[:space:]]*\$" "$test_log"; then
+        rm -f "$test_log"
+        echo "qemu-smoke: missing exact ADR-115 line matching '$f64_re'" >&2
+        exit 1
+    fi
+done
+echo "qemu-smoke: ADR-115 64 KiB FAT16 cap + EL0 512 B I/O + 5 fault stops ok ($(grep -E -o 'fat64k: faults stops=5 writes=[0-9]+ recovered=true undo_ok=true leaks=0' "$test_log" | head -n 1))"
 rm -f "$test_log"
 
 # Force-fail rebuilds ctos with --features force-fail. On ubuntu-24.04-arm GHA

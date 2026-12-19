@@ -36,3 +36,4 @@ Not exFAT. Not FAT32. Not a POSIX full write API. Not Track N / virtio-net ([ADR
 - Code: `src/fat.rs` (extend_chain / write_at / grow probe), `src/vfs.rs` (`FILE_MAX`), `user/fat-libctos/`, `scripts/qemu-smoke.sh`.
 - Docs: this ADR, filesystem overview/stance, honesty ledger, SUMMARY, threat-model v1.39, light fr-nfr NFR-10 note.
 - Follow-ups (not this PR): `spc>1`, shrink-on-truncate, exFAT, POSIX write API claim, Track N N1.
+- Follow-up (proposed): [ADR-115](ADR-115-file-cap-64kib.md) splits `FAT_FILE_MAX = 65_536` (64 KiB) from `MEMFS_FILE_MAX = 1_024` and raises `FS_IO_MAX` to `512`.

@@ -28,6 +28,8 @@ mod workapp;
 mod workfault;
 #[cfg(test)]
 mod worksoak;
+#[cfg(test)]
+mod fat64k;
 mod tcpin;
 mod frame;
 mod gic;

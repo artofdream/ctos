@@ -18,8 +18,13 @@ use crate::uart;
 
 /// Flat path: `/` + 1..=15 of `[a-z0-9_-]`.
 pub const PATH_MAX: usize = 16;
-/// Per-file cap. Named buffers, not a disk.
-pub const FILE_MAX: usize = 1024;
+/// Per-file cap for memfs (heap-backed `Vec<u8>`; keeps the 64 KiB kernel heap safe).
+pub const MEMFS_FILE_MAX: usize = 1024;
+/// Per-file cap for FAT16 (streamed in 512-byte sectors; ADR-115).
+pub const FAT_FILE_MAX: usize = 65_536;
+/// Legacy alias for the memfs per-file cap (`MEMFS_FILE_MAX`).
+#[allow(dead_code)]
+pub const FILE_MAX: usize = MEMFS_FILE_MAX;
 const MAX_FILES: usize = 8;
 const MAX_HANDLES: usize = 4;
 
@@ -225,7 +230,7 @@ impl VfsOps for MemFs {
         if off > file.data.len() {
             return Err(FsError::BadHandle);
         }
-        let room = FILE_MAX.saturating_sub(off);
+        let room = MEMFS_FILE_MAX.saturating_sub(off);
         if room == 0 {
             return Err(FsError::TooBig);
         }
@@ -682,7 +687,9 @@ fn vfs_paths_and_caps_are_documented() {
     assert!(!valid_path("probe"));
     assert!(!valid_path("/Probe"));
     assert_eq!(PATH_MAX, 16);
-    assert_eq!(FILE_MAX, 1024);
+    assert_eq!(MEMFS_FILE_MAX, 1024);
+    assert_eq!(FAT_FILE_MAX, 65_536);
+    assert_eq!(FILE_MAX, MEMFS_FILE_MAX);
 }
 
 #[cfg(test)]

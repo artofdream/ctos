@@ -36,10 +36,12 @@ use spin::Mutex;
 
 use crate::timer;
 use crate::uart;
-use crate::vfs::{self, FsError, VfsOps, FILE_MAX, PATH_MAX};
+use crate::vfs::{self, FsError, VfsOps, FAT_FILE_MAX, PATH_MAX};
 use crate::virtio;
 
 const SECTOR: usize = 512;
+/// Max clusters per FAT16 file under `FAT_FILE_MAX` (128 at 512 B/cluster; ADR-115).
+const MAX_CLUSTERS: u32 = (FAT_FILE_MAX / SECTOR) as u32;
 const MAX_HANDLES: usize = 4;
 const PROBE_PATH: &str = "/probe";
 const PROBE_BYTES: &[u8] = b"fat-hi";
@@ -870,7 +872,7 @@ impl Fat16 {
                 Some(next) => cluster = next,
                 None => return n,
             }
-            if n > 64 {
+            if n > MAX_CLUSTERS {
                 break;
             }
         }
@@ -880,7 +882,7 @@ impl Fat16 {
     /// Ensure the chain from `start` has at least `need` clusters.
     /// Allocates and zeros new clusters; links prior → new → EOC.
     fn extend_chain(&self, start: u16, need: u32) -> Result<(), FsError> {
-        if start < 2 || need == 0 || need > 64 {
+        if start < 2 || need == 0 || need > MAX_CLUSTERS {
             return Err(FsError::BadHandle);
         }
         let mut cluster = start;
@@ -895,7 +897,7 @@ impl Fat16 {
             }
             cluster = next;
             have += 1;
-            if have > 64 {
+            if have > MAX_CLUSTERS {
                 return Err(FsError::TooBig);
             }
         }
@@ -919,7 +921,7 @@ impl Fat16 {
     }
 
     /// Write at `off`, allocating additional FAT clusters when the write
-    /// crosses a cluster boundary (ADR-064). Caps at `FILE_MAX`. Assumes
+    /// crosses a cluster boundary (ADR-064). Caps at `FAT_FILE_MAX` (ADR-115). Assumes
     /// one sector per cluster (`mkfat16` spc=1) this mile.
     fn write_at(&self, start: u16, size: u32, off: u32, data: &[u8]) -> Result<(usize, u32), FsError> {
         if data.is_empty() {
@@ -937,7 +939,7 @@ impl Fat16 {
             return Err(FsError::TooBig);
         }
         let end = off as usize + data.len();
-        if end > FILE_MAX {
+        if end > FAT_FILE_MAX {
             return Err(FsError::TooBig);
         }
         let need = ((end + clus_bytes - 1) / clus_bytes) as u32;
@@ -1105,7 +1107,7 @@ impl VfsOps for Fat16 {
             let h = self.handle_mut(fd)?;
             (h.cluster, h.size, h.off)
         };
-        let cap = core::cmp::min(buf.len(), FILE_MAX);
+        let cap = core::cmp::min(buf.len(), FAT_FILE_MAX);
         let n = self.read_at(cluster, size, off, &mut buf[..cap])?;
         self.handle_mut(fd)?.off = off + n as u32;
         Ok(n)
@@ -1597,7 +1599,7 @@ pub fn read_file(path: &str, max: usize) -> Option<Vec<u8>> {
         return None;
     };
     let mut out = Vec::new();
-    let mut tmp = [0u8; FILE_MAX];
+    let mut tmp = [0u8; SECTOR];
     loop {
         let Ok(n) = vfs::read(fd, &mut tmp) else {
             let _ = vfs::close(fd);
@@ -2510,8 +2512,11 @@ fn fat16_grow_refuses_over_file_max() {
         assert_eq!(unlink(PATH), Ok(()));
     }
     let fd = create(PATH).expect("create fbig");
-    let big = [b'x'; FILE_MAX + 1];
-    assert_eq!(write(fd, &big), Err(FsError::TooBig));
+    let chunk = [b'x'; SECTOR];
+    for _ in 0..(FAT_FILE_MAX / SECTOR) {
+        assert_eq!(write(fd, &chunk), Ok(SECTOR));
+    }
+    assert_eq!(write(fd, &[b'x'; 1]), Err(FsError::TooBig));
     assert_eq!(close(fd), Ok(()));
     let _ = unlink(PATH);
 }

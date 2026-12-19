@@ -74,7 +74,7 @@ WVSEAT_NAME = b"WVSEAT  " + b"   "  # ADR-114 R3c opt-in point file
 # --stale-work leftovers (ADR-114 R2d): a half-written temp and an old result.
 STALE_WORKTMP = (b"stale-half-written-record-line\n" * 20)[:600]
 STALE_WORKOUT = b"1,5,0000\nok=1 rejected=0\n"
-WORKIN_MAX = 1024  # vfs::FILE_MAX
+WORKIN_MAX = 65_536  # vfs::FAT_FILE_MAX (ADR-115)
 FWR_NAME = b"FWR     " + b"   "
 FWR_BYTES = b"fat-nw"
 APP_MAX = 64 * 1024
