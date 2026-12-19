@@ -5,6 +5,8 @@ Synthetic guest text only; no QEMU, no KVM. Standard library only; runs under
 fail-closed. It says nothing about what real KVM delivers."""
 
 import importlib.util
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -113,6 +115,43 @@ class RowN(unittest.TestCase):
         rc, _ = ev(PARK.replace(b"b2: done", b"b2: esr=0xbf000000\nb2: done"),
                    injected=False, ok=False, no_inject=True)
         self.assertEqual(rc, 1)
+
+
+class GicOverride(unittest.TestCase):
+    def test_default_gic_is_3(self):
+        self.assertEqual(smoke.resolve_gic(None), "3")
+        cmd = smoke.build_qemu_cmd("/tmp/ctos.elf", "/tmp/qmp.sock", accel="kvm", gic=None)
+        idx = cmd.index("-machine")
+        self.assertEqual(cmd[idx + 1], "virt,gic-version=3")
+
+    def test_gic_explicit_values(self):
+        for val in ("3", "2", "host"):
+            with self.subTest(gic=val):
+                self.assertEqual(smoke.resolve_gic(val), val)
+                cmd = smoke.build_qemu_cmd("/tmp/ctos.elf", "/tmp/qmp.sock", accel="kvm", gic=val)
+                idx = cmd.index("-machine")
+                self.assertEqual(cmd[idx + 1], f"virt,gic-version={val}")
+
+    def test_invalid_gic_raises(self):
+        for bad in ("", "4", "v2", "auto", "HOST", "3,secure=on"):
+            with self.subTest(gic=bad):
+                with self.assertRaises(ValueError):
+                    smoke.resolve_gic(bad)
+                with self.assertRaises(ValueError):
+                    smoke.build_qemu_cmd("/tmp/ctos.elf", "/tmp/qmp.sock", accel="kvm", gic=bad)
+
+    def test_cli_invalid_gic_exits_2(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CTOS_B2_")}
+        env["CTOS_B2_GIC"] = "4"
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "/tmp/nonexistent.elf"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("FAIL CTOS_B2_GIC must be one of 3, 2, host", res.stdout)
 
 
 if __name__ == "__main__":

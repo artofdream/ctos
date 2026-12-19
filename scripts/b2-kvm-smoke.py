@@ -21,6 +21,9 @@ ADR-112 (B3) rows, set by the caller (scripts/kvm-recheck-userdata.sh):
     else FAIL `esr-mismatch`. Never a prefix or partial match.
   * CTOS_B2_SERROR_ESR (row E) is read by QEMU patch 0003, not here; it is
     inherited by the QEMU child and logged.
+  * CTOS_B2_GIC (optional, default "3"): QEMU virt GIC version ("3", "2", or
+    "host"). Default "3" keeps Graviton .metal runs unchanged; "host" or "2"
+    supports GICv2-only arm64 KVM hosts. Invalid values fail closed (exit 2).
 A failed inject-nmi QMP command (for example 0003 refusing because KVM lacks
 KVM_CAP_ARM_INJECT_SERROR_ESR) is FAIL `inject-error`.
 Still a virtual SError: never a physical SError.
@@ -37,6 +40,8 @@ STALL = float(os.environ.get("CTOS_B2_STALL", "15"))
 # Box self-test only: CTOS_B2_ACCEL=tcg runs the same flow under TCG
 # (-cpu max). The B2 claim is only ever made from a kvm run.
 ACCEL = os.environ.get("CTOS_B2_ACCEL", "kvm")
+VALID_GICS = ("3", "2", "host")
+GIC = os.environ.get("CTOS_B2_GIC", "3")
 ARM = b"el0: serror-arm"
 # Bare taken marker: a line that is exactly `el0: serror` (not -arm/-park).
 TAKEN_RE = re.compile(rb"(?m)^el0: serror\r?$")
@@ -146,6 +151,28 @@ def dump_stall(q: "Qmp", elf: str, why: str) -> None:
         time.sleep(1)
 
 
+def resolve_gic(raw: str | None) -> str:
+    """Validate CTOS_B2_GIC (default '3'; allowed: '3', '2', 'host')."""
+    gic = "3" if raw is None else raw
+    if gic not in VALID_GICS:
+        raise ValueError(
+            f"CTOS_B2_GIC must be one of {', '.join(VALID_GICS)} (got {gic!r})"
+        )
+    return gic
+
+
+def build_qemu_cmd(elf: str, qmp_sock: str, accel: str = ACCEL,
+                   gic: str | None = GIC, qemu: str = QEMU) -> list[str]:
+    """Construct the QEMU command line with validated virt GIC version."""
+    resolved_gic = resolve_gic(gic)
+    return [
+        qemu, "-accel", accel, "-machine", f"virt,gic-version={resolved_gic}",
+        "-cpu", "host" if accel == "kvm" else "max",
+        "-m", "128M", "-display", "none", "-serial", "stdio", "-monitor", "none",
+        "-qmp", f"unix:{qmp_sock},server,nowait", "-kernel", elf,
+    ]
+
+
 def evaluate(text: bytes, injected: bool, inject_ok: bool, no_inject: bool,
              expect_esr: str, accel: str) -> tuple[int, str]:
     """Fail-closed verdict from the guest text. Pure (unit-tested)."""
@@ -188,17 +215,20 @@ def main() -> int:
     if NO_INJECT and EXPECT_ESR:
         log("FAIL CTOS_B2_NO_INJECT=1 and CTOS_B2_EXPECT_ESR are exclusive")
         return 2
+    try:
+        gic = resolve_gic(os.environ.get("CTOS_B2_GIC"))
+    except ValueError as e:
+        log(f"FAIL {e}")
+        return 2
     log(f"row no_inject={NO_INJECT} expect_esr={EXPECT_ESR or 'none'} "
-        f"qemu_serror_esr={os.environ.get('CTOS_B2_SERROR_ESR') or 'unset'}")
+        f"qemu_serror_esr={os.environ.get('CTOS_B2_SERROR_ESR') or 'unset'} "
+        f"gic={gic}")
     if ACCEL == "kvm" and not os.path.exists("/dev/kvm"):
         log("FAIL /dev/kvm absent (need a KVM-capable arm64 host, e.g. Graviton .metal)")
         return 3
     d = tempfile.mkdtemp(prefix="ctos-b2-")
     qs = os.path.join(d, "qmp.sock")
-    cmd = [QEMU, "-accel", ACCEL, "-machine", "virt,gic-version=3",
-           "-cpu", "host" if ACCEL == "kvm" else "max",
-           "-m", "128M", "-display", "none", "-serial", "stdio", "-monitor", "none",
-           "-qmp", f"unix:{qs},server,nowait", "-kernel", elf]
+    cmd = build_qemu_cmd(elf, qs, accel=ACCEL, gic=gic, qemu=QEMU)
     log("cmd: " + " ".join(cmd))
     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT)
