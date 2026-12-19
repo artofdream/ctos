@@ -1,6 +1,6 @@
 # ADR-114 R2c — Run timing: `ticks=<n>` on the work-app success marker
 
-- Status: **Proposed.** Third R2 slice of [ADR-114](ADR-114-first-target-workload-record-processing.md). It adds a CNTPCT count to the success marker. It changes no claim: the ADR-114 row and the R1 row stay **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted.** Third R2 slice of [ADR-114](ADR-114-first-target-workload-record-processing.md). It adds a CNTPCT count to the success marker. It changes no claim: the ADR-114 row and the R1 row stay **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-06 (CET)
 - Base: main `536493c0` (after [#184](https://github.com/artofdream/ctos/pull/184), R2b ledger Verified).
 - Machine: on-prem amd64 host, throwaway clone. Local `./scripts/qemu-smoke.sh` (TCG). No cloud, no CloudAgent, no `kvm-recheck` dispatch.

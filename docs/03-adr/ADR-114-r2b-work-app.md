@@ -1,6 +1,6 @@
 # ADR-114 R2b — Record-processing app `work-libctos` on FAT `/workapp`
 
-- Status: **Proposed.** Second R2 slice of [ADR-114](ADR-114-first-target-workload-record-processing.md). It adds the first target workload app and its smoke checks. It changes no claim: the ADR-114 row and the R1 row stay **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted.** Second R2 slice of [ADR-114](ADR-114-first-target-workload-record-processing.md). It adds the first target workload app and its smoke checks. It changes no claim: the ADR-114 row and the R1 row stay **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-05 (CET)
 - Base: main `0a89ea87` (after [#180](https://github.com/artofdream/ctos/pull/180), R2a `fs_unlink`).
 - Machine: on-prem amd64 host, throwaway clone. Local `./scripts/qemu-smoke.sh` (TCG). No cloud, no CloudAgent, no `kvm-recheck` dispatch.

@@ -1,6 +1,6 @@
 # ADR-114 R2a — EL0 `fs_unlink` (SYS 29)
 
-- Status: **Proposed.** First R2 slice of [ADR-114](ADR-114-first-target-workload-record-processing.md). It adds one EL0 syscall and its probe. It changes no claim: the ADR-114 row and the R1 row stay **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted.** First R2 slice of [ADR-114](ADR-114-first-target-workload-record-processing.md). It adds one EL0 syscall and its probe. It changes no claim: the ADR-114 row and the R1 row stay **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-03 (CET)
 - Base: main `892dfb2e` (after [#179](https://github.com/artofdream/ctos/pull/179), R1 spec).
 - Machine: on-prem amd64 host, throwaway clone. Local `./scripts/qemu-smoke.sh` (TCG). No cloud, no CloudAgent, no `kvm-recheck` dispatch.
