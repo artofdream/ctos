@@ -1,11 +1,12 @@
 # ADR-114 R3c — A virtual SError during the record app run
 
-- Status: **Proposed.** No claim changes. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)). All seven spec choices are **decided** by the user (2026-12-17 CET, see below); the status stays Proposed until the user merges and main CI is green.
+- Status: **Accepted.** No claim changes. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)). All seven spec choices were **decided** by the user (2026-12-17 CET, see below).
 - Date: 2026-12-16 (CET); reworked 2026-12-17 (CET) for choice 1 = B (contain to the app)
 - Base: main `b00e77e3` (after [#191](https://github.com/artofdream/ctos/pull/191); R3a and R3b Accepted and Verified).
 - Asked by: the user, 2026-12-16 11:27 CET ("go for the next R3 slices (read I/O errors first, then a virtual SError during an app run)"). R3b was the read-error slice; this page is the **virtual SError** slice.
 - Machine: on-prem amd64 throwaway clone, stock QEMU 10.2.1 TCG. No cloud, no CloudAgent.
 - Related: [ADR-114](ADR-114-first-target-workload-record-processing.md) R3 criterion 5, [ADR-053](ADR-053-taken-serror-hard-stop.md) (hard stop), [ADR-111](ADR-111-n2-el2-shim-virtual-serror.md) (EL2 shim, virtual SError), [ADR-112](ADR-112-b3-graviton-real-hardware-serror-plan.md), [R3a](ADR-114-r3a-fault-tests.md), [R3b](ADR-114-r3b-read-errors.md).
+- Accepted: **2026-12-17 06:19 CET**, when the user merged [#193](https://github.com/artofdream/ctos/pull/193) (head `990e9e11`) as `aeef12f4`, with the seven spec choices below (choice 1 = **B**, contain to the app; choices 2–7 **yes**). Main CI on `aeef12f477ecc8ed63a1e166d1b6958cf559ce2f` is green: smoke [49982674806](https://github.com/artofdream/ctos/actions/runs/49982674806) (all five jobs, including the opt-in EL2 shim virtual SError job), archify-honesty [49982674577](https://github.com/artofdream/ctos/actions/runs/49982674577), pages [49982674492](https://github.com/artofdream/ctos/actions/runs/49982674492). The parent [ADR-114](ADR-114-first-target-workload-record-processing.md) page stays **Proposed**; this page records the acceptance of R3c only. Acceptance does not change the caveats below: QEMU only, a **virtual SError** with a syndrome the test picks, not real hardware; no claim that EL0 is isolated; ctos is a research / teaching kernel, not a "secure OS".
 
 ## Question
 
@@ -113,4 +114,4 @@ workapp-vserror: containall control rejected=4/4
 - Boot-kernel change: `src/exception.rs` (`serror_pending`, ESB/`DISR_EL1` deferral, `classify_serror`, the contain-or-park checks), `src/syscall.rs` (the check before each public SVC; `app_run_begin`, `kill_app`, `app_killed`), `src/loader.rs` (handle snapshot before the ERET, the check after the EL0 run returns, a killed run is never a success), `src/workapp.rs` (`workapp: fail reason=serror exit=1`), `src/fat.rs` / `src/vfs.rs` (release only the app's handles).
 - Opt-in and test-only: `src/wvserror.rs`, the `workapp-vserror` feature, `src/el2.rs` compiled for it, and EL2 shim command 3 (`VSESR_EL2`).
 - Scripts: `scripts/workapp-vserror-smoke.sh`, `mkfat16.py` flags, `qemu-serial-inject.py` opt-ins, and a `qemu-smoke.sh` R3c block. Workflow: one step in the opt-in EL2 job.
-- The ledger row stays **Unknown** until the user merges and main CI is green.
+- After the merge of #193 as `aeef12f4` and green main CI, the ledger row is **Verified** and this page is **Accepted**.
