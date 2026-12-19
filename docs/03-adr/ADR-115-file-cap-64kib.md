@@ -1,7 +1,8 @@
 # ADR-115 — Raise the FAT16 file size cap to 64 KiB (65,536 B)
 
-- Status: **Proposed.** Nothing in this document changes a claim until the sponsor merges and `main` CI is green. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted.** Nothing in this document changes a claim. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-19 (CET)
+- Accepted: **2026-12-19 20:53 CET**, when the user merged [#199](https://github.com/artofdream/ctos/pull/199) (head `0eb19ca3`) as `3e500414`. Main CI on `3e5004149aafddd34aeb2a9e0f8357f229cc0330` is green: smoke [50532364790](https://github.com/artofdream/ctos/actions/runs/50532364790) (all five jobs), archify-honesty [50532364740](https://github.com/artofdream/ctos/actions/runs/50532364740), pages [50532364868](https://github.com/artofdream/ctos/actions/runs/50532364868). Acceptance does not change the caveats below: QEMU `virt` TCG only, not real hardware; memfs remains 1 KiB; FAT16 is not journaled or crash-atomic; ctos is a research / teaching kernel, not a "secure OS".
 - Base: `main` `e1e136c8` (after [#198](https://github.com/artofdream/ctos/pull/198)).
 - Machine: on-prem amd64 throwaway clone (QEMU `virt` TCG). No cloud, no CloudAgent, no AWS call.
 - Related: [ADR-064](ADR-064-fat16-multi-cluster-grow.md) (FAT16 multi-cluster grow, 1 KiB `FILE_MAX`), [ADR-114](ADR-114-first-target-workload-record-processing.md) (first target workload, Proposed), [ADR-114 R4](ADR-114-r4-soak-restart.md) (soak and restart tests).
@@ -10,7 +11,7 @@
 
 Can `ctos` raise its FAT16 per-file cap from 1 KiB (`1,024 B`) to **64 KiB (`65,536 B`)** and raise `FS_IO_MAX` from `64 B` to `512 B` (one sector) without overflowing the 64 KiB EL1 stack, 64 KiB kernel heap, 4 KiB EL0 user stack, or 64 KiB ELF loader ceiling — while keeping memfs bounded at 1 KiB and keeping R1–R4 golden tests byte-for-byte intact?
 
-## Decision (proposed)
+## Decision
 
 1. **Split VFS caps (`src/vfs.rs`):**
    - Keep memfs capped at `MEMFS_FILE_MAX = 1_024` (legacy alias `FILE_MAX = MEMFS_FILE_MAX`) because memfs stores files as heap-backed `Vec<u8>` inside the 64 KiB kernel heap.
