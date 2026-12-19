@@ -72,6 +72,10 @@ const BLK_T_FLUSH: u32 = 4;
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 const BLK_S_OK: u8 = 0;
 const SECTOR: usize = 512;
+/// Wall-clock timeout for a single virtio-blk request. Under QEMU
+/// `cache=writethrough`, each write/flush issues host `fdatasync`, which can
+/// stall several seconds on busy CI runners.
+const BLK_XFER_TIMEOUT_SECS: u64 = 15;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -158,6 +162,7 @@ impl Dma {
 
 struct BlkDev {
     base: usize,
+    ver: u32,
     capacity: u64,
     ready: bool,
     /// ADR-114 R2d: the device offered `VIRTIO_BLK_F_FLUSH` and the driver
@@ -169,6 +174,7 @@ impl BlkDev {
     const fn empty() -> Self {
         Self {
             base: 0,
+            ver: 0,
             capacity: 0,
             ready: false,
             flush: false,
@@ -289,6 +295,13 @@ fn setup(base: usize, ver: u32, dma: *mut Dma) -> Option<(u64, bool)> {
     unsafe {
         mmio_write(base, REG_STATUS, 0);
         dsb();
+        let reset_deadline = timer::cntpct().saturating_add(timer_ticks(1));
+        while mmio_read(base, REG_STATUS) != 0 {
+            if timer::cntpct() > reset_deadline {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
         mmio_write(base, REG_STATUS, STATUS_ACK | STATUS_DRIVER);
 
         // ADR-114 R2d: accept `VIRTIO_BLK_F_FLUSH` only if the device offers it.
@@ -342,20 +355,82 @@ fn setup(base: usize, ver: u32, dma: *mut Dma) -> Option<(u64, bool)> {
     }
 }
 
-fn xfer(dev: &BlkDev, dma: *mut Dma, write: bool, sector: u64, buf: &mut [u8; SECTOR]) -> bool {
-    xfer_op(dev, dma, if write { BLK_T_OUT } else { BLK_T_IN }, sector, buf)
+/// Reset and re-initialize the virtio-blk device and virtqueue after a request
+/// timeout so descriptor 0 is no longer in flight before the static `DMA`
+/// buffer is reused. Fails closed (marks the device not ready) if re-init fails.
+fn reset_after_timeout(
+    dev: &mut BlkDev,
+    dma: *mut Dma,
+    ready_flag: &AtomicBool,
+    flush_flag: Option<&AtomicBool>,
+    cap_flag: &AtomicU64,
+) {
+    if let Some((cap, flush)) = setup(dev.base, dev.ver, dma) {
+        dev.capacity = cap;
+        dev.ready = true;
+        dev.flush = flush;
+        if let Some(f) = flush_flag {
+            f.store(flush, Ordering::SeqCst);
+        }
+        ready_flag.store(true, Ordering::SeqCst);
+        cap_flag.store(cap, Ordering::SeqCst);
+    } else {
+        unsafe {
+            mmio_write(dev.base, REG_STATUS, 0);
+            dsb();
+        }
+        dev.capacity = 0;
+        dev.ready = false;
+        dev.flush = false;
+        if let Some(f) = flush_flag {
+            f.store(false, Ordering::SeqCst);
+        }
+        ready_flag.store(false, Ordering::SeqCst);
+        cap_flag.store(0, Ordering::SeqCst);
+    }
+}
+
+fn xfer(
+    dev: &mut BlkDev,
+    dma: *mut Dma,
+    ready_flag: &AtomicBool,
+    flush_flag: Option<&AtomicBool>,
+    cap_flag: &AtomicU64,
+    write: bool,
+    sector: u64,
+    buf: &mut [u8; SECTOR],
+) -> bool {
+    xfer_op(
+        dev,
+        dma,
+        ready_flag,
+        flush_flag,
+        cap_flag,
+        if write { BLK_T_OUT } else { BLK_T_IN },
+        sector,
+        buf,
+    )
 }
 
 /// One virtio-blk request: `BLK_T_IN` / `BLK_T_OUT` (3 descriptors) or
 /// `BLK_T_FLUSH` (2 descriptors, no data; ADR-114 R2d).
-fn xfer_op(dev: &BlkDev, dma: *mut Dma, ty: u32, sector: u64, buf: &mut [u8; SECTOR]) -> bool {
+fn xfer_op(
+    dev: &mut BlkDev,
+    dma: *mut Dma,
+    ready_flag: &AtomicBool,
+    flush_flag: Option<&AtomicBool>,
+    cap_flag: &AtomicU64,
+    ty: u32,
+    sector: u64,
+    buf: &mut [u8; SECTOR],
+) -> bool {
     let write = ty == BLK_T_OUT;
     let flush = ty == BLK_T_FLUSH;
     if !dev.ready || (!flush && sector >= dev.capacity) || (flush && !dev.flush) {
         return false;
     }
     unsafe {
-        let last = (*dma).used.idx;
+        let last = core::ptr::read_volatile(addr_of!((*dma).used.idx));
         (*dma).req.type_ = ty;
         (*dma).req.reserved = 0;
         (*dma).req.sector = sector;
@@ -406,19 +481,21 @@ fn xfer_op(dev: &BlkDev, dma: *mut Dma, ty: u32, sector: u64, buf: &mut [u8; SEC
         cache_sync(addr_of!(*dma) as u64, core::mem::size_of::<Dma>());
         mmio_write(dev.base, REG_QUEUE_NOTIFY, 0);
 
-        let timeout = timer::cntpct().saturating_add(timer_ticks(2));
+        let timeout = timer::cntpct().saturating_add(timer_ticks(BLK_XFER_TIMEOUT_SECS));
         let used_off = core::mem::offset_of!(Dma, used);
         let used_span = core::mem::size_of::<Dma>() - used_off;
         loop {
             cache_sync(addr_of!((*dma).used) as u64, used_span);
-            if (*dma).used.idx != last {
+            if core::ptr::read_volatile(addr_of!((*dma).used.idx)) != last {
                 break;
             }
             if timer::cntpct() > timeout {
+                reset_after_timeout(dev, dma, ready_flag, flush_flag, cap_flag);
                 return false;
             }
+            core::hint::spin_loop();
         }
-        if (*dma).status != BLK_S_OK {
+        if core::ptr::read_volatile(addr_of!((*dma).status)) != BLK_S_OK {
             return false;
         }
         if !write && !flush {
@@ -454,6 +531,7 @@ pub fn init() {
         return;
     };
     dev.base = base;
+    dev.ver = ver;
     dev.capacity = cap;
     dev.ready = true;
     dev.flush = flush;
@@ -479,6 +557,7 @@ pub fn init2() {
         return;
     };
     dev.base = base;
+    dev.ver = ver;
     dev.capacity = cap;
     dev.ready = true;
     READY2.store(true, Ordering::SeqCst);
@@ -495,8 +574,8 @@ pub fn capacity2() -> u64 {
 
 /// Read one sector from the second disk. No write path (ADR-107 read-only).
 pub fn read_sector2(sector: u64, buf: &mut [u8; SECTOR]) -> bool {
-    let dev = DEV2.lock();
-    xfer(&dev, addr_of_mut!(DMA2), false, sector, buf)
+    let mut dev = DEV2.lock();
+    xfer(&mut dev, addr_of_mut!(DMA2), &READY2, None, &CAP2, false, sector, buf)
 }
 
 pub fn ready() -> bool {
@@ -517,8 +596,17 @@ pub fn read_sector(sector: u64, buf: &mut [u8; SECTOR]) -> bool {
 }
 
 fn read_sector_raw(sector: u64, buf: &mut [u8; SECTOR]) -> bool {
-    let dev = DEV.lock();
-    xfer(&dev, addr_of_mut!(DMA), false, sector, buf)
+    let mut dev = DEV.lock();
+    xfer(
+        &mut dev,
+        addr_of_mut!(DMA),
+        &READY,
+        Some(&FLUSH_OK),
+        &CAP,
+        false,
+        sector,
+        buf,
+    )
 }
 
 pub fn write_sector(sector: u64, buf: &[u8; SECTOR]) -> bool {
@@ -531,10 +619,19 @@ pub fn write_sector(sector: u64, buf: &[u8; SECTOR]) -> bool {
 }
 
 fn write_sector_raw(sector: u64, buf: &[u8; SECTOR]) -> bool {
-    let dev = DEV.lock();
+    let mut dev = DEV.lock();
     let mut tmp = [0u8; SECTOR];
     tmp.copy_from_slice(buf);
-    xfer(&dev, addr_of_mut!(DMA), true, sector, &mut tmp)
+    xfer(
+        &mut dev,
+        addr_of_mut!(DMA),
+        &READY,
+        Some(&FLUSH_OK),
+        &CAP,
+        true,
+        sector,
+        &mut tmp,
+    )
 }
 
 /// ADR-114 R2d: ask the primary disk to persist every write it has already
@@ -546,9 +643,18 @@ pub fn flush() -> bool {
     if fault::flush_refused() {
         return false;
     }
-    let dev = DEV.lock();
+    let mut dev = DEV.lock();
     let mut tmp = [0u8; SECTOR];
-    xfer_op(&dev, addr_of_mut!(DMA), BLK_T_FLUSH, 0, &mut tmp)
+    xfer_op(
+        &mut dev,
+        addr_of_mut!(DMA),
+        &READY,
+        Some(&FLUSH_OK),
+        &CAP,
+        BLK_T_FLUSH,
+        0,
+        &mut tmp,
+    )
 }
 
 /// ADR-114 R3: deliberate faults on the primary disk, `cargo test` builds
