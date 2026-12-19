@@ -26,6 +26,8 @@ mod tcpdemo;
 mod workapp;
 #[cfg(test)]
 mod workfault;
+#[cfg(test)]
+mod worksoak;
 mod tcpin;
 mod frame;
 mod gic;

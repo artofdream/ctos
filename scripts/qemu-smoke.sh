@@ -2284,6 +2284,43 @@ if grep -q '^default = .*workapp-vserror' "$ROOT/Cargo.toml"; then
     exit 1
 fi
 echo "qemu-smoke: ADR-114 R3c virtual SError checks wired (svc + el0-return: contain = app killed, else hard stop); workfault: serror-pending idle=0 clean-run=golden killed=0 classify=contain:ce,ueo,uer park:uc,ueu,ids,dfsc"
+# ADR-114 R4: soak and restart tests (src/worksoak.rs). Default CI runs 100
+# consecutive golden runs + 20 restart-recovery cycles (write-stop, read-error,
+# stale /worktmp, missing/empty /workin), checking zero frame/handle/cluster/
+# dirent leaks and byte-for-byte golden /workout. Opt-in 1,000-run soak is
+# scripts/workapp-soak.sh (--features worksoak-1000).
+if grep -q -E 'worksoak: (soak|restart) FAIL' "$test_log"; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R4 soak or restart test reported a failure" >&2
+    exit 1
+fi
+for r4_re in \
+    'worksoak: checkers reject frame-leak, handle-leak, cluster-leak, dirent-leak, fat-mirror, tmp-left, mismatch' \
+    'worksoak: soak runs=([1-9][0-9]*) mismatches=0 frame_leaks=0 handle_leaks=0 cluster_leaks=0 dirent_leaks=0 fat_mirror_err=0 tmp_left=0' \
+    'worksoak: restart cycles=([1-9][0-9]*) write_stop=[1-9][0-9]* read_err=[1-9][0-9]* stale_tmp=[1-9][0-9]* bad_input=[1-9][0-9]* recovered=\2 leaks=0'; do
+    if ! grep -E -q "(^|[[:space:]])${r4_re}[[:space:]]*\$" "$test_log"; then
+        rm -f "$test_log"
+        echo "qemu-smoke: missing exact ADR-114 R4 line matching '$r4_re'" >&2
+        exit 1
+    fi
+done
+# Negative controls for the R4 grep checks: leaked frame, mismatch, or short recovery must not match.
+if echo "worksoak: soak runs=100 mismatches=0 frame_leaks=1 handle_leaks=0 cluster_leaks=0 dirent_leaks=0 fat_mirror_err=0 tmp_left=0" | grep -E -q '(^|[[:space:]])worksoak: soak runs=([1-9][0-9]*) mismatches=0 frame_leaks=0 handle_leaks=0 cluster_leaks=0 dirent_leaks=0 fat_mirror_err=0 tmp_left=0[[:space:]]*$'; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R4 soak check accepted frame_leaks=1 (check is not fail-closed)" >&2
+    exit 1
+fi
+if echo "worksoak: restart cycles=20 write_stop=5 read_err=5 stale_tmp=5 bad_input=5 recovered=19 leaks=0" | grep -E -q '(^|[[:space:]])worksoak: restart cycles=([1-9][0-9]*) write_stop=[1-9][0-9]* read_err=[1-9][0-9]* stale_tmp=[1-9][0-9]* bad_input=[1-9][0-9]* recovered=\2 leaks=0[[:space:]]*$'; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R4 restart check accepted recovered=19 for cycles=20 (check is not fail-closed)" >&2
+    exit 1
+fi
+if grep -q '^default = .*worksoak-1000' "$ROOT/Cargo.toml"; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R4 test feature worksoak-1000 must stay opt-in" >&2
+    exit 1
+fi
+echo "qemu-smoke: ADR-114 R4 soak and restart tests ok ($(grep -E -o 'worksoak: soak runs=[0-9]+ mismatches=0 frame_leaks=0 handle_leaks=0 cluster_leaks=0 dirent_leaks=0 fat_mirror_err=0 tmp_left=0' "$test_log" | head -n 1); $(grep -E -o 'worksoak: restart cycles=[0-9]+ write_stop=[0-9]+ read_err=[0-9]+ stale_tmp=[0-9]+ bad_input=[0-9]+ recovered=[0-9]+ leaks=0' "$test_log" | head -n 1))"
 rm -f "$test_log"
 
 # Force-fail rebuilds ctos with --features force-fail. On ubuntu-24.04-arm GHA
