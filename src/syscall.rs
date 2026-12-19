@@ -92,8 +92,8 @@ pub const FS_UNLINK_BAD_PATH: u64 = 2;
 
 /// Hard cap on `SYS_UART_WRITE`. Longer lengths return 0.
 pub const UART_WRITE_MAX: u64 = 64;
-/// Hard cap on `SYS_FS_READ` / `SYS_FS_WRITE` copies.
-pub const FS_IO_MAX: u64 = 64;
+/// Hard cap on `SYS_FS_READ` / `SYS_FS_WRITE` copies (one 512-byte sector; ADR-115).
+pub const FS_IO_MAX: u64 = 512;
 /// Reject value for `SYS_FS_READ` / `SYS_FS_CLOSE` (0 is a valid empty read).
 pub const FS_ERR: u64 = u64::MAX;
 /// Guest MAC length for `SYS_NET_MAC`.

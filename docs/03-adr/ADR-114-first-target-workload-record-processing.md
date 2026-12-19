@@ -65,7 +65,7 @@ Each criterion becomes a probe / smoke marker in `scripts/qemu-smoke.sh` (or a `
 - **Input format** (*proposed*): ASCII, one record per line, `\n`-terminated, fixed fields `id,value` where `id` is 1–8 decimal digits and `value` is a signed decimal integer that fits `i32`. Anything else is a rejected record, never a crash.
 - **Transform** (*proposed*): output `id,value,checksum` for each valid record (checksum a documented, simple function, e.g. CRC-16 or a sum mod 65536), plus a trailer line `ok=<n> rejected=<m>`.
 - **Expected output**: a golden output file committed next to the golden input; the smoke compares bytes exactly.
-- **Data size** (*proposed*): first cut fits today's `FILE_MAX` (≤ 1024 bytes in, ≤ 1024 bytes out, about 40–60 records). A larger size is *TBD-by-sponsor* and needs the `FILE_MAX` gap closed first.
+- **Data size** (*proposed*): first cut fits today's `FILE_MAX` (≤ 1024 bytes in, ≤ 1024 bytes out, about 40–60 records). A larger size is *TBD-by-sponsor* and needs the `FILE_MAX` gap closed first. *(Follow-up proposed: [ADR-115](ADR-115-file-cap-64kib.md) raises the FAT16 cap to 64 KiB and `FS_IO_MAX` to 512 B.)*
 - **Performance target**: **measure first.** Record CNTPCT ticks for the whole run (same method as [ADR-046](ADR-046-slot-perf-delta.md)) on the default smoke machine and report it. A pass/fail threshold is *TBD-by-sponsor* after at least one measured baseline; TCG timings are not hardware timings.
 - Marker sketch: `work: ok records=<n> rejected=<m> ticks=<t>`; any mismatch prints `work: fail reason=…` and fails the smoke.
 

@@ -16,7 +16,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIX = ROOT / "tests" / "fixtures" / "adr114"
-FILE_MAX = 1024  # vfs::FILE_MAX on main; input and output must fit
+FILE_MAX = 65_536  # vfs::FAT_FILE_MAX (ADR-115); input and output must fit
 ID_MAX = 8
 VALUE_DIGITS_MAX = 10
 I32_MIN, I32_MAX = -(2**31), 2**31 - 1
@@ -92,8 +92,8 @@ def self_test() -> None:
     assert process(b"1,-2147483648\n").startswith(b"1,-2147483648,")
     assert process(b"1,5\r\n").endswith(b"ok=0 rejected=1\n")
     assert process(b"1,1\n2,2").endswith(b"ok=1 rejected=1\n")
-    for bad, why in ((b"", "input_empty"), (b"1,0\n" * 300, "input_too_big"),
-                     (b"1,0\n" * 200, "output_too_big")):
+    for bad, why in ((b"", "input_empty"), (b"1,0\n" * 16_385, "input_too_big"),
+                     (b"1,0\n" * 8_000, "output_too_big")):
         try:
             process(bad)
         except Fail as e:

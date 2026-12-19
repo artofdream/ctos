@@ -383,7 +383,8 @@ fn r4_restart_recovery_cycles() {
     // Non-journaled FAT16 cut mid-metadata-write can leave an unreferenced cluster until
     // fsck/restore; we check zero frame/handle/dirent/tmp leaks on recovery, then restore
     // the undo snapshot so later cycles start on a clean FAT16 table.
-    let write_ks = [0u64, 2, 5, 10, 15];
+    // Under ADR-115 (IO_MAX = 512), a golden 447 B /workapp run issues ~13 writes.
+    let write_ks = [0u64, 2, 4, 7, 10];
     for (idx, &k) in write_ks.iter().enumerate() {
         fault::undo_begin();
         assert!(put(OUT, OLD), "seed old /workout");

@@ -19,8 +19,9 @@
 //! (unlink + both passes + sync + rename + closes). Coarse QEMU TCG timing,
 //! not a benchmark; no pass/fail threshold here.
 //!
-//! No heap, no statics: one 64-byte read buffer, one 64-byte write buffer,
-//! one 20-byte line buffer and two counters, all on the EL0 stack.
+//! No heap, no statics: one 512-byte read buffer, one 512-byte write buffer,
+//! one 20-byte line buffer and two counters, all on the EL0 stack (~1.5 KiB
+//! peak inside the 4 KiB EL0 stack page).
 //! Not POSIX.
 //! A virtual SError taken during a run is not handled here: it keeps the
 //! existing kernel fail-closed path (ADR-053 / ADR-112).
@@ -42,10 +43,12 @@ const OUT_PATH: &[u8] = b"/workout";
 /// ADR-114 R2d temp name. The thin-VFS grammar is flat 8.3 with no dot, so
 /// `/workout.tmp` is not a legal path; this is the 7-char stand-in.
 const TMP_PATH: &[u8] = b"/worktmp";
-/// `vfs::FILE_MAX` on main: input and output must both fit.
-const FILE_MAX: usize = 1024;
-/// `FS_IO_MAX`: one `fs_read` / `fs_write` moves at most 64 bytes.
-const IO_MAX: usize = 64;
+/// `vfs::FAT_FILE_MAX` (ADR-115): input and output must both fit (64 KiB).
+const FILE_MAX: usize = 65_536;
+/// `FS_IO_MAX` (ADR-115): one `fs_read` / `fs_write` moves at most 512 bytes.
+const IO_MAX: usize = 512;
+/// `UART_WRITE_MAX`: one `uart_write` moves at most 64 bytes.
+const UART_MAX: usize = 64;
 /// Longest valid line: 8 id digits + `,` + `-` + 10 value digits.
 const LINE_MAX: usize = 20;
 const ID_MAX: usize = 8;
@@ -389,7 +392,7 @@ pub extern "C" fn main() -> u64 {
 
     match run() {
         Ok((ok, rejected, ticks)) => {
-            let mut m = [0u8; IO_MAX];
+            let mut m = [0u8; UART_MAX];
             let mut len = 0usize;
             let mut push = |bytes: &[u8]| {
                 for &b in bytes {
