@@ -182,9 +182,11 @@ static mut L3_HIGH_RAM_USED: usize = 0;
     pub(super) struct Token(());
     static TABLES: Mutex<Token> = Mutex::new(Token(()));
 
-    /// Proof that `TABLES` is held, with DAIF.I masked for its lifetime.
+    /// Proof that page-table mutation is serialized, with DAIF.I masked for
+    /// its lifetime. `_g` is `None` only during single-core pre-MMU
+    /// `paging::init()`, before `SCTLR_EL1.M` enables Normal cacheable memory.
     pub(super) struct TablesGuard {
-        _g: spin::MutexGuard<'static, Token>,
+        _g: Option<spin::MutexGuard<'static, Token>>,
         daif: u64,
     }
 
@@ -200,7 +202,20 @@ static mut L3_HIGH_RAM_USED: usize = 0;
         unsafe {
             core::arch::asm!("mrs {d}, daif", "msr daifset, #2", d = out(reg) daif, options(nomem, nostack));
         }
-        TablesGuard { _g: TABLES.lock(), daif }
+        TablesGuard { _g: Some(TABLES.lock()), daif }
+    }
+
+    /// Mask IRQs without touching `TABLES` (`spin::Mutex`) for single-core
+    /// pre-MMU boot (`SCTLR_EL1.M == 0`), where Device-nGnRnE exclusive
+    /// stores (`stlxrb`) fail forever on real arm64 hardware under KVM.
+    ///
+    /// # Safety
+    /// Caller must run exclusively on core 0 before any secondary core is
+    /// started and before `SCTLR_EL1.M` is enabled.
+    pub(super) unsafe fn lock_tables_pre_mmu() -> TablesGuard {
+        let daif: u64;
+        core::arch::asm!("mrs {d}, daif", "msr daifset, #2", d = out(reg) daif, options(nomem, nostack));
+        TablesGuard { _g: None, daif }
     }
 
     pub(super) unsafe fn clear_kernel_roots(_g: &mut TablesGuard) {
@@ -382,7 +397,7 @@ pub(super) unsafe fn alloc_user_l3(_g: &mut TablesGuard) -> Option<u64> {
     Some(l3_user_pa(n))
 }
 }
-use tables::{lock_tables, TablesGuard};
+use tables::{lock_tables, lock_tables_pre_mmu, TablesGuard};
 #[allow(unused_imports)]
 use tables::*;
 
@@ -1583,7 +1598,9 @@ pub fn init() {
     #[cfg(feature = "b2-serror")]
     crate::uart::write_str_raw("b2: p0 tables (pre-MMU)\n");
     {
-        let g = &mut lock_tables();
+        // SAFETY: core 0 single-core boot before MMU enable and before any
+        // secondary core exists; `TABLES.lock()` would spin on `stlxrb`.
+        let g = &mut unsafe { lock_tables_pre_mmu() };
         unsafe {
             clear_kernel_roots(g);
             // 0x0000_0000–0x3FFF_FFFF: virt MMIO (UART, GIC, flash).
