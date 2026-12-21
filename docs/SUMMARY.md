@@ -151,7 +151,7 @@
   - [ADR-114 R3a: first fail-closed fault tests for the record app (Accepted 2026-12-13; no claim change)](03-adr/ADR-114-r3a-fault-tests.md)
   - [ADR-114 R3b: read I/O errors during the record app run (Accepted 2026-12-16; no claim change)](03-adr/ADR-114-r3b-read-errors.md)
   - [ADR-114 R3c: a virtual SError during the record app run (Accepted 2026-12-17; no claim change)](03-adr/ADR-114-r3c-virtual-serror.md)
-  - [ADR-114 R3d: memory exhaustion (TooManyLoads and fixed-buffer overflow) (Proposed; no claim change)](03-adr/ADR-114-r3d-memory-exhaustion.md)
+  - [ADR-114 R3d: memory exhaustion (TooManyLoads and fixed-buffer overflow) (Accepted 2026-12-21; no claim change)](03-adr/ADR-114-r3d-memory-exhaustion.md)
   - [ADR-114 R4: soak and restart tests for the record app (Accepted 2026-12-19; no claim change)](03-adr/ADR-114-r4-soak-restart.md)
 - [ADR-115: raise FAT16 file size cap to 64 KiB (Accepted 2026-12-19)](03-adr/ADR-115-file-cap-64kib.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
