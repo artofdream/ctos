@@ -968,3 +968,229 @@ fn r3e_app_crash_mid_run_releases_handles_and_recovers() {
         far
     );
 }
+
+/// ADR-114 R4b (part 1): per-app concurrent handle quota (default max = 2,
+/// spanning both FAT16 and memfs) refuses a 3rd concurrent open cleanly
+/// without crashing or leaking handles, allows opening again after closing
+/// one handle, and lets /hello and /workapp complete cleanly afterwards.
+#[test_case]
+fn r4b_handle_quota_enforced_and_survives() {
+    fault::clear();
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "warm-up golden run");
+    drop(bytes);
+    let before_bump = crate::frame::bump_next();
+    assert!(put(OUT, OLD), "seed previous /workout");
+
+    let app = crate::loader::build_handle_quota_elf();
+    assert_eq!(
+        crate::loader::run_image_status(&app),
+        Some(0),
+        "handle-quota app must observe 2 ok, 3rd refused, close ok, reopen ok, exit 0"
+    );
+    assert_eq!(
+        syscall::app_handle_limit_hits(),
+        1,
+        "kernel must record exactly 1 handle-quota refusal"
+    );
+    assert!(!syscall::app_killed(), "handle refusal must not kill the app");
+    assert!(!crate::el0::is_active());
+    drop(app);
+
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked");
+    assert_eq!(get(OUT).as_deref(), Some(OLD), "previous /workout must stay intact");
+
+    let hello = crate::loader::hello_elf().expect("FAT /hello must exist");
+    assert!(
+        crate::loader::run_image(&hello),
+        "independent /hello app must survive after handle-quota test"
+    );
+    drop(hello);
+
+    let bytes = elf();
+    assert!(
+        clean_run_is_golden(&bytes),
+        "golden /workapp must survive after handle-quota test"
+    );
+    drop(bytes);
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked after recovery");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked after recovery");
+    println!(
+        "workfault: r4b-limit handles max={} refused={} reopen_ok=1 leaks=0 hello_ok=1 workapp_ok=1",
+        crate::loader::DEFAULT_APP_MAX_HANDLES,
+        1
+    );
+}
+
+/// ADR-114 R4b (part 2): explicit per-app total page/frame budget
+/// (complementary to R3d TooManyLoads) accepts images within budget, rejects
+/// over-budget images before allocating any frame (0 leaked frames), and lets
+/// /hello and /workapp complete cleanly afterwards.
+#[test_case]
+fn r4b_page_quota_enforced_and_survives() {
+    fault::clear();
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "warm-up golden run");
+    drop(bytes);
+    let before_bump = crate::frame::bump_next();
+    assert!(put(OUT, OLD), "seed previous /workout");
+
+    let app2 = crate::loader::build_exit_zero_elf(false); // 1 XO + 1 stack = 2 frames
+    let app3 = crate::loader::build_exit_zero_elf(true); // 1 RO + 1 XO + 1 stack = 3 frames
+
+    let lim2 = crate::loader::AppLimits {
+        max_pages: 2,
+        ..crate::loader::AppLimits::default_limits()
+    };
+    assert_eq!(
+        crate::loader::run_image_status_with_limits(&app2, lim2),
+        Some(0),
+        "2-frame app must fit under max_pages=2"
+    );
+    assert!(crate::loader::last_page_limit().is_none());
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 frames leaked after 2-frame run");
+
+    assert_eq!(
+        crate::loader::run_image_status_with_limits(&app3, lim2),
+        None,
+        "3-frame app must be rejected under max_pages=2"
+    );
+    assert_eq!(
+        crate::loader::last_page_limit(),
+        Some((3, 2)),
+        "loader must record need=3 max=2 page-quota refusal"
+    );
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 frames leaked on page-quota refusal");
+
+    assert_eq!(
+        crate::loader::run_image_status(&app3),
+        Some(0),
+        "3-frame app must fit under default max_pages=3"
+    );
+    assert!(crate::loader::last_page_limit().is_none());
+
+    let lim1 = crate::loader::AppLimits {
+        max_pages: 1,
+        ..crate::loader::AppLimits::default_limits()
+    };
+    assert_eq!(
+        crate::loader::run_image_status_with_limits(&app2, lim1),
+        None,
+        "2-frame app must be rejected under max_pages=1"
+    );
+    assert_eq!(
+        crate::loader::last_page_limit(),
+        Some((2, 1)),
+        "loader must record need=2 max=1 page-quota refusal"
+    );
+    drop(app2);
+    drop(app3);
+
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked");
+    assert_eq!(get(OUT).as_deref(), Some(OLD), "previous /workout must stay intact");
+
+    let hello = crate::loader::hello_elf().expect("FAT /hello must exist");
+    assert!(
+        crate::loader::run_image(&hello),
+        "independent /hello app must survive after page-quota refusals"
+    );
+    drop(hello);
+
+    let bytes = elf();
+    assert!(
+        clean_run_is_golden(&bytes),
+        "golden /workapp must survive after page-quota refusals"
+    );
+    drop(bytes);
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked after recovery");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked after recovery");
+    println!(
+        "workfault: r4b-limit pages fit2=1 reject3_at2=1 fit3_at3=1 reject2_at1=1 frames_leaked=0 hello_ok=1 workapp_ok=1"
+    );
+}
+
+/// ADR-114 R4b (part 3): per-app lower-EL CNTP timer CPU budget preempts both
+/// a pure infinite-loop app and a mid-run runaway app holding an open /worktmp
+/// FAT16 handle, tears down frames and handles with 0 leaks, keeps previous
+/// /workout intact, and lets /hello and golden /workapp complete cleanly.
+#[test_case]
+fn r4b_cpu_budget_preempts_runaway_and_survives() {
+    fault::clear();
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "warm-up golden run");
+    drop(bytes);
+    let before_bump = crate::frame::bump_next();
+    let (base_free, base_mirror) = fat_free_and_mirror();
+    assert!(base_mirror, "FAT1/FAT2 mirror must start intact");
+    assert!(put(OUT, OLD), "seed previous /workout");
+
+    let cpu_lim = crate::loader::AppLimits {
+        max_cpu_ticks: 4,
+        ..crate::loader::AppLimits::default_limits()
+    };
+
+    let spin_elf = crate::loader::build_spin_loop_elf();
+    assert_eq!(
+        crate::loader::run_image_status_with_limits(&spin_elf, cpu_lim),
+        None,
+        "infinite-loop app must be preempted by CPU budget"
+    );
+    assert!(syscall::app_killed(), "CPU preemption must mark app killed");
+    assert!(!crate::el0::is_active(), "active EL0 state must be cleared");
+    let (spin_used, spin_max, spin_elr) = crate::el0::last_app_cpu_limit()
+        .expect("kernel must record (ticks, max, elr) on CPU preemption");
+    assert_eq!(spin_used, 4);
+    assert_eq!(spin_max, 4);
+    assert_eq!(spin_elr, crate::paging::EL0_PAGE + 4, "expected exact spin ELR");
+    drop(spin_elf);
+
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked after spin");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked after spin");
+
+    let mid_spin_elf = crate::loader::build_open_write_then_spin_elf();
+    assert_eq!(
+        crate::loader::run_image_status_with_limits(&mid_spin_elf, cpu_lim),
+        None,
+        "mid-run runaway app must be preempted by CPU budget"
+    );
+    assert!(syscall::app_killed(), "mid-run CPU preemption must mark app killed");
+    assert!(!crate::el0::is_active());
+    let (mid_used, mid_max, mid_elr) = crate::el0::last_app_cpu_limit()
+        .expect("kernel must record (ticks, max, elr) on mid-run CPU preemption");
+    assert_eq!(mid_used, 4);
+    assert_eq!(mid_max, 4);
+    assert_eq!(mid_elr, crate::paging::EL0_PAGE + 7 * 4, "expected exact mid-run spin ELR");
+    drop(mid_spin_elf);
+
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "open /worktmp handle must be released");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked after mid-run spin");
+    assert_eq!(get(OUT).as_deref(), Some(OLD), "previous /workout must stay intact");
+    assert!(fat::has_name(TMP), "mid-run runaway app must have created /worktmp before spinning");
+
+    let hello = crate::loader::hello_elf().expect("FAT /hello must exist");
+    assert!(
+        crate::loader::run_image(&hello),
+        "independent /hello app must survive after CPU budget preemption"
+    );
+    assert!(crate::el0::last_app_cpu_limit().is_none());
+    drop(hello);
+
+    let bytes = elf();
+    assert!(
+        clean_run_is_golden(&bytes),
+        "golden /workapp must recover from stale /worktmp after CPU budget preemption"
+    );
+    drop(bytes);
+    assert!(!fat::has_name(TMP), "/worktmp must be gone after golden recovery");
+    let (end_free, end_mirror) = fat_free_and_mirror();
+    assert!(end_mirror, "FAT1/FAT2 mirror must remain intact");
+    assert_eq!(end_free, base_free, "0 FAT16 clusters leaked");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked after recovery");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked after recovery");
+    println!(
+        "workfault: r4b-limit cpu spin_ticks={} max={} spin_elr={:#x} mid_elr={:#x} handles_leaked=0 frames_leaked=0 workout=old hello_ok=1 workapp_ok=1",
+        spin_used, spin_max, spin_elr, mid_elr
+    );
+}

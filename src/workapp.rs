@@ -86,6 +86,12 @@ pub fn observe_probe() -> bool {
                     "workapp: fail reason=fault esr={:#x} elr={:#x} far={:#x} exit=1",
                     esr, elr, far
                 );
+            } else if let Some((used, max, elr)) = crate::el0::last_app_cpu_limit() {
+                let _ = writeln!(
+                    w,
+                    "workapp: fail reason=cpu ticks={} max={} elr={:#x} exit=1",
+                    used, max, elr
+                );
             } else {
                 let _ = writeln!(w, "workapp: fail reason=serror exit=1");
                 // Test build: check what the killed app left on disk, then run

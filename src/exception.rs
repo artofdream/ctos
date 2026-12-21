@@ -1716,14 +1716,30 @@ pub extern "C" fn handle_irq(_ctx: &mut ExceptionContext) {
 
 /// Lower-EL IRQ while standing: handle GIC, then return to EL0 (ADR-040).
 #[no_mangle]
-pub extern "C" fn handle_irq_lower_el(_ctx: &mut ExceptionContext) {
+pub extern "C" fn handle_irq_lower_el(ctx: &mut ExceptionContext) {
+    let ticks_before = crate::timer::tick_count();
     crate::gic::handle_irq();
+    let timer_ticked = crate::timer::tick_count() != ticks_before;
     if crate::el0::is_active() {
         if EXPECT_EL0_IRQ.swap(false, Ordering::SeqCst) {
             EL0_IRQ_CAUGHT.store(true, Ordering::SeqCst);
             uart::write_str_raw("el0: irq\n");
         }
-        stay_at_el0(_ctx);
+        if timer_ticked && crate::el0::app_cpu_tick(ctx.elr) {
+            crate::timer::stop();
+            crate::syscall::kill_app();
+            if let Some((used, max, elr)) = crate::el0::last_app_cpu_limit() {
+                let mut u = uart::raw();
+                let _ = writeln!(
+                    u,
+                    "el0: app-limit kind=cpu ticks={} max={} elr={:#x}",
+                    used, max, elr
+                );
+            }
+            return_from_el0(ctx);
+            return;
+        }
+        stay_at_el0(ctx);
         return;
     }
     uart::write_str_raw("exception: unhandled lower irq\n");

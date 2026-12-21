@@ -154,6 +154,7 @@
   - [ADR-114 R3d: memory exhaustion (TooManyLoads and fixed-buffer overflow) (Accepted 2026-12-21; no claim change)](03-adr/ADR-114-r3d-memory-exhaustion.md)
   - [ADR-114 R3e: app-crash survival (data abort, BRK, mid-run handle release) (Accepted 2026-12-21; no claim change)](03-adr/ADR-114-r3e-app-crash-survival.md)
   - [ADR-114 R4: soak and restart tests for the record app (Accepted 2026-12-19; no claim change)](03-adr/ADR-114-r4-soak-restart.md)
+  - [ADR-114 R4b: per-app resource limits (handles, pages, CPU timer budget) (Proposed; no claim change)](03-adr/ADR-114-r4b-resource-limits.md)
 - [ADR-115: raise FAT16 file size cap to 64 KiB (Accepted 2026-12-19)](03-adr/ADR-115-file-cap-64kib.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 

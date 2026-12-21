@@ -372,16 +372,69 @@ fn mov_reg(rd: u32, rn: u32) -> u32 {
     0xAA0003E0 | (rn << 16) | rd
 }
 
-/// ADR-114 R3c: per-run state for containing a virtual SError to one app.
+/// ADR-114 R4b: default max concurrent open VFS handles (FAT16 + memfs)
+/// allowed for a loader-launched KIND_APP (/workapp uses 2).
+pub const DEFAULT_APP_MAX_HANDLES: u32 = 2;
+
+/// ADR-114 R3c / R4b: per-run state for containing a virtual SError or
+/// enforcing per-app handle limits on one app.
 static APP_KEEP: AtomicU64 = AtomicU64::new(0);
 static APP_KILLED: AtomicBool = AtomicBool::new(false);
+static APP_HANDLE_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_APP_MAX_HANDLES as u64);
+static APP_HANDLE_LIMIT_HITS: AtomicU64 = AtomicU64::new(0);
 
-/// ADR-114 R3c: called by the loader just before an EL0 run: remember which
-/// handles the kernel already holds, so a kill releases only the app's.
+/// ADR-114 R3c / R4b: called by the loader just before an EL0 run: remember
+/// which handles the kernel already holds, reset killed state, and restore
+/// the default per-app handle quota.
 pub fn app_run_begin() {
     let (f, m) = vfs::handle_masks();
     APP_KEEP.store(((f as u64) << 8) | m as u64, Ordering::SeqCst);
     APP_KILLED.store(false, Ordering::SeqCst);
+    APP_HANDLE_LIMIT.store(DEFAULT_APP_MAX_HANDLES as u64, Ordering::SeqCst);
+    APP_HANDLE_LIMIT_HITS.store(0, Ordering::SeqCst);
+}
+
+/// ADR-114 R4b: override the per-app concurrent handle cap for the upcoming
+/// EL0 app run (0 disables the cap).
+pub fn set_app_handle_limit(max_handles: u32) {
+    APP_HANDLE_LIMIT.store(max_handles as u64, Ordering::SeqCst);
+}
+
+/// ADR-114 R4b: count VFS handles (FAT16 + memfs) currently open by the
+/// active EL0 app (handles in use now that were not held before the run).
+pub fn app_open_handles() -> u32 {
+    let k = APP_KEEP.load(Ordering::SeqCst);
+    let keep_f = (k >> 8) as u8;
+    let keep_m = k as u8;
+    let (cur_f, cur_m) = vfs::handle_masks();
+    (cur_f & !keep_f).count_ones() + (cur_m & !keep_m).count_ones()
+}
+
+/// ADR-114 R4b: number of times the per-app handle quota refused an open/create
+/// during the last EL0 app run.
+#[allow(dead_code)]
+pub fn app_handle_limit_hits() -> u64 {
+    APP_HANDLE_LIMIT_HITS.load(Ordering::SeqCst)
+}
+
+/// ADR-114 R4b: enforce per-app concurrent handle cap for KIND_APP runs.
+/// Returns true if another handle may be opened, false if refused.
+fn check_app_handle_quota() -> bool {
+    if !el0::is_app() {
+        return true;
+    }
+    let max = APP_HANDLE_LIMIT.load(Ordering::SeqCst) as u32;
+    if max == 0 {
+        return true;
+    }
+    let open = app_open_handles();
+    if open >= max {
+        APP_HANDLE_LIMIT_HITS.fetch_add(1, Ordering::SeqCst);
+        let mut u = uart::raw();
+        let _ = writeln!(u, "el0: app-limit kind=handles open={} max={}", open, max);
+        return false;
+    }
+    true
 }
 
 /// ADR-114 R3c: kill the current EL0 app after a contained SError: release
@@ -470,7 +523,15 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
             let ptr = ctx.x[0];
             let len = ctx.x[1];
             let fd = path_from_user(ptr, len)
-                .and_then(|buf| path_str(&buf, len).and_then(|p| vfs::create(p).ok()))
+                .and_then(|buf| {
+                    path_str(&buf, len).and_then(|p| {
+                        if !check_app_handle_quota() {
+                            None
+                        } else {
+                            vfs::create(p).ok()
+                        }
+                    })
+                })
                 .unwrap_or(0);
             FS_CREATE.store(fd as u64, Ordering::SeqCst);
             ctx.x[0] = fd as u64;
@@ -484,7 +545,13 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
             // looking the name up is `u64::MAX` (FS_ERR), so EL0 can tell it
             // from "no such file" (`0`). Every other failure stays `0`.
             let fd = match path_from_user(ptr, len).and_then(|buf| {
-                path_str(&buf, len).map(|p| vfs::open(p))
+                path_str(&buf, len).and_then(|p| {
+                    if !check_app_handle_quota() {
+                        None
+                    } else {
+                        Some(vfs::open(p))
+                    }
+                })
             }) {
                 Some(Ok(fd)) => fd as u64,
                 Some(Err(vfs::FsError::BadHandle)) => FS_ERR,

@@ -155,6 +155,15 @@ pub fn arm_soon() {
     write_ctl(1);
 }
 
+/// Arm CNTP at the standard tick interval (~10 ms) for a loader-launched EL0
+/// app's CPU budget (ADR-114 R4b). Caller stops CNTP via [`stop`] after `ERET`.
+pub fn arm_app_tick() {
+    let iv = interval();
+    write_ctl(0);
+    write_tval(iv);
+    write_ctl(1);
+}
+
 pub fn tick_count() -> u64 {
     TICKS.load(Ordering::SeqCst)
 }
