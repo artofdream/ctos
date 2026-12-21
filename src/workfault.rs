@@ -771,3 +771,200 @@ fn r3d_overlong_lines_bounded_and_rejected() {
         "workfault: mem-exhaust overlong-lines valid=2 rejected=3 max_line=1200 worktmp=gone leaks=0 recovered=1"
     );
 }
+
+/// ADR-114 R3e (R3.3, part 1): deliberate bad-pointer data aborts (load and
+/// store) in a loader-launched EL0 app record exact (esr, elr, far), tear
+/// the app down with zero leaked frames or VFS handles, keep /workout
+/// intact, and leave the kernel healthy so both /hello and /workapp
+/// complete cleanly afterwards.
+#[test_case]
+fn r3e_app_crash_data_abort_survives() {
+    fault::clear();
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "warm-up golden run");
+    drop(bytes);
+    let before_bump = crate::frame::bump_next();
+    assert!(put(OUT, OLD), "seed previous /workout");
+
+    let load_elf = crate::loader::build_dabort_elf(0x1234, false);
+    assert_eq!(
+        crate::loader::run_image_status(&load_elf),
+        None,
+        "bad-pointer load app must not exit cleanly"
+    );
+    assert!(syscall::app_killed(), "bad-pointer load must mark app killed");
+    assert!(!crate::el0::is_active(), "active EL0 state must be cleared");
+    let (esr_l, elr_l, far_l) =
+        crate::el0::last_app_fault().expect("kernel must record (esr, elr, far) on load fault");
+    assert_eq!((esr_l >> 26) & 0x3f, 0x24, "expected lower-EL DABORT EC=0x24");
+    assert_eq!((esr_l >> 6) & 1, 0, "expected load WnR=0");
+    assert_eq!(elr_l, crate::paging::EL0_PAGE + 4, "expected exact faulting ELR");
+    assert_eq!(far_l, 0x1234, "expected exact faulting FAR");
+    drop(load_elf);
+
+    let store_elf = crate::loader::build_dabort_elf(0x2345, true);
+    assert_eq!(
+        crate::loader::run_image_status(&store_elf),
+        None,
+        "bad-pointer store app must not exit cleanly"
+    );
+    assert!(syscall::app_killed(), "bad-pointer store must mark app killed");
+    assert!(!crate::el0::is_active(), "active EL0 state must be cleared");
+    let (esr_s, elr_s, far_s) =
+        crate::el0::last_app_fault().expect("kernel must record (esr, elr, far) on store fault");
+    assert_eq!((esr_s >> 26) & 0x3f, 0x24, "expected lower-EL DABORT EC=0x24");
+    assert_eq!((esr_s >> 6) & 1, 1, "expected store WnR=1");
+    assert_eq!(elr_s, crate::paging::EL0_PAGE + 4, "expected exact faulting ELR");
+    assert_eq!(far_s, 0x2345, "expected exact faulting FAR");
+    drop(store_elf);
+
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked");
+    assert_eq!(get(OUT).as_deref(), Some(OLD), "previous /workout must stay intact");
+
+    let hello = crate::loader::hello_elf().expect("FAT /hello must exist");
+    assert!(
+        crate::loader::run_image(&hello),
+        "independent /hello app must survive after data-abort crashes"
+    );
+    assert!(
+        crate::el0::last_app_fault().is_none(),
+        "clean /hello run must have no app fault recorded"
+    );
+    drop(hello);
+
+    let bytes = elf();
+    assert!(
+        clean_run_is_golden(&bytes),
+        "golden /workapp must survive after data-abort crashes"
+    );
+    drop(bytes);
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked after recovery");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked after recovery");
+    println!(
+        "workfault: app-crash dabort load_ec={:#x} load_far={:#x} store_ec={:#x} store_far={:#x} leaks=0 hello_ok=1 workapp_ok=1",
+        (esr_l >> 26) & 0x3f,
+        far_l,
+        (esr_s >> 26) & 0x3f,
+        far_s
+    );
+}
+
+/// ADR-114 R3e (R3.3, part 2): deliberate BRK #0x42 in a loader-launched EL0
+/// app records exact esr (EC=0x3c, imm16=0x42) and elr, tears the app down
+/// without parking the kernel, leaks zero frames/handles, and lets both
+/// /hello and /workapp complete cleanly afterwards.
+#[test_case]
+fn r3e_app_crash_brk_survives() {
+    fault::clear();
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "warm-up golden run");
+    drop(bytes);
+    let before_bump = crate::frame::bump_next();
+    assert!(put(OUT, OLD), "seed previous /workout");
+
+    let brk_elf = crate::loader::build_brk_elf(0x42);
+    assert_eq!(
+        crate::loader::run_image_status(&brk_elf),
+        None,
+        "BRK app must not exit cleanly"
+    );
+    assert!(syscall::app_killed(), "BRK must mark app killed");
+    assert!(!crate::el0::is_active(), "active EL0 state must be cleared");
+    let (esr, elr, _far) =
+        crate::el0::last_app_fault().expect("kernel must record (esr, elr, far) on BRK");
+    assert_eq!((esr >> 26) & 0x3f, 0x3c, "expected lower-EL BRK EC=0x3c");
+    assert_eq!(esr & 0xffff, 0x42, "expected BRK imm16=0x42");
+    assert_eq!(elr, crate::paging::EL0_PAGE + 4, "expected exact BRK ELR");
+    drop(brk_elf);
+
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked");
+    assert_eq!(get(OUT).as_deref(), Some(OLD), "previous /workout must stay intact");
+
+    let hello = crate::loader::hello_elf().expect("FAT /hello must exist");
+    assert!(
+        crate::loader::run_image(&hello),
+        "independent /hello app must survive after BRK crash"
+    );
+    assert!(crate::el0::last_app_fault().is_none());
+    drop(hello);
+
+    let bytes = elf();
+    assert!(
+        clean_run_is_golden(&bytes),
+        "golden /workapp must survive after BRK crash"
+    );
+    drop(bytes);
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked after recovery");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked after recovery");
+    println!(
+        "workfault: app-crash brk ec={:#x} imm={:#x} elr={:#x} leaks=0 hello_ok=1 workapp_ok=1",
+        (esr >> 26) & 0x3f,
+        esr & 0xffff,
+        elr
+    );
+}
+
+/// ADR-114 R3e (R3.3, part 3): an EL0 app that opens /worktmp, writes
+/// partial bytes, leaves the FAT16 handle open, and crashes with a data abort
+/// has its open VFS handle released and its pages torn down; /workout stays
+/// intact, /hello succeeds, and /workapp cleans up /worktmp and writes
+/// the golden /workout with zero leaked clusters, handles, or frames.
+#[test_case]
+fn r3e_app_crash_mid_run_releases_handles_and_recovers() {
+    fault::clear();
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "warm-up golden run");
+    drop(bytes);
+    let before_bump = crate::frame::bump_next();
+    let (base_free, base_mirror) = fat_free_and_mirror();
+    assert!(base_mirror, "FAT1/FAT2 mirror must start intact");
+    assert!(put(OUT, OLD), "seed previous /workout");
+
+    let mid_elf = crate::loader::build_open_write_then_dabort_elf(0x5678);
+    assert_eq!(
+        crate::loader::run_image_status(&mid_elf),
+        None,
+        "mid-run crashing app must not exit cleanly"
+    );
+    assert!(syscall::app_killed(), "mid-run crash must mark app killed");
+    assert!(!crate::el0::is_active());
+    let (esr, elr, far) =
+        crate::el0::last_app_fault().expect("kernel must record (esr, elr, far) on mid-run crash");
+    assert_eq!((esr >> 26) & 0x3f, 0x24, "expected lower-EL DABORT EC=0x24");
+    assert_eq!((esr >> 6) & 1, 1, "expected store WnR=1");
+    assert_eq!(elr, crate::paging::EL0_PAGE + 8 * 4, "expected exact faulting ELR (+0x20)");
+    assert_eq!(far, 0x5678, "expected exact faulting FAR");
+    drop(mid_elf);
+
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "open /worktmp handle must be released");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked");
+    assert_eq!(get(OUT).as_deref(), Some(OLD), "previous /workout must stay intact");
+    assert!(fat::has_name(TMP), "crashing app must have created /worktmp before faulting");
+
+    let hello = crate::loader::hello_elf().expect("FAT /hello must exist");
+    assert!(
+        crate::loader::run_image(&hello),
+        "independent /hello app must survive after mid-run crash"
+    );
+    drop(hello);
+
+    let bytes = elf();
+    assert!(
+        clean_run_is_golden(&bytes),
+        "golden /workapp must recover from stale /worktmp after mid-run crash"
+    );
+    drop(bytes);
+    assert!(!fat::has_name(TMP), "/worktmp must be gone after golden recovery");
+    let (end_free, end_mirror) = fat_free_and_mirror();
+    assert!(end_mirror, "FAT1/FAT2 mirror must remain intact");
+    assert_eq!(end_free, base_free, "0 FAT16 clusters leaked");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked after recovery");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked after recovery");
+    println!(
+        "workfault: app-crash mid-run ec={:#x} far={:#x} handles_leaked=0 frames_leaked=0 workout=old hello_ok=1 workapp_ok=1",
+        (esr >> 26) & 0x3f,
+        far
+    );
+}

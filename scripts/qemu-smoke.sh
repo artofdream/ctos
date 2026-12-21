@@ -2307,6 +2307,34 @@ if echo "workfault: mem-exhaust too-many-loads segs9=TooManyLoads pages9=TooMany
     exit 1
 fi
 echo "qemu-smoke: ADR-114 R3d memory-exhaustion tests ok (TooManyLoads segs9/pages9/multi3x3/filesz9 frames_leaked=0; output_too_big stream+trailer workout=old; overlong-lines max=1200 leaks=0)"
+# ADR-114 R3e (R3.3): app-crash survival tests (src/el0.rs + src/exception.rs +
+# src/loader.rs + src/workfault.rs). Deliberate bad-pointer data aborts (load
+# and store), deliberate BRK #0x42, and a mid-run crash while holding an open
+# /worktmp FAT16 handle record (esr, elr, far), tear the app down with 0 leaked
+# frames/handles/clusters, keep previous /workout intact, and let both /hello
+# and /workapp complete cleanly afterwards.
+if ! grep -E -q '(^|[[:space:]])el0: app-fault esr=0x[0-9a-f]+ elr=0x80002004 far=0x1234[[:space:]]*$' "$test_log"; then
+    rm -f "$test_log"
+    echo "qemu-smoke: missing ADR-114 R3e kernel fault line 'el0: app-fault esr=... elr=0x80002004 far=0x1234'" >&2
+    exit 1
+fi
+for r3e_re in \
+    'workfault: app-crash dabort load_ec=0x24 load_far=0x1234 store_ec=0x24 store_far=0x2345 leaks=0 hello_ok=1 workapp_ok=1' \
+    'workfault: app-crash brk ec=0x3c imm=0x42 elr=0x80002004 leaks=0 hello_ok=1 workapp_ok=1' \
+    'workfault: app-crash mid-run ec=0x24 far=0x5678 handles_leaked=0 frames_leaked=0 workout=old hello_ok=1 workapp_ok=1'; do
+    if ! grep -E -q "(^|[[:space:]])${r3e_re}[[:space:]]*\$" "$test_log"; then
+        rm -f "$test_log"
+        echo "qemu-smoke: missing exact ADR-114 R3e line matching '$r3e_re'" >&2
+        exit 1
+    fi
+done
+# Negative control for the R3e grep: leaks=1 must not match.
+if echo "workfault: app-crash dabort load_ec=0x24 load_far=0x1234 store_ec=0x24 store_far=0x2345 leaks=1 hello_ok=1 workapp_ok=1" | grep -E -q '(^|[[:space:]])workfault: app-crash dabort load_ec=0x24 load_far=0x1234 store_ec=0x24 store_far=0x2345 leaks=0 hello_ok=1 workapp_ok=1[[:space:]]*$'; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R3e check accepted leaks=1 (check is not fail-closed)" >&2
+    exit 1
+fi
+echo "qemu-smoke: ADR-114 R3e app-crash survival tests ok (dabort load+store, brk 0x42, mid-run open-handle crash; esr/elr/far recorded; leaks=0; /hello + /workapp survive)"
 # ADR-114 R4: soak and restart tests (src/worksoak.rs). Default CI runs 100
 # consecutive golden runs + 20 restart-recovery cycles (write-stop, read-error,
 # stale /worktmp, missing/empty /workin), checking zero frame/handle/cluster/

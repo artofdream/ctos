@@ -77,15 +77,21 @@ static ACTIVE: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::ne
 static USER_PC: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
 static USER_SP: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
 static USER_TTBR: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
-/// 0 = none, 1 = ADR-013 probe, 2 = A4 standing task (ADR-024).
+/// 0 = none, 1 = ADR-013 probe, 2 = A4 standing task (ADR-024),
+/// 3 = loader-launched EL0 app (ADR-114 R3e / R3.3).
 static KIND: crate::percpu::Banked<AtomicU8> = crate::banked!(AtomicU8::new(0));
 static TASK_ACTIVE_SEEN: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
 static TASK_EXIT_SEEN: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
 static RESTORE_FAIL_SEEN: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
+static APP_FAULT_SEEN: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
+static APP_FAULT_ESR: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
+static APP_FAULT_ELR: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
+static APP_FAULT_FAR: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
 
 const KIND_NONE: u8 = 0;
 const KIND_PROBE: u8 = 1;
 const KIND_TASK: u8 = 2;
+const KIND_APP: u8 = 3;
 
 /// Unused map-window page. The A4 fault probe `BR`s here (unmapped).
 const TASK_FAULT_VA: u64 = paging::MAP_WINDOW + 8 * 4096;
@@ -100,6 +106,12 @@ pub fn is_active() -> bool {
 #[allow(dead_code)]
 pub fn is_task() -> bool {
     is_active() && KIND.load(Ordering::SeqCst) == KIND_TASK
+}
+
+/// True while a loader-launched EL0 **app** is standing (ADR-114 R3e / R3.3).
+#[allow(dead_code)]
+pub fn is_app() -> bool {
+    is_active() && KIND.load(Ordering::SeqCst) == KIND_APP
 }
 
 /// Drop the standing flag and saved user PC/SP/TTBR0. Handler + teardown.
@@ -128,6 +140,21 @@ pub(crate) fn install_task(pc: u64, sp: u64, ttbr: u64) {
     KIND.store(KIND_TASK, Ordering::SeqCst);
     ACTIVE.store(true, Ordering::SeqCst);
     task_line("el0: task-enter\n");
+}
+
+/// Install a loader-launched EL0 **app** context (ADR-114 R3e / R3.3).
+/// Unexpected lower-EL synchronous faults record (esr, elr, far), clear
+/// active state, and unwind to EL1 instead of parking the kernel.
+pub(crate) fn install_app(pc: u64, sp: u64, ttbr: u64) {
+    APP_FAULT_SEEN.store(false, Ordering::SeqCst);
+    APP_FAULT_ESR.store(0, Ordering::SeqCst);
+    APP_FAULT_ELR.store(0, Ordering::SeqCst);
+    APP_FAULT_FAR.store(0, Ordering::SeqCst);
+    USER_PC.store(pc, Ordering::SeqCst);
+    USER_SP.store(sp, Ordering::SeqCst);
+    USER_TTBR.store(ttbr, Ordering::SeqCst);
+    KIND.store(KIND_APP, Ordering::SeqCst);
+    ACTIVE.store(true, Ordering::SeqCst);
 }
 
 /// ADR-105: in the SMP build both cores enter tasks at once, so task lines
@@ -177,6 +204,35 @@ pub(crate) fn restore_fault() -> bool {
     RESTORE_FAIL_SEEN.store(true, Ordering::SeqCst);
     clear_active();
     true
+}
+
+/// ADR-114 R3e (R3.3): unexpected lower-EL synchronous fault while a
+/// loader-launched EL0 app is standing. Record (esr, elr, far) and clear
+/// active state so the kernel can tear down the app and keep running.
+pub(crate) fn fault_app(esr: u64, elr: u64, far: u64) -> bool {
+    if !is_app() {
+        return false;
+    }
+    APP_FAULT_ESR.store(esr, Ordering::SeqCst);
+    APP_FAULT_ELR.store(elr, Ordering::SeqCst);
+    APP_FAULT_FAR.store(far, Ordering::SeqCst);
+    APP_FAULT_SEEN.store(true, Ordering::SeqCst);
+    clear_active();
+    true
+}
+
+/// ADR-114 R3e (R3.3): (esr, elr, far) recorded if the last loader-launched
+/// EL0 app terminated with a synchronous fault.
+#[allow(dead_code)]
+pub fn last_app_fault() -> Option<(u64, u64, u64)> {
+    if !APP_FAULT_SEEN.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some((
+        APP_FAULT_ESR.load(Ordering::SeqCst),
+        APP_FAULT_ELR.load(Ordering::SeqCst),
+        APP_FAULT_FAR.load(Ordering::SeqCst),
+    ))
 }
 
 #[allow(dead_code)]
