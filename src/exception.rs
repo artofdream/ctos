@@ -1687,6 +1687,18 @@ pub extern "C" fn handle_sync_lower_el(ctx: &mut ExceptionContext) {
         return_from_el0(ctx);
         return;
     }
+    let far = far_el1();
+    if crate::el0::fault_app(ctx.esr, ctx.elr, far) {
+        crate::syscall::kill_app();
+        let mut u = uart::raw();
+        let _ = writeln!(
+            u,
+            "el0: app-fault esr={:#x} elr={:#x} far={:#x}",
+            ctx.esr, ctx.elr, far
+        );
+        return_from_el0(ctx);
+        return;
+    }
     uart::write_str_raw("exception: unhandled lower sync\n");
     let mut u = uart::raw();
     let _ = writeln!(

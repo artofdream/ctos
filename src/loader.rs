@@ -43,6 +43,8 @@ const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
+#[cfg(test)]
+const PF_R: u32 = 4;
 const EHSIZE: usize = 64;
 const PHDR_SIZE: usize = 56;
 const PAGE: u64 = 4096;
@@ -613,7 +615,7 @@ pub(crate) fn run_image_expecting_uart_range(
         return false;
     };
     let user_sp = stack_va + PAGE;
-    el0::install_standing(entry, user_sp, paging::user_ttbr0());
+    el0::install_app(entry, user_sp, paging::user_ttbr0());
     #[cfg(feature = "workapp-vserror")]
     crate::wvserror::before_eret();
     syscall::app_run_begin();
@@ -659,7 +661,7 @@ pub(crate) fn run_image_status(elf: &[u8]) -> Option<u64> {
         return None;
     };
     let user_sp = stack_va + PAGE;
-    el0::install_standing(entry, user_sp, paging::user_ttbr0());
+    el0::install_app(entry, user_sp, paging::user_ttbr0());
     syscall::app_run_begin();
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
@@ -1038,4 +1040,110 @@ fn loader_rejects_too_many_load_pages_multi_seg() {
     assert_eq!(run_image_status(&elf), None);
     assert_eq!(frame::bump_next(), before);
     assert!(!el0::is_active());
+}
+
+/// ADR-114 R3e (R3.3): build a minimal valid AArch64 ELF64 LE image with an
+/// optional RO data page at MAP_WINDOW and an XO text page at EL0_PAGE.
+#[cfg(test)]
+pub(crate) fn build_app_elf(ro_data: Option<&[u8]>, text_insns: &[u32]) -> Vec<u8> {
+    let nseg: usize = if ro_data.is_some() { 2 } else { 1 };
+    let phoff = EHSIZE as u64;
+    let data_off = PAGE as usize;
+    let text_off = if ro_data.is_some() {
+        (2 * PAGE) as usize
+    } else {
+        PAGE as usize
+    };
+    let text_len = text_insns.len() * 4;
+    let total = text_off + text_len;
+    let mut buf = alloc::vec![0u8; total];
+    write_ehdr(&mut buf, paging::EL0_PAGE, phoff, nseg as u16);
+    let mut ph_idx = 0usize;
+    if let Some(ro) = ro_data {
+        write_phdr(
+            &mut buf,
+            EHSIZE + ph_idx * PHDR_SIZE,
+            PT_LOAD,
+            PF_R,
+            data_off as u64,
+            paging::MAP_WINDOW,
+            ro.len() as u64,
+            ro.len() as u64,
+        );
+        buf[data_off..data_off + ro.len()].copy_from_slice(ro);
+        ph_idx += 1;
+    }
+    write_phdr(
+        &mut buf,
+        EHSIZE + ph_idx * PHDR_SIZE,
+        PT_LOAD,
+        PF_R | PF_X,
+        text_off as u64,
+        paging::EL0_PAGE,
+        text_len as u64,
+        text_len as u64,
+    );
+    for (i, &insn) in text_insns.iter().enumerate() {
+        put_u32(&mut buf, text_off + i * 4, insn);
+    }
+    buf
+}
+
+/// ADR-114 R3e (R3.3): EL0 ELF that performs a deliberate bad-pointer load or
+/// store at EL0_PAGE + 4 targeting bad_addr_lo16.
+#[cfg(test)]
+pub(crate) fn build_dabort_elf(bad_addr_lo16: u16, is_store: bool) -> Vec<u8> {
+    let movz_x0 = 0xD280_0000u32 | ((bad_addr_lo16 as u32) << 5);
+    let access = if is_store {
+        0xF900_001Fu32 // STR XZR, [X0]
+    } else {
+        0xF940_0001u32 // LDR X1, [X0]
+    };
+    let insns = [
+        movz_x0,
+        access,
+        0xD280_0000u32,
+        0xD400_0001u32 | ((syscall::SYS_EXIT as u32) << 5),
+    ];
+    build_app_elf(None, &insns)
+}
+
+/// ADR-114 R3e (R3.3): EL0 ELF that executes BRK #imm16 at EL0_PAGE + 4.
+#[cfg(test)]
+pub(crate) fn build_brk_elf(imm16: u16) -> Vec<u8> {
+    let insns = [
+        0xD503_201Fu32,
+        0xD420_0000u32 | ((imm16 as u32) << 5),
+        0xD280_0000u32,
+        0xD400_0001u32 | ((syscall::SYS_EXIT as u32) << 5),
+    ];
+    build_app_elf(None, &insns)
+}
+
+/// ADR-114 R3e (R3.3): EL0 ELF that creates /worktmp, writes 8 partial bytes
+/// via SYS_FS_WRITE, leaves the FAT16 handle open, and immediately crashes
+/// with a bad-pointer store to bad_addr_lo16 at EL0_PAGE + 8 * 4 (+0x20).
+#[cfg(test)]
+pub(crate) fn build_open_write_then_dabort_elf(bad_addr_lo16: u16) -> Vec<u8> {
+    let mut ro = [0u8; 24];
+    ro[0..8].copy_from_slice(b"/worktmp");
+    ro[16..24].copy_from_slice(b"PARTIAL\n");
+    let map_hi16 = ((paging::MAP_WINDOW >> 16) & 0xffff) as u32;
+    let movz_x0_map = 0xD2A0_0000u32 | (map_hi16 << 5) | 0;
+    let movz_x1_map = 0xD2A0_0000u32 | (map_hi16 << 5) | 1;
+    let movz_x9_bad = 0xD280_0000u32 | ((bad_addr_lo16 as u32) << 5) | 9;
+    let insns = [
+        movz_x0_map,
+        0xD280_0101u32,
+        0xD400_0001u32 | ((syscall::SYS_FS_CREATE as u32) << 5),
+        movz_x1_map,
+        0x9100_4021u32,
+        0xD280_0102u32,
+        0xD400_0001u32 | ((syscall::SYS_FS_WRITE as u32) << 5),
+        movz_x9_bad,
+        0xF900_013Fu32,
+        0xD280_0000u32,
+        0xD400_0001u32 | ((syscall::SYS_EXIT as u32) << 5),
+    ];
+    build_app_elf(Some(&ro), &insns)
 }
