@@ -529,3 +529,245 @@ fn r3c_no_false_serror_stop() {
     }
     println!("workfault: serror-pending idle=0 clean-run=golden killed=0 classify=contain:ce,ueo,uer park:uc,ueu,ids,dfsc");
 }
+
+const FAIL_OUT_BIG: &[u8] = b"work: fail reason=output_too_big\n";
+
+/// Scan FAT16 tables directly via raw virtio-blk reads: returns
+/// (free_clusters, fat1_equals_fat2). Used by R3d leak checks.
+fn fat_free_and_mirror() -> (u32, bool) {
+    const SECTOR: usize = 512;
+    let mut bpb = [0u8; SECTOR];
+    assert!(crate::virtio::read_sector(0, &mut bpb), "read FAT16 BPB");
+    let spc = bpb[13] as u64;
+    let reserved = u16::from_le_bytes([bpb[14], bpb[15]]) as u64;
+    let fats = bpb[16] as u64;
+    let root_ents = u16::from_le_bytes([bpb[17], bpb[18]]) as u64;
+    let tot16 = u16::from_le_bytes([bpb[19], bpb[20]]) as u64;
+    let fat_sz = u16::from_le_bytes([bpb[22], bpb[23]]) as u64;
+    let tot32 = u32::from_le_bytes([bpb[32], bpb[33], bpb[34], bpb[35]]) as u64;
+    let total_sec = if tot16 != 0 { tot16 } else { tot32 };
+    let root_sec = reserved + fats * fat_sz;
+    let root_secs = (root_ents * 32 + 511) / 512;
+    let first_data = root_sec + root_secs;
+    let data_clusters = (total_sec - first_data) / spc;
+    let max_cluster = data_clusters + 2;
+
+    let mut free = 0u32;
+    let mut mirror_ok = true;
+    let mut s1 = [0u8; SECTOR];
+    let mut s2 = [0u8; SECTOR];
+    for s in 0..fat_sz {
+        assert!(crate::virtio::read_sector(reserved + s, &mut s1), "read FAT1");
+        if fats >= 2 {
+            assert!(
+                crate::virtio::read_sector(reserved + fat_sz + s, &mut s2),
+                "read FAT2"
+            );
+            if s1 != s2 {
+                mirror_ok = false;
+            }
+        }
+        let base_c = s * 256;
+        for i in 0..256u64 {
+            let c = base_c + i;
+            if c < 2 || c >= max_cluster {
+                continue;
+            }
+            let off = (i as usize) * 2;
+            let entry = u16::from_le_bytes([s1[off], s1[off + 1]]);
+            if entry == 0 {
+                free += 1;
+            }
+        }
+    }
+    (free, mirror_ok)
+}
+
+fn write_repeated_records(path: &str, count: usize) -> bool {
+    const LINE: &[u8] = b"1,0\n";
+    let _ = fat::unlink(path);
+    let Ok(fd) = fat::create(path) else {
+        return false;
+    };
+    let mut chunk = [0u8; 512];
+    for i in 0..(512 / LINE.len()) {
+        chunk[i * 4..i * 4 + 4].copy_from_slice(LINE);
+    }
+    let mut left = count * LINE.len();
+    let mut ok = true;
+    while left > 0 {
+        let take = core::cmp::min(512, left);
+        ok &= fat::write(fd, &chunk[..take]) == Ok(take);
+        left -= take;
+    }
+    fat::close(fd).is_ok() && ok
+}
+
+/// ADR-114 R3d (memory exhaustion, part 1): oversized ELF images (> 8 load
+/// segments or > 8 load pages) are refused with ParseError::TooManyLoads,
+/// allocate zero physical frames, never ERET, and leave the loader healthy
+/// for a subsequent golden /workapp run.
+#[test_case]
+fn r3d_oversized_elf_rejected_too_many_loads() {
+    use crate::loader::{
+        build_oversized_elf_pages, build_oversized_elf_segs, plan_pages_count, run_image_status,
+        ParseError,
+    };
+    fault::clear();
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "warm-up golden run");
+    let before_bump = crate::frame::bump_next();
+
+    let segs9 = build_oversized_elf_segs(9);
+    assert_eq!(plan_pages_count(&segs9), Err(ParseError::TooManyLoads));
+    assert_eq!(run_image_status(&segs9), None);
+    drop(segs9);
+
+    let pages9 = build_oversized_elf_pages(1, 9, false);
+    assert_eq!(plan_pages_count(&pages9), Err(ParseError::TooManyLoads));
+    assert_eq!(run_image_status(&pages9), None);
+    drop(pages9);
+
+    let multi3x3 = build_oversized_elf_pages(3, 3, false);
+    assert_eq!(plan_pages_count(&multi3x3), Err(ParseError::TooManyLoads));
+    assert_eq!(run_image_status(&multi3x3), None);
+    drop(multi3x3);
+
+    drop(bytes);
+    let filesz9 = build_oversized_elf_pages(1, 9, true);
+    assert_eq!(plan_pages_count(&filesz9), Err(ParseError::TooManyLoads));
+    assert_eq!(run_image_status(&filesz9), None);
+    drop(filesz9);
+
+    assert_eq!(
+        crate::frame::bump_next(),
+        before_bump,
+        "TooManyLoads rejections must allocate 0 frames"
+    );
+    assert!(!crate::el0::is_active());
+    assert_eq!(crate::vfs::handle_masks(), (0, 0));
+    let bytes = elf();
+    assert!(
+        clean_run_is_golden(&bytes),
+        "golden /workapp must still run after TooManyLoads rejections"
+    );
+    println!(
+        "workfault: mem-exhaust too-many-loads segs9=TooManyLoads pages9=TooManyLoads multi3x3=TooManyLoads filesz9=TooManyLoads frames_leaked=0 recovered=1"
+    );
+}
+
+/// ADR-114 R3d (memory exhaustion, part 2): valid /workin (<= 64 KiB)
+/// whose expanded output would exceed FILE_MAX (65,536 B) -- both mid-stream
+/// (7,282 records -> 65,538 B) and at the exact trailer boundary (7,281
+/// records -> 65,529 B + 19 B trailer = 65,548 B) -- fails closed with
+/// work: fail reason=output_too_big, exit 1, previous /workout untouched,
+/// /worktmp removed, zero leaks, and clean golden recovery.
+#[test_case]
+fn r3d_output_too_big_fails_closed() {
+    fault::clear();
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "warm-up golden run");
+    let before_bump = crate::frame::bump_next();
+    let (base_free, base_mirror) = fat_free_and_mirror();
+    assert!(base_mirror, "FAT1/FAT2 mirror must start intact");
+
+    let _ = fat::unlink(IN_SAVE);
+    assert_eq!(fat::rename(IN, IN_SAVE), Ok(()));
+    assert!(put(OUT, OLD), "seed previous /workout");
+
+    assert!(write_repeated_records(IN, 7282), "write 7282-record /workin");
+    let (st_a, m_a) = run_app(&bytes);
+    reboot();
+    assert!(
+        is_fail(st_a, &m_a, FAIL_OUT_BIG),
+        "mid-stream overflow must report output_too_big"
+    );
+    assert_eq!(get(OUT).as_deref(), Some(OLD), "previous /workout must stay intact");
+    assert!(!fat::has_name(TMP), "/worktmp must be removed after output_too_big");
+
+    assert!(write_repeated_records(IN, 7281), "write 7281-record /workin");
+    let (st_b, m_b) = run_app(&bytes);
+    reboot();
+    assert!(
+        is_fail(st_b, &m_b, FAIL_OUT_BIG),
+        "trailer-boundary overflow must report output_too_big"
+    );
+    assert_eq!(get(OUT).as_deref(), Some(OLD), "previous /workout must stay intact");
+    assert!(!fat::has_name(TMP), "/worktmp must be removed after trailer overflow");
+
+    assert_eq!(fat::unlink(IN), Ok(()));
+    assert_eq!(fat::rename(IN_SAVE, IN), Ok(()));
+    assert!(clean_run_is_golden(&bytes), "clean recovery after output_too_big");
+    let (end_free, end_mirror) = fat_free_and_mirror();
+    assert!(end_mirror, "FAT1/FAT2 mirror must remain intact");
+    assert_eq!(end_free, base_free, "0 FAT16 clusters leaked");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 frames leaked");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked");
+    println!(
+        "workfault: mem-exhaust output-too-big stream=output_too_big trailer=output_too_big workout=old worktmp=gone leaks=0 recovered=1"
+    );
+}
+
+/// ADR-114 R3d (memory exhaustion, part 3): lines far longer than the app
+/// fixed LINE_MAX = 20 buffer (21 B, 1,200 B spanning 3 x 512 B IO_MAX
+/// chunks, and a 700 B truncated final line with no newline) never overflow
+/// the app fixed buffers or stack: each is cleanly rejected while valid
+/// records around them produce the exact expected output.
+#[test_case]
+fn r3d_overlong_lines_bounded_and_rejected() {
+    fault::clear();
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "warm-up golden run");
+    let before_bump = crate::frame::bump_next();
+    let (base_free, base_mirror) = fat_free_and_mirror();
+    assert!(base_mirror);
+
+    let _ = fat::unlink(IN_SAVE);
+    assert_eq!(fat::rename(IN, IN_SAVE), Ok(()));
+    assert!(put(OUT, OLD));
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"1,42\n");
+    payload.extend_from_slice(b"12345678,-21474836480\n");
+    payload.resize(payload.len() + 1200, b'9');
+    payload.push(b'\n');
+    payload.extend_from_slice(b"2,-7\n");
+    payload.resize(payload.len() + 700, b'7');
+
+    let _ = fat::unlink(IN);
+    let fd = fat::create(IN).expect("create overlong /workin");
+    for c in payload.chunks(512) {
+        assert_eq!(fat::write(fd, c), Ok(c.len()));
+    }
+    assert_eq!(fat::close(fd), Ok(()));
+
+    let (st, m) = run_app(&bytes);
+    reboot();
+    let want_prefix = b"work: ok records=2 rejected=3 ticks=";
+    assert_eq!(st, Some(0), "overlong-line run must exit 0");
+    assert!(
+        m.starts_with(want_prefix)
+            && m.ends_with(b"\n")
+            && m.len() > want_prefix.len() + 1
+            && m[want_prefix.len()] != b'0'
+            && m[want_prefix.len()..m.len() - 1]
+                .iter()
+                .all(|c| c.is_ascii_digit()),
+        "unexpected marker for overlong-line run"
+    );
+    let want_out = b"1,42,f27a\n2,-7,80e8\nok=2 rejected=3\n";
+    assert_eq!(get(OUT).as_deref(), Some(want_out.as_slice()));
+    assert!(!fat::has_name(TMP), "/worktmp must be gone");
+
+    assert_eq!(fat::unlink(IN), Ok(()));
+    assert_eq!(fat::rename(IN_SAVE, IN), Ok(()));
+    assert!(clean_run_is_golden(&bytes), "clean recovery after overlong lines");
+    let (end_free, end_mirror) = fat_free_and_mirror();
+    assert!(end_mirror);
+    assert_eq!(end_free, base_free, "0 FAT16 clusters leaked");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 frames leaked");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked");
+    println!(
+        "workfault: mem-exhaust overlong-lines valid=2 rejected=3 max_line=1200 worktmp=gone leaks=0 recovered=1"
+    );
+}

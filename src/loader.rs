@@ -941,3 +941,101 @@ fn loader_maps_hello_and_erets() {
     assert_eq!(syscall::last_uart_write(), 12);
     assert_eq!(syscall::last_exit_status(), 0);
 }
+
+#[cfg(test)]
+pub(crate) fn plan_pages_count(elf: &[u8]) -> Result<usize, ParseError> {
+    let img = parse_elf64(elf)?;
+    plan_pages(&img).map(|(_, n)| n)
+}
+
+#[cfg(test)]
+pub(crate) fn build_oversized_elf_segs(n_segs: usize) -> Vec<u8> {
+    let ph_end = EHSIZE + n_segs * PHDR_SIZE;
+    let payload_off = (ph_end + 0xfff) & !0xfff;
+    let mut elf = alloc::vec![0u8; payload_off + 4];
+    write_ehdr(&mut elf, paging::EL0_PAGE, EHSIZE as u64, n_segs as u16);
+    for i in 0..n_segs {
+        let va = paging::MAP_WINDOW + (i as u64) * PAGE;
+        let flags = if va == paging::EL0_PAGE { PF_X } else { 4 };
+        write_phdr(
+            &mut elf,
+            EHSIZE + i * PHDR_SIZE,
+            PT_LOAD,
+            flags,
+            payload_off as u64,
+            va,
+            4,
+            4,
+        );
+    }
+    elf
+}
+
+#[cfg(test)]
+pub(crate) fn build_oversized_elf_pages(
+    n_segs: usize,
+    pages_per_seg: usize,
+    with_filesz: bool,
+) -> Vec<u8> {
+    let ph_end = EHSIZE + n_segs * PHDR_SIZE;
+    let payload_off = (ph_end + 0xfff) & !0xfff;
+    let seg_bytes = (pages_per_seg as u64) * PAGE;
+    let filesz = if with_filesz { PAGE } else { 4 };
+    let total_len = payload_off + (filesz as usize);
+    let mut elf = alloc::vec![0u8; total_len];
+    if with_filesz {
+        for b in &mut elf[payload_off..] {
+            *b = 0xAA;
+        }
+    }
+    write_ehdr(&mut elf, paging::EL0_PAGE, EHSIZE as u64, n_segs as u16);
+    for i in 0..n_segs {
+        let va = paging::MAP_WINDOW + ((i * pages_per_seg) as u64) * PAGE;
+        write_phdr(
+            &mut elf,
+            EHSIZE + i * PHDR_SIZE,
+            PT_LOAD,
+            4,
+            payload_off as u64,
+            va,
+            filesz,
+            seg_bytes,
+        );
+    }
+    elf
+}
+
+#[cfg(test)]
+#[test_case]
+fn loader_rejects_too_many_load_segs() {
+    let elf = build_oversized_elf_segs(MAX_SEGS + 1);
+    let before = frame::bump_next();
+    assert_eq!(parse_elf64(&elf), Err(ParseError::TooManyLoads));
+    assert_eq!(run_image_status(&elf), None);
+    assert_eq!(frame::bump_next(), before);
+    assert!(!el0::is_active());
+}
+
+#[cfg(test)]
+#[test_case]
+fn loader_rejects_too_many_load_pages_single_seg() {
+    let elf = build_oversized_elf_pages(1, MAX_PAGES + 1, false);
+    let before = frame::bump_next();
+    let img = parse_elf64(&elf).expect("1 PT_LOAD segment parses");
+    assert_eq!(plan_pages(&img).err(), Some(ParseError::TooManyLoads));
+    assert_eq!(run_image_status(&elf), None);
+    assert_eq!(frame::bump_next(), before);
+    assert!(!el0::is_active());
+}
+
+#[cfg(test)]
+#[test_case]
+fn loader_rejects_too_many_load_pages_multi_seg() {
+    let elf = build_oversized_elf_pages(3, 3, false);
+    let before = frame::bump_next();
+    let img = parse_elf64(&elf).expect("3 PT_LOAD segments parse");
+    assert_eq!(plan_pages(&img).err(), Some(ParseError::TooManyLoads));
+    assert_eq!(run_image_status(&elf), None);
+    assert_eq!(frame::bump_next(), before);
+    assert!(!el0::is_active());
+}

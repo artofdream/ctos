@@ -2284,6 +2284,29 @@ if grep -q '^default = .*workapp-vserror' "$ROOT/Cargo.toml"; then
     exit 1
 fi
 echo "qemu-smoke: ADR-114 R3c virtual SError checks wired (svc + el0-return: contain = app killed, else hard stop); workfault: serror-pending idle=0 clean-run=golden killed=0 classify=contain:ce,ueo,uer park:uc,ueu,ids,dfsc"
+# ADR-114 R3d (R3.2): memory exhaustion tests (src/loader.rs + src/workfault.rs).
+# Oversized ELF images (> 8 load segments or > 8 load pages) fail with
+# TooManyLoads and 0 leaked frames; valid /workin whose output exceeds
+# FILE_MAX (65,536 B, both mid-stream and at the trailer boundary) fails closed
+# with output_too_big and keeps previous /workout; over-long lines (> LINE_MAX
+# and > IO_MAX) are bounded and rejected cleanly.
+for r3d_re in \
+    'workfault: mem-exhaust too-many-loads segs9=TooManyLoads pages9=TooManyLoads multi3x3=TooManyLoads filesz9=TooManyLoads frames_leaked=0 recovered=1' \
+    'workfault: mem-exhaust output-too-big stream=output_too_big trailer=output_too_big workout=old worktmp=gone leaks=0 recovered=1' \
+    'workfault: mem-exhaust overlong-lines valid=2 rejected=3 max_line=1200 worktmp=gone leaks=0 recovered=1'; do
+    if ! grep -E -q "(^|[[:space:]])${r3d_re}[[:space:]]*\$" "$test_log"; then
+        rm -f "$test_log"
+        echo "qemu-smoke: missing exact ADR-114 R3d line matching '$r3d_re'" >&2
+        exit 1
+    fi
+done
+# Negative control for the grep itself: frames_leaked=1 must not match.
+if echo "workfault: mem-exhaust too-many-loads segs9=TooManyLoads pages9=TooManyLoads multi3x3=TooManyLoads filesz9=TooManyLoads frames_leaked=1 recovered=1" | grep -E -q '(^|[[:space:]])workfault: mem-exhaust too-many-loads segs9=TooManyLoads pages9=TooManyLoads multi3x3=TooManyLoads filesz9=TooManyLoads frames_leaked=0 recovered=1[[:space:]]*$'; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R3d check accepted frames_leaked=1 (check is not fail-closed)" >&2
+    exit 1
+fi
+echo "qemu-smoke: ADR-114 R3d memory-exhaustion tests ok (TooManyLoads segs9/pages9/multi3x3/filesz9 frames_leaked=0; output_too_big stream+trailer workout=old; overlong-lines max=1200 leaks=0)"
 # ADR-114 R4: soak and restart tests (src/worksoak.rs). Default CI runs 100
 # consecutive golden runs + 20 restart-recovery cycles (write-stop, read-error,
 # stale /worktmp, missing/empty /workin), checking zero frame/handle/cluster/
