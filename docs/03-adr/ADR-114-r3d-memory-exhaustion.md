@@ -1,6 +1,6 @@
 # ADR-114 R3d — Memory exhaustion (`TooManyLoads` and fixed-buffer overflow)
 
-- Status: **Proposed.** Nothing in this document changes a claim. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted** (2026-12-21 CET). Merged via [#205](https://github.com/artofdream/ctos/pull/205) (`c8fd82c5`); green `main` CI: [smoke run 50812696944](https://github.com/artofdream/ctos/actions/runs/50812696944). Nothing in this document changes a claim beyond the R3d ledger row; parent ADR-114 stays **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-21 (CET)
 - Base: main `8e06c53` (after [#204](https://github.com/artofdream/ctos/pull/204)).
 - Machine: on-prem amd64 throwaway clone (QEMU `virt` TCG). No cloud, no CloudAgent, no AWS call.
@@ -44,4 +44,4 @@ QEMU `virt` TCG only, not real hardware. This tests the loader's 8-segment / 8-p
 ## Consequences
 
 - Test-only code in `src/loader.rs` and `src/workfault.rs`, plus smoke checks in `scripts/qemu-smoke.sh`; boot kernel and `/workapp` binary are unchanged.
-- New ledger row **Unknown** until merged, `main` CI is green, and the sponsor accepts.
+- Ledger row **Verified** (2026-12-21 CET) after merge of #205 (`c8fd82c5`) and green `main` CI. Parent ADR-114 stays **Planned** (R3.3 app-crash survival and R4 per-app resource limits remain open).
