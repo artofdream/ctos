@@ -1,6 +1,6 @@
 # ADR-113 — Own an arm64 KVM validation box
 
-- Status: **Proposed.** No purchase is authorised by this document. The sponsor decides whether to buy, and what to buy. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted 2026-12-21 (CET); Verified on `cts-pi5`.** The already-owned Raspberry Pi 5 (Cortex-A76 r4p1) PASSed ADR-112 rows N, D and E under real arm64 KVM. See [Result 2026-12-21](#result-2026-12-21-cts-pi5-rows-n-d-e-pass). No purchase is authorised by this document. The sponsor decides whether to buy, and what to buy. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-11-21 (CET)
 - Base: main `b5e7fcc` (after [#175](https://github.com/artofdream/ctos/pull/175)). ADR-112 is the last ADR on main, so this is ADR-113.
 - Machine: amd64 workstation (docs only; throwaway clone). No cloud, no CloudAgent, no AWS call.
@@ -87,6 +87,24 @@ An owned box becomes the ADR-112 validation box only when:
 - the existing `b2-kvm` smoke PASSes rows N, D and E (same markers as run #5: parked N, **virtual SError** exact syndromes on D and E).
 
 Until then the box is a probe, and Graviton remains the fallback. A missing cap is **INCONCLUSIVE**, not a fail of ctos and not a pass.
+
+## Result 2026-12-21: cts-pi5 rows N, D, E PASS
+
+- Host: `cts-pi5`, Raspberry Pi 5 (already owned, LAN only; no purchase), Arm Cortex-A76 r4p1 (`MIDR_EL1=0x414fd0b1`), Linux `6.18.65+rpt-rpi-2712`, KVM API 12, VHE.
+- Code: `main` `bde77e0f` (after [#203](https://github.com/artofdream/ctos/pull/203)), `cargo build --features b2-serror`. No change to `src/` or `scripts/b2-kvm-smoke.py` for this run.
+- QEMU: `scripts/build-qemu-b2.sh`, QEMU v10.0.0 (`7c949c53`) + `research/qemu-nmi/0001..0003`, `-accel kvm -cpu host`, `CTOS_B2_GIC=host` (the Pi 5 KVM exposes VGICv2 only; [#202](https://github.com/artofdream/ctos/pull/202)).
+- Cap: `kvm-cap-serror-esr=1` (`KVM_CAP_ARM_INJECT_SERROR_ESR`), `kvm-cap-ext-dabt=1`.
+- Nonce `e3ea6fb0032606e2`, N16 `0x06e2`, row-E ISS `0x10006e2`.
+
+| Row | Env | Observed | Expected | rc |
+|---|---|---|---|---|
+| N | `CTOS_B2_NO_INJECT=1` | `el0: serror-park` + `b2: not taken` | parked, no SError taken | 0 |
+| D | `CTOS_B2_EXPECT_ESR=0xbd000000` | **virtual SError** taken, `esr=0xbd000000 match=exact` | `0xbd000000` | 0 |
+| E | `CTOS_B2_SERROR_ESR=0x10006e2 CTOS_B2_EXPECT_ESR=0xbd0006e2` | **virtual SError** taken, `esr=0xbd0006e2 match=exact` | `0xbd0006e2` | 0 |
+
+**Cortex-A76 `IL = 0` vs Graviton3 `IL = 1`.** A first run on the same commit (N16 `0x7dc2`) with the Graviton expectations failed `esr-mismatch` on D (`0xbd000000` vs `0xbf000000`) and E (`0xbd007dc2` vs `0xbf007dc2`). The only difference is `ESR_EL1.IL` (bit 25, `0x0200_0000`): on Cortex-A76 the CPU reports `IL = 0` for this **virtual SError**, where Graviton3 (`c7g.metal`, ADR-112 run #5) reports `IL = 1`. `EC = 0x2F` and the full 25-bit ISS (`IDS = 1` plus the host-chosen 16-bit nonce) match exactly, so the host-chosen syndrome still round-trips. The sponsor accepted `0xbd00_0000 | N16` as the exact expectation on Cortex-A76 (2026-12-21). `0xbf…` stays the default in `b2-kvm-smoke.py` / `kvm-recheck-userdata.sh` for Graviton3, TCG and other hosts; on `cts-pi5` the expectation is passed explicitly with `CTOS_B2_EXPECT_ESR`.
+
+**Claim (exact):** on an owned Raspberry Pi 5 (Cortex-A76) the KVM host set a per-run SError syndrome with `KVM_SET_VCPU_EVENTS` (`serror_has_esr`); the CPU delivered it as a **virtual SError** and the reduced ctos `b2-serror` profile, standing at EL0, read back that ISS in `ESR_EL1` (with `IL = 0`). Without the inject it parks. Not a physical SError, not hardware RAS, not the default image, and no change to the ADR-091 rev 4 or ADR-106 sentences. Graviton stays the fallback.
 
 ## Consequences
 
