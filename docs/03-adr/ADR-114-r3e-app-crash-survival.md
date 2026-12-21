@@ -1,6 +1,6 @@
 # ADR-114 R3e — App-crash survival (data abort, BRK, and mid-run handle release)
 
-- Status: **Proposed.** Nothing in this document changes a claim; the R3e honesty-ledger row stays **Unknown** until merge to `main` and sponsor review, and parent ADR-114 stays **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted** (2026-12-21 CET). Merged via [#207](https://github.com/artofdream/ctos/pull/207) (`2028c783`); green `main` CI: [smoke 50866391186](https://github.com/artofdream/ctos/actions/runs/50866391186), [archify-honesty 50866391141](https://github.com/artofdream/ctos/actions/runs/50866391141), [pages 50866391347](https://github.com/artofdream/ctos/actions/runs/50866391347). Nothing in this document changes a claim beyond the R3e ledger row; parent ADR-114 stays **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-21 (CET)
 - Base: main `eba4cba3` (after [#206](https://github.com/artofdream/ctos/pull/206)).
 - Machine: on-prem amd64 throwaway clone (QEMU `virt` TCG). No cloud, no CloudAgent, no AWS call.
@@ -36,4 +36,4 @@ QEMU `virt` TCG only, not real hardware. Single-core synchronous lower-EL faults
 ## Consequences
 
 - Kernel app-fault containment in `src/el0.rs`, `src/exception.rs`, `src/loader.rs`, and `src/workapp.rs`; test-only ELF builders and `#[test_case]` proofs in `src/loader.rs` and `src/workfault.rs`; smoke checks in `scripts/qemu-smoke.sh`.
-- Ledger row stays **Unknown** until merge to `main`, green `main` CI, and sponsor review. Parent ADR-114 stays **Planned** (R4 per-app resource limits remain open).
+- Ledger row **Verified** (2026-12-21 CET) after merge of #207 (`2028c783`) and green `main` CI. Parent ADR-114 stays **Planned** (R4 per-app resource limits remain open).
