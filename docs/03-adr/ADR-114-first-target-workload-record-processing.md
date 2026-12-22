@@ -1,12 +1,34 @@
 # ADR-114 — First target workload: one EL0 record-processing app
 
-- Status: **Proposed.** Nothing in this document changes a claim. The sponsor decides whether this is the first target workload, and sets the numbers marked *TBD-by-sponsor*. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted** (2026-12-22 CET). The sponsor accepted this workload, the defaults below, and the claim sentence below as written (verbatim: “accept ADR-114”; 2026-12-22 20:53 CET, Europe/Berlin, in the ctos chat). Evidence: R1–R4c all merged; last merge [#213](https://github.com/artofdream/ctos/pull/213) (`dc221189`), green `main` CI on `dc221189`: [smoke 51154292516](https://github.com/artofdream/ctos/actions/runs/51154292516), [archify-honesty 51154292397](https://github.com/artofdream/ctos/actions/runs/51154292397), [pages 51154292555](https://github.com/artofdream/ctos/actions/runs/51154292555). Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-11-21 (CET)
 - Base: main `f4ca2cee` (after [#177](https://github.com/artofdream/ctos/pull/177)). ADR-113 is the last ADR on main, so this is ADR-114.
 - Machine: amd64 workstation (docs only; throwaway clone). No cloud, no CloudAgent, no AWS call, no `kvm-recheck` dispatch.
 - Asked by: the user, 2026-11-21, after asking what is needed to run a real workload and which kind of workload ctos targets ("please do").
 - Related: [ADR-048](ADR-048-app-hosting-claim-criteria.md) / [ADR-052](ADR-052-sponsor-accept-app-hosting.md) (freestanding app hosting, Verified), [ADR-091](ADR-091-el0-isolated-accept-draft.md) (the accepted "EL0 isolated" sentence), [ADR-036](ADR-036-linux-compat-decision.md) (Linux compat: never), [ADR-029](ADR-029-containers-nongoal.md) (containers: non-goal), [ADR-113](ADR-113-own-arm64-kvm-validation-box.md) (owned arm64 box, Proposed).
 - Not touched: `src/`, `user/`, `libctos/`, `Cargo.*`, workflows, the required checks, the ADR-091 rev 4 and ADR-106 sentences.
+
+
+## Sponsor accept (verbatim)
+
+- **Quote (verbatim):** “accept ADR-114”
+- **Date:** 2026-12-22, 20:53 CET (Europe/Berlin).
+- **Path:** the sponsor wrote it in the ctos chat.
+- **What the accept covers:** the defaults and the claim sentence below as written, including its limits. It does not rewrite the ADR-091 rev 4 or ADR-106 sentences.
+- Recording this accept in a docs PR is not a second accept, and merging the PR is not a second accept.
+
+### Sponsor-confirmed defaults (the *TBD-by-sponsor* items)
+
+- **Data size:** `FAT_FILE_MAX = 65,536 B`, `FS_IO_MAX = 512 B` ([ADR-115](ADR-115-file-cap-64kib.md)); memfs stays 1,024 B; golden `/workout` is 447 B.
+- **Performance threshold:** none. `ticks=<n>` under TCG is logged as `n > 0` only; no faster/slower claim.
+- **Soak:** 100 consecutive runs in CI; 1,000 opt-in on-prem (`worksoak-1000`).
+- **Per-app limits:** 2 open handles, 3 mapped pages, 200 CPU timer ticks ([R4b](ADR-114-r4b-resource-limits.md)), 65,536 B cumulative output bytes ([R4c](ADR-114-r4c-output-bytes-and-powercut.md)).
+
+## Accepted sentence
+
+> On the ctos default smoke machine (QEMU `virt`, `-cpu cortex-a76`, TCG, one core), one purpose-built `no_std` EL0 record-processing app (`/workapp`, `work-libctos`) loaded from FAT16 turns the golden `/workin` into the byte-exact golden `/workout` (`work: ok records=33 rejected=22 ticks=<n>`). It writes through `/worktmp` → `fs_sync` (virtio flush) → `fs_rename`. It fails closed with a named reason on malformed input, read I/O errors, memory exhaustion, and a **virtual SError** raised by the EL2 shim. An app data abort or `BRK` is recorded (`esr`/`elr`/`far`) and kills only that app while the kernel keeps running. A write stopped in-kernel, or by a host-side QEMU `SIGKILL` mid-write (the disk image then passes `mkfat16.py --check-fat` and `fsck.fat -n` with 0 structural errors), leaves either the old or the complete new `/workout`, never a torn one, and a reboot or restart on the same disk re-runs it to the golden result. Per-app caps on open handles (2), mapped pages (3), CPU timer ticks (200), and output bytes (65,536 B) refuse with a named reason. 100 consecutive runs in CI (1,000 opt-in on-prem) show zero mismatches and zero leaks.
+>
+> This is not real-hardware evidence, not multi-core, not production, not a secure OS, not POSIX or Linux-compatible, and not a claim that ctos runs existing applications. `fs_sync` is not power-loss proof and FAT16 is not journaled (orphan clusters can leak). The `ticks=` count is a TCG measurement, not a performance claim. A **virtual SError** is shim-raised with a chosen syndrome, not hardware RAS. It does not change the ADR-091 rev 4 or ADR-106 sentences.
 
 ## Question
 

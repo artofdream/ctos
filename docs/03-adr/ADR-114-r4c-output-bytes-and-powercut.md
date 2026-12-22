@@ -1,6 +1,6 @@
 # ADR-114 R4c — Per-app output-bytes quota and host-side mid-write power-cut recovery
 
-- Status: **Proposed.** Nothing in this document changes a claim. The sponsor reviews and decides; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)). Parent [ADR-114](ADR-114-first-target-workload-record-processing.md) stays **Planned**.
+- Status: **Accepted** (2026-12-22 CET). Merged via [#213](https://github.com/artofdream/ctos/pull/213) (`dc221189`); green `main` CI on `dc221189`: [smoke 51154292516](https://github.com/artofdream/ctos/actions/runs/51154292516), [archify-honesty 51154292397](https://github.com/artofdream/ctos/actions/runs/51154292397), [pages 51154292555](https://github.com/artofdream/ctos/actions/runs/51154292555). Nothing in this document changes a claim by itself; the parent [ADR-114](ADR-114-first-target-workload-record-processing.md) claim is recorded there.
 - Date: 2026-12-22 (CET)
 - Base: main `0997e2c3` (after [#212](https://github.com/artofdream/ctos/pull/212)).
 - Machine: on-prem amd64 throwaway clone (QEMU `virt` TCG). No cloud, no CloudAgent, no AWS call.
