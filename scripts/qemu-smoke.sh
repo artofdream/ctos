@@ -2397,6 +2397,31 @@ if echo "workfault: r4b-limit cpu spin_ticks=4 max=4 spin_elr=0x80002004 mid_elr
     exit 1
 fi
 echo "qemu-smoke: ADR-114 R4b per-app resource limits ok (handles max=2 refused+reopen; pages fit2/reject3_at2/fit3_at3/reject2_at1; cpu ticks=4 preempts spin+mid-run; leaks=0; /hello + /workapp survive)"
+
+# ADR-114 R4c: per-app cumulative output-bytes quota (src/syscall.rs + src/loader.rs + src/workfault.rs).
+for r4c_k_re in \
+    'el0: app-limit kind=output written=32 want=16 max=32' \
+    'el0: app-limit kind=output written=32 want=1 max=32' \
+    'el0: app-limit kind=output written=0 want=447 max=256'; do
+    if ! grep -E -q "(^|[[:space:]])$r4c_k_re[[:space:]]*$" "$test_log"; then
+        rm -f "$test_log"
+        echo "qemu-smoke: missing ADR-114 R4c kernel output-limit line matching '$r4c_k_re'" >&2
+        exit 1
+    fi
+done
+r4c_re='workfault: r4c-limit output max=32 written=32 refused=2 workapp_refused=1 workout=old leaks=0 hello_ok=1 workapp_ok=1'
+if ! grep -E -q "(^|[[:space:]])$r4c_re[[:space:]]*$" "$test_log"; then
+    rm -f "$test_log"
+    echo "qemu-smoke: missing exact ADR-114 R4c line matching '$r4c_re'" >&2
+    exit 1
+fi
+# Negative control: any leak must not match.
+if echo "workfault: r4c-limit output max=32 written=32 refused=2 workapp_refused=1 workout=old leaks=1 hello_ok=1 workapp_ok=1" | grep -E -q "(^|[[:space:]])$r4c_re[[:space:]]*$"; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R4c output check accepted leaks=1 (check is not fail-closed)" >&2
+    exit 1
+fi
+echo "qemu-smoke: ADR-114 R4c per-app output-bytes quota ok (max=32 FAT16+memfs refused=2; /workapp under 256B refused fail-closed; workout=old; leaks=0; /hello + /workapp survive)"
 # ADR-114 R4: soak and restart tests (src/worksoak.rs). Default CI runs 100
 # consecutive golden runs + 20 restart-recovery cycles (write-stop, read-error,
 # stale /worktmp, missing/empty /workin), checking zero frame/handle/cluster/
@@ -2523,5 +2548,146 @@ echo "qemu-smoke: el0-leak-probe caught (fail-closed ok; reach + write + sys-ptr
 if [ "${CTOS_SMP2_SMOKE:-0}" = 1 ]; then
     smp2_smoke
 fi
+
+# ADR-114 R4c / R3.4: host-side mid-write power-cut recovery on a real FAT16 disk.
+# Uses a 2x doubled workin (~1010 B -> >512 B output = 2 fs_write calls) so
+# killing QEMU after fs_write #1 cuts literally between fs_write calls, leaving
+# a genuinely half-written 512 B /worktmp (no trailer) while old /workout stays
+# intact. Then checks FAT16 consistency on the host and reboots the normal
+# default kernel on the exact same disk image to verify recovery to golden.
+echo "qemu-smoke: ADR-114 R4c / R3.4 host-side mid-write power-cut recovery"
+cargo build --features workapp-powercut-cue --target-dir target/workapp-powercut-cue
+pc_cut_elf="target/workapp-powercut-cue/aarch64-ctos/debug/ctos"
+pc_dir=$(mktemp -d)
+pc_in="$pc_dir/workin2"
+pc_golden="$pc_dir/workout2"
+pc_img="$pc_dir/fat16-powercut.img"
+pc_log1="$pc_dir/cut.log"
+pc_log2="$pc_dir/reboot.log"
+python3 - "$ROOT" "$workin" "$pc_in" "$pc_golden" <<'PY'
+import importlib.util, pathlib, sys
+root, src_in, dst_in, dst_out = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("adr114_golden", pathlib.Path(root) / "scripts" / "adr114-golden.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+w1 = pathlib.Path(src_in).read_bytes()
+w2 = w1 + b"\n" + w1
+out2 = mod.process(w2)
+assert len(out2) > 512, f"expected >512 B output for 2 fs_write calls, got {len(out2)}"
+pathlib.Path(dst_in).write_bytes(w2)
+pathlib.Path(dst_out).write_bytes(out2)
+PY
+python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$pc_in" --stale-work "$pc_img" >/dev/null
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$pc_img" CTOS_QEMU_STOP_AT="workcut: mid-write writes=1 bytes=512" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$pc_cut_elf" >"$pc_log1" 2>&1
+pc_ec1=$?
+set -e
+if [ "$pc_ec1" -ne 124 ]; then
+    tail -n 30 "$pc_log1" >&2
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 mid-write kill expected exit 124 (SIGKILL), got $pc_ec1" >&2
+    exit 1
+fi
+if ! grep -E -q '^workcut: mid-write writes=1 bytes=512[[:space:]]*$' "$pc_log1"; then
+    tail -n 30 "$pc_log1" >&2
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 missing 'workcut: mid-write writes=1 bytes=512' before SIGKILL" >&2
+    exit 1
+fi
+if grep -E -q '^work: ok ' "$pc_log1"; then
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 unexpectedly printed work: ok before SIGKILL" >&2
+    exit 1
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-fat "$pc_img"; then
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 FAT16 structural check failed after mid-write SIGKILL" >&2
+    exit 1
+fi
+if command -v fsck.fat >/dev/null 2>&1; then
+    # mkfat16.py sets BPB label 'CTOSFAT16' without a root-dir volume-label
+    # entry (PROBE is fixed at dirent 0); reject any other fsck.fat finding.
+    fsck_out=$(fsck.fat -n "$pc_img" 2>&1 || true)
+    fsck_err=$(printf '%s
+' "$fsck_out" | grep -Ev '^(fsck\.fat |Label in boot sector is .CTOSFAT16., but there is no volume label in root directory\.|  Auto-removing label from boot sector\.|Leaving filesystem unchanged\.|/.*: [0-9]+ files, [0-9]+/[0-9]+ clusters|$)' || true)
+    if [ -n "$fsck_err" ]; then
+        printf '%s
+' "$fsck_out" >&2
+        rm -rf "$pc_dir"
+        echo "qemu-smoke: ADR-114 R3.4 fsck.fat -n reported structural error after mid-write SIGKILL" >&2
+        exit 1
+    fi
+fi
+pc_ws=$(python3 "$ROOT/scripts/mkfat16.py" --work-state "$pc_golden" "$pc_img")
+if ! echo "$pc_ws" | grep -E -q '^mkfat16: work-state workout=old live=1 tmp=1$'; then
+    echo "$pc_ws" >&2
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 expected workout=old live=1 tmp=1 after mid-write SIGKILL" >&2
+    exit 1
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-worktmp-partial 512 "$pc_img"; then
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 /worktmp after mid-write SIGKILL was not 512 B incomplete" >&2
+    exit 1
+fi
+if python3 "$ROOT/scripts/mkfat16.py" --check-workout "$pc_golden" "$pc_img" >/dev/null 2>&1; then
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 --check-workout accepted incomplete mid-write image" >&2
+    exit 1
+fi
+# Reboot normal default kernel on the exact same disk image.
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$pc_img" CTOS_QEMU_STOP_AT="workapp: ok" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$pc_log2" 2>&1
+set -e
+pc_prefix=$(tail -n 1 "$pc_golden" | sed 's/^ok=\([0-9]*\) rejected=\([0-9]*\)$/work: ok records=\1 rejected=\2 ticks=/')
+if ! grep -E -q "^${pc_prefix}[1-9][0-9]*[[:space:]]*$" "$pc_log2"; then
+    tail -n 30 "$pc_log2" >&2
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 reboot recovery missing '${pc_prefix}<n>'" >&2
+    exit 1
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-fat "$pc_img"; then
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 FAT16 structural check failed after reboot recovery" >&2
+    exit 1
+fi
+if command -v fsck.fat >/dev/null 2>&1; then
+    # mkfat16.py sets BPB label 'CTOSFAT16' without a root-dir volume-label
+    # entry (PROBE is fixed at dirent 0); reject any other fsck.fat finding.
+    fsck_out=$(fsck.fat -n "$pc_img" 2>&1 || true)
+    fsck_err=$(printf '%s
+' "$fsck_out" | grep -Ev '^(fsck\.fat |Label in boot sector is .CTOSFAT16., but there is no volume label in root directory\.|  Auto-removing label from boot sector\.|Leaving filesystem unchanged\.|/.*: [0-9]+ files, [0-9]+/[0-9]+ clusters|$)' || true)
+    if [ -n "$fsck_err" ]; then
+        printf '%s
+' "$fsck_out" >&2
+        rm -rf "$pc_dir"
+        echo "qemu-smoke: ADR-114 R3.4 fsck.fat -n reported structural error after reboot recovery" >&2
+        exit 1
+    fi
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-workout "$pc_golden" "$pc_img"; then
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 reboot recovery /workout != golden or /worktmp still present" >&2
+    exit 1
+fi
+# Negative controls for --check-fat: FAT2 mirror corruption and cluster cycle must fail closed.
+cp -f "$pc_img" "$pc_dir/bad-mirror.img"
+python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[512+32*512+4]^=0xFF; open(p,"wb").write(b)' "$pc_dir/bad-mirror.img"
+if python3 "$ROOT/scripts/mkfat16.py" --check-fat "$pc_dir/bad-mirror.img" >/dev/null 2>&1; then
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 --check-fat failed to catch FAT1!=FAT2 mirror corruption" >&2
+    exit 1
+fi
+cp -f "$pc_img" "$pc_dir/bad-cycle.img"
+python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[512+2*2:512+2*2+2]=b"\x02\x00"; b[512+32*512+2*2:512+32*512+2*2+2]=b"\x02\x00"; open(p,"wb").write(b)' "$pc_dir/bad-cycle.img"
+if python3 "$ROOT/scripts/mkfat16.py" --check-fat "$pc_dir/bad-cycle.img" >/dev/null 2>&1; then
+    rm -rf "$pc_dir"
+    echo "qemu-smoke: ADR-114 R3.4 --check-fat failed to catch cluster cycle corruption" >&2
+    exit 1
+fi
+rm -rf "$pc_dir"
+echo "qemu-smoke: ADR-114 R4c / R3.4 host-side mid-write power-cut recovery ok (SIGKILL after fs_write#1 512B partial /worktmp, old /workout intact, FAT16 consistent, reboot recovered golden /workout, mirror+cycle negatives caught)"
 
 echo "qemu-smoke: ok"

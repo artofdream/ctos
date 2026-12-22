@@ -59,9 +59,10 @@ const MAX_PAGES: usize = 8;
 pub(crate) const DEFAULT_APP_MAX_PAGES: usize = 3;
 pub(crate) const DEFAULT_APP_MAX_HANDLES: u32 = syscall::DEFAULT_APP_MAX_HANDLES;
 pub(crate) const DEFAULT_APP_MAX_CPU_TICKS: u64 = 200;
+pub(crate) const DEFAULT_APP_MAX_OUTPUT_BYTES: u64 = syscall::DEFAULT_APP_MAX_OUTPUT_BYTES;
 
-/// ADR-114 R4b: explicit per-app resource limits enforced by the loader and
-/// lower-EL handlers for KIND_APP runs.
+/// ADR-114 R4b / R4c: explicit per-app resource limits enforced by the loader
+/// and lower-EL handlers for KIND_APP runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AppLimits {
     /// Max total 4 KiB physical frames (PT_LOAD pages + 1 stack page).
@@ -70,6 +71,8 @@ pub(crate) struct AppLimits {
     pub max_handles: u32,
     /// Max lower-EL CNTP timer ticks before the kernel preempts the app.
     pub max_cpu_ticks: u64,
+    /// Max cumulative bytes written across all SYS_FS_WRITE calls (FAT16 + memfs).
+    pub max_output_bytes: u64,
 }
 
 impl AppLimits {
@@ -78,6 +81,7 @@ impl AppLimits {
             max_pages: DEFAULT_APP_MAX_PAGES,
             max_handles: DEFAULT_APP_MAX_HANDLES,
             max_cpu_ticks: DEFAULT_APP_MAX_CPU_TICKS,
+            max_output_bytes: DEFAULT_APP_MAX_OUTPUT_BYTES,
         }
     }
 }
@@ -686,6 +690,7 @@ pub(crate) fn run_image_expecting_uart_range(
     crate::wvserror::before_eret();
     syscall::app_run_begin();
     syscall::set_app_handle_limit(limits.max_handles);
+    syscall::set_app_output_limit(limits.max_output_bytes);
     timer::arm_app_tick();
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
@@ -742,6 +747,7 @@ pub(crate) fn run_image_status_with_limits(elf: &[u8], limits: AppLimits) -> Opt
     el0::arm_app_cpu_budget(limits.max_cpu_ticks);
     syscall::app_run_begin();
     syscall::set_app_handle_limit(limits.max_handles);
+    syscall::set_app_output_limit(limits.max_output_bytes);
     timer::arm_app_tick();
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
@@ -1320,6 +1326,114 @@ pub(crate) fn build_handle_quota_elf() -> Vec<u8> {
         movz(0, 7),
         svc(syscall::SYS_EXIT),
         // 8. exit(0)
+        movz(0, 0),
+        svc(syscall::SYS_EXIT),
+    ];
+    build_app_elf(Some(&ro), &insns)
+}
+
+/// ADR-114 R4c: EL0 app that exercises the per-app cumulative output-bytes
+/// quota across FAT16 + memfs (max_output_bytes = 32):
+/// 1. fs_create("/worktmp") + fs_write(16 B) -> must return 16
+/// 2. fs_create("/memout")  + fs_write(16 B) -> must return 16 (total = 32 B)
+/// 3. fs_write(fd_fat, 16 B)                 -> must be refused (0)
+/// 4. fs_write(fd_mem,  1 B)                 -> must be refused (0)
+/// 5. fs_close(fd_mem), fs_unlink("/memout"), fs_close(fd_fat), exit(0)
+/// Leaves /worktmp intact at 16 bytes for the caller to verify and unlink.
+#[cfg(test)]
+pub(crate) fn build_output_quota_elf() -> Vec<u8> {
+    let mut ro = [0u8; 64];
+    ro[0..8].copy_from_slice(b"/worktmp");
+    ro[16..23].copy_from_slice(b"/memout");
+    ro[32..48].copy_from_slice(b"0123456789abcdef");
+
+    let map_hi16 = ((paging::MAP_WINDOW >> 16) & 0xffff) as u32;
+    let movz = |rd: u32, imm16: u32| 0xD280_0000u32 | (imm16 << 5) | rd;
+    let movz16 = |rd: u32, hi16: u32| 0xD2A0_0000u32 | (hi16 << 5) | rd;
+    let add_imm = |rd: u32, rn: u32, imm12: u32| 0x9100_0000u32 | (imm12 << 10) | (rn << 5) | rd;
+    let sub_imm = |rd: u32, rn: u32, imm12: u32| 0xD100_0000u32 | (imm12 << 10) | (rn << 5) | rd;
+    let mov_r = |rd: u32, rm: u32| 0xAA00_03E0u32 | (rm << 16) | rd;
+    let svc = |nr: u64| 0xD400_0001u32 | ((nr as u32) << 5);
+    let cbz_x0_skip2 = 0xB400_0060u32; // CBZ X0, +3 insns
+    let cbnz_x0_skip2 = 0xB500_0060u32; // CBNZ X0, +3 insns
+
+    let insns = [
+        // 1. fd1 = fs_create("/worktmp", 8) -> != 0
+        movz16(0, map_hi16),
+        movz(1, 8),
+        svc(syscall::SYS_FS_CREATE),
+        cbnz_x0_skip2,
+        movz(0, 1),
+        svc(syscall::SYS_EXIT),
+        mov_r(19, 0),
+        // 2. fs_write(fd1, ro+32, 16) -> must return 16
+        mov_r(0, 19),
+        movz16(1, map_hi16),
+        add_imm(1, 1, 32),
+        movz(2, 16),
+        svc(syscall::SYS_FS_WRITE),
+        sub_imm(0, 0, 16),
+        cbz_x0_skip2,
+        movz(0, 2),
+        svc(syscall::SYS_EXIT),
+        // 3. fd2 = fs_create("/memout", 7) -> != 0
+        movz16(0, map_hi16),
+        add_imm(0, 0, 16),
+        movz(1, 7),
+        svc(syscall::SYS_FS_CREATE),
+        cbnz_x0_skip2,
+        movz(0, 3),
+        svc(syscall::SYS_EXIT),
+        mov_r(20, 0),
+        // 4. fs_write(fd2, ro+32, 16) -> must return 16 (total = 32)
+        mov_r(0, 20),
+        movz16(1, map_hi16),
+        add_imm(1, 1, 32),
+        movz(2, 16),
+        svc(syscall::SYS_FS_WRITE),
+        sub_imm(0, 0, 16),
+        cbz_x0_skip2,
+        movz(0, 4),
+        svc(syscall::SYS_EXIT),
+        // 5. 3rd write: fs_write(fd1, ro+32, 16) -> must be refused (0)
+        mov_r(0, 19),
+        movz16(1, map_hi16),
+        add_imm(1, 1, 32),
+        movz(2, 16),
+        svc(syscall::SYS_FS_WRITE),
+        cbz_x0_skip2,
+        movz(0, 5),
+        svc(syscall::SYS_EXIT),
+        // 6. 4th write: fs_write(fd2, ro+32, 1) -> must be refused (0)
+        mov_r(0, 20),
+        movz16(1, map_hi16),
+        add_imm(1, 1, 32),
+        movz(2, 1),
+        svc(syscall::SYS_FS_WRITE),
+        cbz_x0_skip2,
+        movz(0, 6),
+        svc(syscall::SYS_EXIT),
+        // 7. fs_close(fd2) -> 0
+        mov_r(0, 20),
+        svc(syscall::SYS_FS_CLOSE),
+        cbz_x0_skip2,
+        movz(0, 7),
+        svc(syscall::SYS_EXIT),
+        // 8. fs_unlink("/memout", 7) -> 0
+        movz16(0, map_hi16),
+        add_imm(0, 0, 16),
+        movz(1, 7),
+        svc(syscall::SYS_FS_UNLINK),
+        cbz_x0_skip2,
+        movz(0, 8),
+        svc(syscall::SYS_EXIT),
+        // 9. fs_close(fd1) -> 0
+        mov_r(0, 19),
+        svc(syscall::SYS_FS_CLOSE),
+        cbz_x0_skip2,
+        movz(0, 9),
+        svc(syscall::SYS_EXIT),
+        // 10. exit(0)
         movz(0, 0),
         svc(syscall::SYS_EXIT),
     ];

@@ -376,22 +376,97 @@ fn mov_reg(rd: u32, rn: u32) -> u32 {
 /// allowed for a loader-launched KIND_APP (/workapp uses 2).
 pub const DEFAULT_APP_MAX_HANDLES: u32 = 2;
 
-/// ADR-114 R3c / R4b: per-run state for containing a virtual SError or
-/// enforcing per-app handle limits on one app.
+/// ADR-114 R4c: default per-app cumulative output-byte quota across all
+/// SYS_FS_WRITE calls (FAT16 + memfs) in one KIND_APP run (64 KiB,
+/// matching FAT_FILE_MAX while strictly bounding total bytes across files).
+pub const DEFAULT_APP_MAX_OUTPUT_BYTES: u64 = 65_536;
+
+/// ADR-114 R3c / R4b / R4c: per-run state for containing a virtual SError or
+/// enforcing per-app handle and output-byte limits on one app.
 static APP_KEEP: AtomicU64 = AtomicU64::new(0);
 static APP_KILLED: AtomicBool = AtomicBool::new(false);
 static APP_HANDLE_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_APP_MAX_HANDLES as u64);
 static APP_HANDLE_LIMIT_HITS: AtomicU64 = AtomicU64::new(0);
+static APP_OUTPUT_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_APP_MAX_OUTPUT_BYTES);
+static APP_OUTPUT_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static APP_OUTPUT_LIMIT_HITS: AtomicU64 = AtomicU64::new(0);
 
-/// ADR-114 R3c / R4b: called by the loader just before an EL0 run: remember
-/// which handles the kernel already holds, reset killed state, and restore
-/// the default per-app handle quota.
+#[cfg(feature = "workapp-powercut-cue")]
+static WORKAPP_POWERCUT_TARGET: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "workapp-powercut-cue")]
+static WORKAPP_POWERCUT_WRITES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "workapp-powercut-cue")]
+static WORKAPP_POWERCUT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// ADR-114 R4c / R3.4: arm the opt-in mid-write power-cut cue for /workapp.
+#[cfg(feature = "workapp-powercut-cue")]
+pub fn arm_workapp_powercut_after_writes(n: u64) {
+    WORKAPP_POWERCUT_WRITES.store(0, Ordering::SeqCst);
+    WORKAPP_POWERCUT_BYTES.store(0, Ordering::SeqCst);
+    WORKAPP_POWERCUT_TARGET.store(n, Ordering::SeqCst);
+}
+
+#[cfg(feature = "workapp-powercut-cue")]
+pub fn disarm_workapp_powercut() {
+    WORKAPP_POWERCUT_TARGET.store(0, Ordering::SeqCst);
+}
+
+/// ADR-114 R3c / R4b / R4c: called by the loader just before an EL0 run:
+/// remember which handles the kernel already holds, reset killed state, and
+/// restore the default per-app handle and output-byte quotas.
 pub fn app_run_begin() {
     let (f, m) = vfs::handle_masks();
     APP_KEEP.store(((f as u64) << 8) | m as u64, Ordering::SeqCst);
     APP_KILLED.store(false, Ordering::SeqCst);
     APP_HANDLE_LIMIT.store(DEFAULT_APP_MAX_HANDLES as u64, Ordering::SeqCst);
     APP_HANDLE_LIMIT_HITS.store(0, Ordering::SeqCst);
+    APP_OUTPUT_LIMIT.store(DEFAULT_APP_MAX_OUTPUT_BYTES, Ordering::SeqCst);
+    APP_OUTPUT_WRITTEN.store(0, Ordering::SeqCst);
+    APP_OUTPUT_LIMIT_HITS.store(0, Ordering::SeqCst);
+}
+
+/// ADR-114 R4c: override the per-app cumulative output-byte cap for the
+/// upcoming EL0 app run (0 disables the cap).
+pub fn set_app_output_limit(max_bytes: u64) {
+    APP_OUTPUT_LIMIT.store(max_bytes, Ordering::SeqCst);
+}
+
+/// ADR-114 R4c: cumulative bytes written via SYS_FS_WRITE during the last
+/// EL0 app run (across both FAT16 and memfs).
+#[allow(dead_code)]
+pub fn app_output_written() -> u64 {
+    APP_OUTPUT_WRITTEN.load(Ordering::SeqCst)
+}
+
+/// ADR-114 R4c: number of times the per-app output-byte quota refused a
+/// SYS_FS_WRITE during the last EL0 app run.
+#[allow(dead_code)]
+pub fn app_output_limit_hits() -> u64 {
+    APP_OUTPUT_LIMIT_HITS.load(Ordering::SeqCst)
+}
+
+/// ADR-114 R4c: enforce per-app cumulative output-byte quota for KIND_APP runs.
+/// Returns true if want more bytes may be written, false if refused.
+fn check_app_output_quota(want: u64) -> bool {
+    if !el0::is_app() {
+        return true;
+    }
+    let max = APP_OUTPUT_LIMIT.load(Ordering::SeqCst);
+    if max == 0 {
+        return true;
+    }
+    let written = APP_OUTPUT_WRITTEN.load(Ordering::SeqCst);
+    if written.saturating_add(want) > max {
+        APP_OUTPUT_LIMIT_HITS.fetch_add(1, Ordering::SeqCst);
+        let mut u = uart::raw();
+        let _ = writeln!(
+            u,
+            "el0: app-limit kind=output written={} want={} max={}",
+            written, want, max
+        );
+        return false;
+    }
+    true
 }
 
 /// ADR-114 R4b: override the per-app concurrent handle cap for the upcoming
@@ -599,10 +674,32 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
             let ptr = ctx.x[1];
             let len = ctx.x[2];
             let mut tmp = [0u8; FS_IO_MAX as usize];
-            let n = match copy_user_max(ptr, len as usize, &mut tmp, FS_IO_MAX)
-                .and_then(|n| vfs::write(fd, &tmp[..n]).ok())
-            {
-                Some(n) => n as u64,
+            let n = match copy_user_max(ptr, len as usize, &mut tmp, FS_IO_MAX) {
+                Some(want) if want > 0 && !check_app_output_quota(want as u64) => 0,
+                Some(want) => match vfs::write(fd, &tmp[..want]).ok() {
+                    Some(w) => {
+                        if el0::is_app() {
+                            APP_OUTPUT_WRITTEN.fetch_add(w as u64, Ordering::SeqCst);
+                            #[cfg(feature = "workapp-powercut-cue")]
+                            {
+                                let target = WORKAPP_POWERCUT_TARGET.load(Ordering::SeqCst);
+                                if target > 0 && w > 0 {
+                                    let writes = WORKAPP_POWERCUT_WRITES.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let bytes = WORKAPP_POWERCUT_BYTES.fetch_add(w as u64, Ordering::SeqCst) + w as u64;
+                                    if writes >= target {
+                                        let mut u = uart::raw();
+                                        let _ = writeln!(u, "workcut: mid-write writes={} bytes={}", writes, bytes);
+                                        loop {
+                                            core::hint::spin_loop();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        w as u64
+                    }
+                    None => 0,
+                },
                 None => 0,
             };
             FS_WRITE.store(n, Ordering::SeqCst);
