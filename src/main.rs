@@ -212,7 +212,9 @@ extern "C" fn kernel_main_high() -> ! {
             gic::init();
             if smp::observe_s4() {
                 if smp::observe_s5() {
-                    let _ = smp::observe_s6();
+                    if smp::observe_s6() {
+                        let _ = smp::observe_s7();
+                    }
                 }
                 let _ = smp::finish_cpu1_fatal();
             }

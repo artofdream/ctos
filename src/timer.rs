@@ -149,6 +149,16 @@ pub fn stop() {
     write_ctl(0);
 }
 
+/// ADR-117 (S7, `smp2-probe`): arm this core's CNTP timer for a single
+/// long-period wakeup (bounded WFI safety watchdog) without altering `INTERVAL`.
+#[cfg(feature = "smp2-probe")]
+pub fn arm_oneshot(ticks: u64) {
+    gic::enable_ppi(PPI);
+    write_ctl(0);
+    write_tval(ticks.max(INTERVAL_MIN));
+    write_ctl(1);
+}
+
 /// Rearm CNTP with a short TVAL so an EL0 `WFI` can take a lower-EL IRQ (ADR-040).
 pub fn arm_soon() {
     let iv = interval().saturating_div(10).max(INTERVAL_MIN);

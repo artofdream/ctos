@@ -68,6 +68,11 @@ asid-reserve-drop-probe = ["smp2-probe"]
 # never fires on either core; the S6 probe must report no preemption and
 # withhold its ok line (smp: s6 missed no-preempt ...).
 preempt-no-irq-probe = ["smp2-probe"]
+# ADR-117 S7 negative: suppress GICv2 GICD_SGIR sends while the target core
+# sleeps in WFI; the S7 probe must observe zero SGI receipts (exiting only
+# via the bounded CNTP safety watchdog), print `smp: s7 missed no-ipi ...`,
+# and withhold `smp: ok cpu0+cpu1 s7 ...`.
+sgi-no-ipi-probe = ["smp2-probe"]
 # ADR-087 negative probe: leave one planted identity page (VIRT_RAM_BASE)
 # in kernel TTBR0 before the identity inventory. The walk must print
 # `ident: inv-leak` and withhold `ident: inv-ok` / `ident: ok`.

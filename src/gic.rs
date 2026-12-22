@@ -4,6 +4,9 @@
 //! CPU interface `0x0801_0000`. This is not a GICv3 redistributor driver
 //! and not a Raspberry Pi interrupt controller. See ADR-006.
 
+#[cfg(feature = "smp2-probe")]
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::timer;
 use crate::uart;
 
@@ -16,6 +19,8 @@ const GICD_CTLR: usize = 0x000;
 const GICD_TYPER: usize = 0x004;
 const GICD_ISENABLER: usize = 0x100;
 const GICD_IPRIORITYR: usize = 0x400;
+#[cfg(feature = "smp2-probe")]
+const GICD_SGIR: usize = 0xf00;
 
 const GICC_CTLR: usize = 0x000;
 const GICC_PMR: usize = 0x004;
@@ -26,7 +31,24 @@ const GICD_CTLR_ENABLE: u32 = 1;
 const GICC_CTLR_ENABLE: u32 = 1;
 const GICC_PMR_ALLOW_ALL: u32 = 0xff;
 const PPI_PRIORITY: u8 = 0xa0;
+#[cfg(feature = "smp2-probe")]
+const SGI_PRIORITY: u8 = 0x90;
 const SPURIOUS_ID: u32 = 1023;
+
+/// ADR-117 (S7, `smp2-probe`): dedicated GICv2 SGI ID for cross-core
+/// reschedule wakeups (SGIs are 0..=15; #1 avoids #0).
+#[cfg(feature = "smp2-probe")]
+pub const RESCHED_SGI_ID: u32 = 1;
+
+#[cfg(feature = "smp2-probe")]
+static PER_CPU_SGI_SENT: [AtomicU64; crate::percpu::NCPU] =
+    [const { AtomicU64::new(0) }; crate::percpu::NCPU];
+#[cfg(feature = "smp2-probe")]
+static PER_CPU_SGI_RECEIVED: [AtomicU64; crate::percpu::NCPU] =
+    [const { AtomicU64::new(0) }; crate::percpu::NCPU];
+#[cfg(feature = "smp2-probe")]
+static PER_CPU_LAST_SGI_SRC: [AtomicU64; crate::percpu::NCPU] =
+    [const { AtomicU64::new(u64::MAX) }; crate::percpu::NCPU];
 
 unsafe fn write32(base: usize, offset: usize, value: u32) {
     core::ptr::write_volatile((crate::paging::mmio_va(base) + offset) as *mut u32, value);
@@ -110,6 +132,51 @@ pub fn enable_ppi(id: u32) {
     dsb_ish();
 }
 
+/// ADR-117 (S7, `smp2-probe`): enable one SGI (0..=15) on this CPU interface.
+#[cfg(feature = "smp2-probe")]
+pub fn enable_sgi(id: u32) {
+    assert!(id < 16, "not an SGI");
+    unsafe {
+        write8(GICD_BASE, GICD_IPRIORITYR + id as usize, SGI_PRIORITY);
+        write32(GICD_BASE, GICD_ISENABLER, 1 << id);
+    }
+    dsb_ish();
+}
+
+/// ADR-117 (S7, `smp2-probe`): send a Group-0 SGI (`id` in 0..=15) to one
+/// target CPU via GICv2 `GICD_SGIR` (TargetListFilter=0b00).
+#[cfg(feature = "smp2-probe")]
+pub fn send_sgi(target_cpu: usize, id: u32) {
+    assert!(id < 16, "not an SGI");
+    assert!(target_cpu < 8, "GICv2 CPUTargetList is 8 bits");
+    let val = ((1u32 << target_cpu) << 16) | (id & 0x0f);
+    unsafe {
+        // Order prior stores (e.g. runq enqueue) before SGI delivery.
+        core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+        write32(GICD_BASE, GICD_SGIR, val);
+    }
+    dsb_ish();
+    if id == RESCHED_SGI_ID {
+        let cpu = crate::percpu::id();
+        PER_CPU_SGI_SENT[cpu].fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "smp2-probe")]
+pub fn sgi_sent_count(cpu: usize) -> u64 {
+    PER_CPU_SGI_SENT[cpu.min(crate::percpu::NCPU - 1)].load(Ordering::SeqCst)
+}
+
+#[cfg(feature = "smp2-probe")]
+pub fn sgi_received_count(cpu: usize) -> u64 {
+    PER_CPU_SGI_RECEIVED[cpu.min(crate::percpu::NCPU - 1)].load(Ordering::SeqCst)
+}
+
+#[cfg(feature = "smp2-probe")]
+pub fn last_sgi_src(cpu: usize) -> u64 {
+    PER_CPU_LAST_SGI_SRC[cpu.min(crate::percpu::NCPU - 1)].load(Ordering::SeqCst)
+}
+
 pub fn ack() -> u32 {
     unsafe { read32(GICC_BASE, GICC_IAR) }
 }
@@ -133,14 +200,27 @@ pub fn unmask_irqs() {
     }
 }
 
-/// Acknowledge, dispatch the timer PPI, then EOI. Uses raw UART only.
+/// Acknowledge, dispatch the timer PPI (and S7 reschedule SGI under
+/// `smp2-probe`), then EOI. Uses raw UART only.
 pub fn handle_irq() {
     let iar = ack();
     let id = iar & 0x3ff;
     if id == timer::PPI {
         timer::on_interrupt();
-    } else if id <= SPURIOUS_ID {
-        uart::write_str_raw("irq: unexpected\n");
+    } else {
+        #[cfg(feature = "smp2-probe")]
+        if id == RESCHED_SGI_ID {
+            let cpu = crate::percpu::id();
+            let src = ((iar >> 10) & 0x7) as u64;
+            PER_CPU_LAST_SGI_SRC[cpu].store(src, Ordering::SeqCst);
+            PER_CPU_SGI_RECEIVED[cpu].fetch_add(1, Ordering::SeqCst);
+        } else if id <= SPURIOUS_ID {
+            uart::write_str_raw("irq: unexpected\n");
+        }
+        #[cfg(not(feature = "smp2-probe"))]
+        if id <= SPURIOUS_ID {
+            uart::write_str_raw("irq: unexpected\n");
+        }
     }
     if id < 1020 {
         eoi(iar);

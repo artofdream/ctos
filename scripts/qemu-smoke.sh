@@ -163,6 +163,10 @@ smp2_check() {
               '^smp: s6 ticks cpu0=[1-9][0-9]* cpu1=[1-9][0-9]*[[:space:]]*$' \
               '^smp: s6 preempt cpu0=[1-9][0-9]* cpu1=[1-9][0-9]* migrations=[1-9][0-9]* done=3/3 viol=0[[:space:]]*$' \
               '^smp: ok cpu0\+cpu1 s6 preempt=irq ticks=percpu migrated=yes[[:space:]]*$' \
+              '^smp: s7 go cpu0\+cpu1 sgi=1[[:space:]]*$' \
+              '^smp: s7 wake cpu0->cpu1 sgi=1 sent=1 recv=1 src=0 ticks=0 task=ok[[:space:]]*$' \
+              '^smp: s7 wake cpu1->cpu0 sgi=1 sent=1 recv=1 src=1 ticks=0 task=ok[[:space:]]*$' \
+              '^smp: ok cpu0\+cpu1 s7 ipi=sgi1 wfi=yes bidir=yes timer_ticks=0 done=2/2 viol=0[[:space:]]*$' \
               '^el0: ok[[:space:]]*$' \
               '^svc: ok[[:space:]]*$' \
               '^el0: sys-ptr ok[[:space:]]*$' \
@@ -199,11 +203,11 @@ smp2_check() {
     # Console lock (ADR-102): every line that mentions `smp:` must be one
     # whole known line. A torn or interleaved line fails closed.
     if tr -d '\r' <"$1" | grep -a 'smp:' | grep -a -v -E -x \
-        'smp: (boot \(ADR-100 opt-in\)|cpu0 mpidr=0x[0-9a-f]{16}|secondary up mpidr=0x[0-9a-f]{16}|cpu_on target=0x1 rc=-?[0-9]+|ok cpu1 mpidr=0x[0-9a-f]{16} up|tick cpu[01] [0-3]|cpu1 regs mmu=[01] pan=[01] span=[01] vbar=(own|other) sp=(own|other) pc=(high|low) mpidr=0x[0-9a-f]{16}|cpu1 exc brk handled esr=0x[0-9a-f]+ elr=brk handler-pan=1 vbar=own|ok cpu1 s2 mmu-on pan=1 span=0 vbar=own exc=handled console=locked|xtlb cpu1 fault ec=0x25 dfsc=trans-l[0-3] far=window own-vectors|xtlb unmap cpu0 → cpu1 fault|s4 go cpu1|cpu1 kernel-mode tpidr=(percpu1|missing) vbar=(kernel|other) spsel=[01] sp=(own-thread|other) pan=[01] span=[01] cpu=[01]|cpu1 probe [a-z0-9-]+ (ok|missed) cpu=1|cpu1 probes (ok n=[0-9]+ cpu=1|missed failed=[0-9]+ n=[0-9]+)|asidgen alloc cpu0\+cpu1 n=[0-9]+ (unique|duplicate) range=(3\.\.=255|bad) gens=[0-9]+ rollovers=[0-9]+|asidgen rollover gen [0-9]+->[0-9]+ asid [0-9]+ reissued \(flush=(vmalle1is|local)\)|asidgen cpu1 fault ec=0x25 dfsc=trans-l[0-3] gen-seen=[0-9]+ cpu=1|asidgen cpu1 read the retired page under the reissued asid cpu=1|asidgen reissue cpu0 rollover → cpu1 fault|asidgen leak|ok cpu1 s4 percpu=tpidr el0=cpu1 probes=[0-9]+ asidgen=unique,rollover-is|s4 missed .*|s5 guards unmapped thread,exc,fatal cpu=1|s5 go cpu0\+cpu1|s5 cpu1 hold asid=[0-9]+ still-active=(yes|no) run=(ok|missed) cpu=1|s5 asid reissued while running cpu=1 asid=[0-9]+|s5 cpu1 fatal nested stack=own cpu=1|s5 cpu1 fatal missed seen=[0-9]+|s5 runs cpu0=[0-9]+ cpu1=[0-9]+ rollover=(yes|no) reissued=(yes|no) reach=(ok|missed) xo=(ok|missed) viol=[0-9]+|ok cpu0\+cpu1 s5 runq=locked asid=reserved concurrent=el0 reach,t2t,xo|s5 missed|s5 reach .*|s5 t2t .*|s5 xo .*|s5 guard .*|s6 go cpu0\+cpu1 tasks=[0-9]+|s6 ticks cpu0=[0-9]+ cpu1=[0-9]+|s6 preempt cpu0=[0-9]+ cpu1=[0-9]+ migrations=[0-9]+ done=[0-9]+/[0-9]+ viol=[0-9]+|ok cpu0\+cpu1 s6 preempt=irq ticks=percpu migrated=yes|s6 missed.*|done)' >/dev/null; then
+        'smp: (boot \(ADR-100 opt-in\)|cpu0 mpidr=0x[0-9a-f]{16}|secondary up mpidr=0x[0-9a-f]{16}|cpu_on target=0x1 rc=-?[0-9]+|ok cpu1 mpidr=0x[0-9a-f]{16} up|tick cpu[01] [0-3]|cpu1 regs mmu=[01] pan=[01] span=[01] vbar=(own|other) sp=(own|other) pc=(high|low) mpidr=0x[0-9a-f]{16}|cpu1 exc brk handled esr=0x[0-9a-f]+ elr=brk handler-pan=1 vbar=own|ok cpu1 s2 mmu-on pan=1 span=0 vbar=own exc=handled console=locked|xtlb cpu1 fault ec=0x25 dfsc=trans-l[0-3] far=window own-vectors|xtlb unmap cpu0 → cpu1 fault|s4 go cpu1|cpu1 kernel-mode tpidr=(percpu1|missing) vbar=(kernel|other) spsel=[01] sp=(own-thread|other) pan=[01] span=[01] cpu=[01]|cpu1 probe [a-z0-9-]+ (ok|missed) cpu=1|cpu1 probes (ok n=[0-9]+ cpu=1|missed failed=[0-9]+ n=[0-9]+)|asidgen alloc cpu0\+cpu1 n=[0-9]+ (unique|duplicate) range=(3\.\.=255|bad) gens=[0-9]+ rollovers=[0-9]+|asidgen rollover gen [0-9]+->[0-9]+ asid [0-9]+ reissued \(flush=(vmalle1is|local)\)|asidgen cpu1 fault ec=0x25 dfsc=trans-l[0-3] gen-seen=[0-9]+ cpu=1|asidgen cpu1 read the retired page under the reissued asid cpu=1|asidgen reissue cpu0 rollover → cpu1 fault|asidgen leak|ok cpu1 s4 percpu=tpidr el0=cpu1 probes=[0-9]+ asidgen=unique,rollover-is|s4 missed .*|s5 guards unmapped thread,exc,fatal cpu=1|s5 go cpu0\+cpu1|s5 cpu1 hold asid=[0-9]+ still-active=(yes|no) run=(ok|missed) cpu=1|s5 asid reissued while running cpu=1 asid=[0-9]+|s5 cpu1 fatal nested stack=own cpu=1|s5 cpu1 fatal missed seen=[0-9]+|s5 runs cpu0=[0-9]+ cpu1=[0-9]+ rollover=(yes|no) reissued=(yes|no) reach=(ok|missed) xo=(ok|missed) viol=[0-9]+|ok cpu0\+cpu1 s5 runq=locked asid=reserved concurrent=el0 reach,t2t,xo|s5 missed|s5 reach .*|s5 t2t .*|s5 xo .*|s5 guard .*|s6 go cpu0\+cpu1 tasks=[0-9]+|s6 ticks cpu0=[0-9]+ cpu1=[0-9]+|s6 preempt cpu0=[0-9]+ cpu1=[0-9]+ migrations=[0-9]+ done=[0-9]+/[0-9]+ viol=[0-9]+|ok cpu0\+cpu1 s6 preempt=irq ticks=percpu migrated=yes|s6 missed.*|s7 go cpu0\+cpu1 sgi=[0-9]+|s7 wake cpu0->cpu1 sgi=[0-9]+ sent=[0-9]+ recv=[0-9]+ src=(0|1|none) ticks=[0-9]+ task=(ok|missed)|s7 wake cpu1->cpu0 sgi=[0-9]+ sent=[0-9]+ recv=[0-9]+ src=(0|1|none) ticks=[0-9]+ task=(ok|missed)|ok cpu0\+cpu1 s7 ipi=sgi[0-9]+ wfi=yes bidir=yes timer_ticks=0 done=2/2 viol=0|s7 missed.*|done)' >/dev/null; then
         echo "qemu-smoke: smp2 unexpected or torn smp: line (ADR-102 console lock)" >&2
         return 1
     fi
-    if grep -a -q -E "smp: (cpu1 (missed|s2 missed|pan lost|vbar mismatch|mmu missed|exc missed|probe [a-z0-9-]+ missed|probes missed)|xtlb (leak|missed|cpu1 (first|other|read after))|s4 missed|asidgen (leak|missed|cpu1 (first|slot|other|read))|s5 missed|s5 asid reissued while running|s6 missed)" "$1"; then
+    if grep -a -q -E "smp: (cpu1 (missed|s2 missed|pan lost|vbar mismatch|mmu missed|exc missed|probe [a-z0-9-]+ missed|probes missed)|xtlb (leak|missed|cpu1 (first|other|read after))|s4 missed|asidgen (leak|missed|cpu1 (first|slot|other|read))|s5 missed|s5 asid reissued while running|s6 missed|s7 missed)" "$1"; then
         echo "qemu-smoke: smp2 cpu1 miss line on serial (ADR-100/ADR-102)" >&2
         return 1
     fi
@@ -236,7 +240,7 @@ smp2_smoke() {
     if ! smp2_check "$smp2_log"; then
         rm -f "$smp2_log"; exit 1
     fi
-    echo "qemu-smoke: smp2 ok (-smp 2: S1–S6; cpu1 MMU/PAN/VBAR, xtlb, PerCpu EL0 probes on cpu1, ASID rollover, concurrent EL0 on both cores with reserved ASID + reach/t2t/xo, IRQ-driven cross-core preemption + per-core ticks + migration, cpu1 fatal on own stack, guard pages)"
+    echo "qemu-smoke: smp2 ok (-smp 2: S1–S7; cpu1 MMU/PAN/VBAR, xtlb, PerCpu EL0 probes on cpu1, ASID rollover, concurrent EL0 on both cores with reserved ASID + reach/t2t/xo, IRQ-driven cross-core preemption + per-core ticks + migration, bidirectional GICv2 SGI/IPI WFI reschedule wakeups, cpu1 fatal on own stack, guard pages)"
     smp2_run "$smp2_elf" 1
     if smp2_check "$smp2_log" 2>/dev/null; then
         echo "qemu-smoke: smp2 checker PASSED under -smp 1 (negative test failed, ADR-100)" >&2
@@ -345,6 +349,21 @@ smp2_smoke() {
         rm -f "$smp2_log"; exit 1
     fi
     echo "qemu-smoke: smp2 S6 no-preempt negative caught (checker fails, no-preempt miss line present; fail-closed ok)"
+    # ADR-117 S7 negative: suppress GICv2 GICD_SGIR sends while CPU1 sleeps in
+    # WFI (exits only via the bounded CNTP safety watchdog); checker must fail;
+    # no S7 ok; miss line reports sent0=0 recv1=0.
+    cargo build --features smp2-probe,sgi-no-ipi-probe --target-dir target/smp2-s7-neg
+    smp2_run_dev "target/smp2-s7-neg/aarch64-ctos/debug/ctos" 2
+    if smp2_check "$smp2_log" 2>/dev/null; then
+        echo "qemu-smoke: smp2 checker PASSED on sgi-no-ipi-probe (negative test failed, ADR-117)" >&2
+        rm -f "$smp2_log"; exit 1
+    fi
+    if ! tr -d '\r' <"$smp2_log" | grep -a -E -q '^smp: s7 missed no-ipi sent0=0 recv1=0 ticks1=[1-9][0-9]*[[:space:]]*$' ||
+       tr -d '\r' <"$smp2_log" | grep -a -q -E '^smp: ok cpu0\+cpu1 s7'; then
+        echo "qemu-smoke: sgi-no-ipi-probe did not catch missing SGI wakeup (ADR-117)" >&2
+        rm -f "$smp2_log"; exit 1
+    fi
+    echo "qemu-smoke: smp2 S7 no-ipi negative caught (checker fails, no-ipi miss line present; fail-closed ok)"
     rm -f "$smp2_log"
 }
 if [ "${CTOS_SMP2_ONLY:-0}" = 1 ]; then
