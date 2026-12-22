@@ -211,7 +211,10 @@ extern "C" fn kernel_main_high() -> ! {
             sched::init();
             gic::init();
             if smp::observe_s4() {
-                let _ = smp::observe_s5();
+                if smp::observe_s5() {
+                    let _ = smp::observe_s6();
+                }
+                let _ = smp::finish_cpu1_fatal();
             }
         }
         uart::UART.lock().write_string("smp: done\n");

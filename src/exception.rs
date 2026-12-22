@@ -1186,6 +1186,120 @@ pub unsafe fn eret_to_el0_masked_ttbr(user_pc: u64, user_arg: u64, user_sp: u64,
     eret_to_el0_spsr_ttbr(user_pc, user_arg, user_sp, SPSR_EL0_MASKED, ttbr);
 }
 
+/// ADR-116 (S6, smp2-probe): full EL0 register frame saved on lower-EL timer
+/// preemption and restored on resume (potentially on a different core).
+#[cfg(feature = "smp2-probe")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct El0Frame {
+    pub x: [u64; 30],
+    pub lr: u64,
+    pub elr: u64,
+    pub spsr: u64,
+    pub sp_el0: u64,
+}
+
+#[cfg(feature = "smp2-probe")]
+impl El0Frame {
+    pub const ZERO: Self = Self {
+        x: [0; 30],
+        lr: 0,
+        elr: 0,
+        spsr: 0,
+        sp_el0: 0,
+    };
+
+    pub fn new(elr: u64, sp_el0: u64, irq_enabled: bool) -> Self {
+        Self {
+            x: [0; 30],
+            lr: 0,
+            elr,
+            spsr: if irq_enabled {
+                SPSR_EL0_IRQ_ENABLED
+            } else {
+                SPSR_EL0_MASKED
+            },
+            sp_el0,
+        }
+    }
+}
+
+/// ADR-116 (S6, smp2-probe): enter or resume EL0 from a saved El0Frame
+/// on an explicit TTBR0 (value includes the ASID). Restores all 31 GPRs,
+/// ELR_EL1, SPSR_EL1, and SP_EL0.
+#[cfg(feature = "smp2-probe")]
+pub unsafe fn eret_to_el0_frame_ttbr(frame: &El0Frame, uttbr: u64) {
+    let kslot = crate::paging::to_high_va(crate::paging::identity_pa(EL0_KSP.as_ptr() as u64));
+    let cslot = crate::paging::to_high_va(crate::paging::identity_pa(EL0_CONT.as_ptr() as u64));
+    let fptr = crate::paging::to_high_va(crate::paging::identity_pa(frame as *const El0Frame as u64));
+    core::arch::asm!(
+        "stp x19, x20, [sp, #-16]!",
+        "stp x21, x22, [sp, #-16]!",
+        "stp x23, x24, [sp, #-16]!",
+        "stp x25, x26, [sp, #-16]!",
+        "stp x27, x28, [sp, #-16]!",
+        "stp x29, x30, [sp, #-16]!",
+        "mov x9, sp",
+        "adr x10, 2f",
+        "str x9, [x11]",
+        "str x10, [x12]",
+        "dsb sy",
+        "msr spsel, #1",
+        "ldr x9, [x13, #248]",
+        "msr elr_el1, x9",
+        "ldr x9, [x13, #256]",
+        "msr spsr_el1, x9",
+        "ldr x9, [x13, #264]",
+        "msr sp_el0, x9",
+        "msr ttbr0_el1, x14",
+        "isb",
+        "mov x30, x13",
+        "ldp x0, x1, [x30, #0]",
+        "ldp x2, x3, [x30, #16]",
+        "ldp x4, x5, [x30, #32]",
+        "ldp x6, x7, [x30, #48]",
+        "ldp x8, x9, [x30, #64]",
+        "ldp x10, x11, [x30, #80]",
+        "ldp x12, x13, [x30, #96]",
+        "ldp x14, x15, [x30, #112]",
+        "ldp x16, x17, [x30, #128]",
+        "ldp x18, x19, [x30, #144]",
+        "ldp x20, x21, [x30, #160]",
+        "ldp x22, x23, [x30, #176]",
+        "ldp x24, x25, [x30, #192]",
+        "ldp x26, x27, [x30, #208]",
+        "ldp x28, x29, [x30, #224]",
+        "ldr x30, [x30, #240]",
+        "eret",
+        "2:",
+        "ldp x29, x30, [sp], #16",
+        "ldp x27, x28, [sp], #16",
+        "ldp x25, x26, [sp], #16",
+        "ldp x23, x24, [sp], #16",
+        "ldp x21, x22, [sp], #16",
+        "ldp x19, x20, [sp], #16",
+        inout("x11") kslot => _,
+        inout("x12") cslot => _,
+        inout("x13") fptr => _,
+        inout("x14") uttbr => _,
+        lateout("x0") _,
+        lateout("x1") _,
+        lateout("x2") _,
+        lateout("x3") _,
+        lateout("x4") _,
+        lateout("x5") _,
+        lateout("x6") _,
+        lateout("x7") _,
+        lateout("x8") _,
+        lateout("x9") _,
+        lateout("x10") _,
+        lateout("x15") _,
+        lateout("x16") _,
+        lateout("x17") _,
+        lateout("x18") _,
+    );
+}
+
 unsafe fn eret_to_el0_spsr(user_pc: u64, user_arg: u64, user_sp: u64, spsr: u64) {
     eret_to_el0_spsr_ttbr(user_pc, user_arg, user_sp, spsr, crate::paging::user_ttbr0());
 }
@@ -1717,13 +1831,19 @@ pub extern "C" fn handle_irq(_ctx: &mut ExceptionContext) {
 /// Lower-EL IRQ while standing: handle GIC, then return to EL0 (ADR-040).
 #[no_mangle]
 pub extern "C" fn handle_irq_lower_el(ctx: &mut ExceptionContext) {
-    let ticks_before = crate::timer::tick_count();
+    let ticks_before = crate::timer::tick_count_this_cpu();
     crate::gic::handle_irq();
-    let timer_ticked = crate::timer::tick_count() != ticks_before;
+    let timer_ticked = crate::timer::tick_count_this_cpu() != ticks_before;
     if crate::el0::is_active() {
         if EXPECT_EL0_IRQ.swap(false, Ordering::SeqCst) {
             EL0_IRQ_CAUGHT.store(true, Ordering::SeqCst);
             uart::write_str_raw("el0: irq\n");
+        }
+        #[cfg(feature = "smp2-probe")]
+        if timer_ticked && crate::smp::try_preempt_el0(ctx) {
+            crate::el0::clear_active();
+            return_from_el0(ctx);
+            return;
         }
         if timer_ticked && crate::el0::app_cpu_tick(ctx.elr) {
             crate::timer::stop();
