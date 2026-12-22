@@ -1,6 +1,6 @@
 # ADR-116 — SMP slice S6: IRQ-driven preemption across cores and per-core timer ticks
 
-- Status: **Proposed.** Changes **no claim**.
+- Status: **Accepted** (2026-12-22 CET). Merged via [#211](https://github.com/artofdream/ctos/pull/211) (`f0e216d6`); green `main` CI: [smoke 51056947071](https://github.com/artofdream/ctos/actions/runs/51056947071), [archify-honesty 51056947120](https://github.com/artofdream/ctos/actions/runs/51056947120), [pages 51056947220](https://github.com/artofdream/ctos/actions/runs/51056947220). Changes **no claim** beyond the S6 ledger row; does not widen ADR-091 rev 4 or ADR-106.
 - Date: 2026-12-22
 - Follows: [ADR-100](ADR-100-smp-race-story-plan.md) (SMP plan), [ADR-105](ADR-105-smp-s5-concurrent-el0-runq.md) (S5 concurrent EL0 and run-queue lock; implements its "Proposed next (not started)" item: *"IRQ-driven preemption across cores; per-core timer ticks counted separately"*), [ADR-106](ADR-106-smp-claim-sentence-proposal.md) (accepted multi-core claim sentence, unchanged).
 - `_start` untouched. The default single-core build keeps its behaviour and its full smoke.

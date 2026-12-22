@@ -156,7 +156,7 @@
   - [ADR-114 R4: soak and restart tests for the record app (Accepted 2026-12-19; no claim change)](03-adr/ADR-114-r4-soak-restart.md)
   - [ADR-114 R4b: per-app resource limits (handles, pages, CPU timer budget) (Accepted 2026-12-22; no claim change)](03-adr/ADR-114-r4b-resource-limits.md)
 - [ADR-115: raise FAT16 file size cap to 64 KiB (Accepted 2026-12-19)](03-adr/ADR-115-file-cap-64kib.md)
-- [ADR-116: SMP slice S6 — IRQ-driven preemption across cores and per-core timer ticks (Proposed; no claim change)](03-adr/ADR-116-smp-s6-irq-preempt.md)
+- [ADR-116: SMP slice S6 — IRQ-driven preemption across cores and per-core timer ticks (Accepted 2026-12-22; no claim change)](03-adr/ADR-116-smp-s6-irq-preempt.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap
