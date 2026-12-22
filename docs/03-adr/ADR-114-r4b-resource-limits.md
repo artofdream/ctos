@@ -1,6 +1,6 @@
 # ADR-114 R4b — Per-app resource limits (handles, pages, CPU timer budget)
 
-- Status: **Proposed.** Nothing in this document changes a claim. The sponsor reviews; do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- Status: **Accepted** (2026-12-22 CET). Merged via [#209](https://github.com/artofdream/ctos/pull/209) (`4272b3cb`); green `main` CI: [smoke 50980532310](https://github.com/artofdream/ctos/actions/runs/50980532310), [archify-honesty 50980532636](https://github.com/artofdream/ctos/actions/runs/50980532636), [pages 50980532286](https://github.com/artofdream/ctos/actions/runs/50980532286). Nothing in this document changes a claim beyond the R4b ledger row; parent ADR-114 stays **Planned**. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - Date: 2026-12-21 (CET)
 - Base: main `1f2ebd22` (after [#208](https://github.com/artofdream/ctos/pull/208)).
 - Machine: on-prem amd64 throwaway clone (QEMU `virt` TCG). No cloud, no CloudAgent, no AWS call.
