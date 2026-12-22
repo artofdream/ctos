@@ -653,6 +653,124 @@ def work_state(path: str, golden_path: str) -> str:
     return state
 
 
+def check_fat(path: str) -> None:
+    """Host-side FAT16 structural consistency check (ADR-114 R4c / R3.4).
+    Verifies boot sector, BPB, FAT1 == FAT2 mirror, FAT[0..2] sentinels,
+    recursive directory & file cluster chains (no out-of-range, bad-cluster,
+    cyclic, cross-linked, or length-mismatched chains), and 0 orphan clusters."""
+    with open(path, "rb") as f:
+        img = f.read()
+    if len(img) != TOTAL_SEC * BYTES_PER_SEC:
+        raise SystemExit(f"mkfat16: check-fat bad size {len(img)}")
+    if img[510:512] != b"\x55\xaa":
+        raise SystemExit("mkfat16: check-fat missing 0x55AA")
+    if img[54:62] != b"FAT16   ":
+        raise SystemExit("mkfat16: check-fat FS type is not FAT16")
+    fat1_off = RESERVED * BYTES_PER_SEC
+    fat_bytes = FAT_SZ * BYTES_PER_SEC
+    fat2_off = fat1_off + fat_bytes
+    fat1 = img[fat1_off : fat1_off + fat_bytes]
+    fat2 = img[fat2_off : fat2_off + fat_bytes]
+    if fat1 != fat2:
+        diff = next(i for i in range(fat_bytes) if fat1[i] != fat2[i])
+        raise SystemExit(f"mkfat16: check-fat FAT1 != FAT2 mirror mismatch at byte {diff}")
+    max_clus = cluster_count() + 1
+    def fat_entry(c: int) -> int:
+        return int.from_bytes(fat1[c * 2 : c * 2 + 2], "little")
+    if fat_entry(0) != (0xFF00 | MEDIA) or fat_entry(1) != 0xFFFF:
+        raise SystemExit(f"mkfat16: check-fat bad FAT[0..2] = ({fat_entry(0):#x}, {fat_entry(1):#x})")
+    used: set[int] = set()
+    files = 0
+    dirs = 0
+    data_start = first_data_sector() * BYTES_PER_SEC
+    def walk_chain(start: int, label: str) -> list[int]:
+        chain: list[int] = []
+        seen: set[int] = set()
+        c = start
+        while True:
+            if c < 2 or c > max_clus:
+                raise SystemExit(f"mkfat16: check-fat {label} out-of-range cluster {c}")
+            if c in seen:
+                raise SystemExit(f"mkfat16: check-fat {label} cycle at cluster {c}")
+            if c in used:
+                raise SystemExit(f"mkfat16: check-fat {label} cross-linked cluster {c}")
+            seen.add(c)
+            used.add(c)
+            chain.append(c)
+            nxt = fat_entry(c)
+            if nxt == 0xFFF7:
+                raise SystemExit(f"mkfat16: check-fat {label} bad cluster {c}")
+            if nxt >= 0xFFF8:
+                break
+            if nxt == 0:
+                raise SystemExit(f"mkfat16: check-fat {label} unexpected free cluster after {c}")
+            c = nxt
+        return chain
+    def walk_dir_bytes(buf: bytes, depth: int) -> None:
+        nonlocal files, dirs
+        if depth > 8:
+            raise SystemExit("mkfat16: check-fat directory nesting > 8")
+        for i in range(0, len(buf), 32):
+            ent = buf[i : i + 32]
+            if len(ent) < 32 or ent[0] == 0x00:
+                break
+            if ent[0] == 0xE5:
+                continue
+            attr = ent[11]
+            if attr == 0x0F or (attr & 0x08):
+                continue
+            raw_name = ent[0:11]
+            if raw_name in (b".          ", b"..         "):
+                continue
+            name = raw_name.decode("ascii", errors="replace").strip()
+            cluster = int.from_bytes(ent[26:28], "little")
+            size = int.from_bytes(ent[28:32], "little")
+            if attr & 0x10:
+                dirs += 1
+                if cluster < 2:
+                    raise SystemExit(f"mkfat16: check-fat dir {name!r} has invalid cluster {cluster}")
+                chain = walk_chain(cluster, f"dir {name!r}")
+                sub = b"".join(img[data_start + (c - 2) * cluster_bytes() : data_start + (c - 1) * cluster_bytes()] for c in chain)
+                walk_dir_bytes(sub, depth + 1)
+            else:
+                files += 1
+                want = clusters_for(size)
+                if want == 0:
+                    if cluster != 0:
+                        raise SystemExit(f"mkfat16: check-fat empty file {name!r} has cluster {cluster}")
+                else:
+                    chain = walk_chain(cluster, f"file {name!r}")
+                    if len(chain) != want:
+                        raise SystemExit(f"mkfat16: check-fat file {name!r} chain len {len(chain)} != expected {want} for size {size}")
+    root_off = (first_data_sector() - (ROOT_ENTS * 32) // BYTES_PER_SEC) * BYTES_PER_SEC
+    walk_dir_bytes(img[root_off : root_off + ROOT_ENTS * 32], 0)
+    orphans = [c for c in range(2, max_clus + 1) if fat_entry(c) != 0 and c not in used]
+    if orphans:
+        raise SystemExit(f"mkfat16: check-fat {len(orphans)} orphan cluster(s), first={orphans[0]}")
+    print(f"mkfat16: check-fat ok fat_mirror=ok files={files} dirs={dirs} chains_ok=1 crosslinks=0 cycles=0 orphans=0")
+
+
+def check_worktmp_partial(path: str, expected_size: int) -> None:
+    """ADR-114 R4c / R3.4: verify /worktmp exists after mid-write SIGKILL with
+    exact expected_size bytes and is incomplete under the R1 trailer rule."""
+    with open(path, "rb") as f:
+        img = f.read()
+    if len(img) != TOTAL_SEC * BYTES_PER_SEC:
+        raise SystemExit(f"mkfat16: bad size {len(img)}")
+    root = (first_data_sector() - (ROOT_ENTS * 32) // BYTES_PER_SEC) * BYTES_PER_SEC
+    ent = _find_dirent(img, root, WORKTMP_NAME)
+    if ent is None:
+        raise SystemExit("mkfat16: check-worktmp-partial WORKTMP missing")
+    size = int.from_bytes(ent[28:32], "little")
+    cluster = int.from_bytes(ent[26:28], "little")
+    if size != expected_size:
+        raise SystemExit(f"mkfat16: check-worktmp-partial WORKTMP size {size} != expected {expected_size}")
+    data = _read_chain(img, cluster, size)
+    if workout_complete(data):
+        raise SystemExit("mkfat16: check-worktmp-partial WORKTMP unexpectedly complete (has valid trailer)")
+    print(f"mkfat16: check-worktmp-partial ok bytes={size} complete=0")
+
+
 def check(path: str, require_app: bool, require_app2: bool = False, require_app3: bool = False, require_app4: bool = False, require_app5: bool = False, require_app6: bool = False, require_app7: bool = False, require_app8: bool = False, require_app9: bool = False) -> None:
     with open(path, "rb") as f:
         img = f.read()
@@ -929,9 +1047,26 @@ def main() -> int:
         action="store_true",
         help="verify guest FAT write mile left /fwr=fat-nw and restored /probe (ADR-050)",
     )
+    p.add_argument(
+        "--check-fat",
+        action="store_true",
+        help="verify FAT16 structural consistency (mirror, chains, no cycles/crosslinks/orphans; ADR-114 R4c)",
+    )
+    p.add_argument(
+        "--check-worktmp-partial",
+        type=int,
+        metavar="BYTES",
+        help="verify /worktmp exists with exact BYTES and no R1 trailer after mid-write kill (ADR-114 R4c)",
+    )
     args = p.parse_args()
     if args.check_write:
         check_write(args.image)
+        return 0
+    if args.check_fat:
+        check_fat(args.image)
+        return 0
+    if args.check_worktmp_partial is not None:
+        check_worktmp_partial(args.image, args.check_worktmp_partial)
         return 0
     if args.work_state:
         work_state(args.image, args.work_state)

@@ -76,7 +76,12 @@ pub fn observe_probe() -> bool {
     timer::enable_el0_cntpct();
     #[cfg(feature = "workapp-vserror")]
     crate::wvserror::arm();
-    if !loader::run_image_expecting_uart_range(&bytes, WORKAPP_UART_MIN, WORKAPP_UART_MAX) {
+    #[cfg(feature = "workapp-powercut-cue")]
+    crate::syscall::arm_workapp_powercut_after_writes(1);
+    let ran = loader::run_image_expecting_uart_range(&bytes, WORKAPP_UART_MIN, WORKAPP_UART_MAX);
+    #[cfg(feature = "workapp-powercut-cue")]
+    crate::syscall::disarm_workapp_powercut();
+    if !ran {
         // ADR-114 R3c: a contained virtual SError killed only this app; the
         // kernel goes on. The killed run is fail closed (exit status 1).
         if crate::syscall::app_killed() {

@@ -1194,3 +1194,129 @@ fn r4b_cpu_budget_preempts_runaway_and_survives() {
         spin_used, spin_max, spin_elr, mid_elr
     );
 }
+
+
+/// ADR-114 R4c: per-app cumulative output-bytes quota across FAT16 + memfs
+/// (AppLimits::max_output_bytes). Verifies:
+/// 1. Cross-VFS probe writes 16 B to FAT16 /worktmp + 16 B to memfs
+///    /memout (= 32 B), sees subsequent writes to both FAT16 and memfs
+///    refused cleanly (0, 2 kernel refusals), leaves /worktmp intact at
+///    exact 16 bytes, and leaks 0 handles/frames.
+/// 2. Real /workapp ELF under max_output_bytes = 256 (< 447 B golden
+///    output) fails closed (work: fail reason=io, exit 1), preserves the
+///    previous /workout byte-for-byte, and leaks 0 handles/frames.
+/// 3. Independent /hello and golden /workapp under default 64 KiB quota
+///    complete cleanly afterwards with 0 leaks.
+#[test_case]
+fn r4c_output_bytes_quota_enforced_and_survives() {
+    fault::clear();
+    let bytes = elf();
+    assert!(clean_run_is_golden(&bytes), "warm-up golden run");
+    drop(bytes);
+    let (base_free, base_mirror) = fat_free_and_mirror();
+    assert!(base_mirror, "FAT1/FAT2 mirror must start intact");
+    let before_bump = crate::frame::bump_next();
+    assert!(put(OUT, OLD), "seed previous /workout");
+
+    // Part 1: cross-VFS (FAT16 + memfs) exact cumulative byte quota = 32 B.
+    let app = crate::loader::build_output_quota_elf();
+    let lim32 = crate::loader::AppLimits {
+        max_output_bytes: 32,
+        ..crate::loader::AppLimits::default_limits()
+    };
+    assert_eq!(
+        crate::loader::run_image_status_with_limits(&app, lim32),
+        Some(0),
+        "output-quota app must observe 16+16 ok, 2 refusals, clean exit 0"
+    );
+    assert_eq!(
+        syscall::app_output_written(),
+        32,
+        "cumulative output written must be exactly 32 bytes"
+    );
+    assert_eq!(
+        syscall::app_output_limit_hits(),
+        2,
+        "kernel must record exactly 2 output-byte refusals (FAT16 + memfs)"
+    );
+    assert!(!syscall::app_killed(), "output refusal must not kill the app");
+    assert!(!crate::el0::is_active());
+    drop(app);
+
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked");
+    assert_eq!(
+        get(TMP).as_deref(),
+        Some(&b"0123456789abcdef"[..]),
+        "refused FAT16 write must not modify /worktmp"
+    );
+    assert_eq!(get(OUT).as_deref(), Some(OLD), "previous /workout must stay intact");
+    assert!(fat::unlink(TMP).is_ok(), "clean up /worktmp after cross-VFS probe");
+
+    // Part 2: real /workapp under max_output_bytes = 256 (< 447 B golden output).
+    let work_elf = elf();
+    let lim256 = crate::loader::AppLimits {
+        max_output_bytes: 256,
+        ..crate::loader::AppLimits::default_limits()
+    };
+    assert_eq!(
+        crate::loader::run_image_status_with_limits(&work_elf, lim256),
+        Some(1),
+        "/workapp under 256 B output cap must fail closed with exit 1"
+    );
+    let mut ubuf = [0u8; 64];
+    let ulen = syscall::last_uart_bytes(&mut ubuf);
+    assert_eq!(
+        &ubuf[..ulen],
+        b"work: fail reason=io
+",
+        "/workapp under 256 B output cap must emit work: fail reason=io"
+    );
+    assert!(
+        syscall::app_output_limit_hits() >= 1,
+        "kernel must record at least 1 output-byte refusal for /workapp"
+    );
+    assert!(
+        syscall::app_output_written() <= 256,
+        "/workapp must not write more than max_output_bytes=256"
+    );
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked after /workapp refusal");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked after /workapp refusal");
+    assert_eq!(get(OUT).as_deref(), Some(OLD), "previous /workout must stay intact after /workapp refusal");
+    drop(work_elf);
+
+    // Part 3: /hello and golden /workapp survive under default 64 KiB quota.
+    let hello = crate::loader::hello_elf().expect("FAT /hello must exist");
+    assert!(
+        crate::loader::run_image(&hello),
+        "independent /hello app must survive after output-quota test"
+    );
+    drop(hello);
+
+    let bytes = elf();
+    assert!(
+        clean_run_is_golden(&bytes),
+        "golden /workapp must survive under default 64 KiB output quota"
+    );
+    assert_eq!(
+        syscall::app_output_limit_hits(),
+        0,
+        "golden /workapp must hit 0 output-byte refusals under default 64 KiB quota"
+    );
+    assert_eq!(
+        syscall::app_output_written(),
+        NEW.len() as u64,
+        "golden /workapp must write exact golden output length"
+    );
+    drop(bytes);
+
+    assert!(!fat::has_name(TMP), "/worktmp must be gone after golden recovery");
+    let (end_free, end_mirror) = fat_free_and_mirror();
+    assert!(end_mirror, "FAT1/FAT2 mirror must remain intact");
+    assert_eq!(end_free, base_free, "0 FAT16 clusters leaked");
+    assert_eq!(crate::vfs::handle_masks(), (0, 0), "0 VFS handles leaked after recovery");
+    assert_eq!(crate::frame::bump_next(), before_bump, "0 physical frames leaked after recovery");
+    println!(
+        "workfault: r4c-limit output max=32 written=32 refused=2 workapp_refused=1 workout=old leaks=0 hello_ok=1 workapp_ok=1"
+    );
+}

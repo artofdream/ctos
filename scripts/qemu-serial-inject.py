@@ -93,6 +93,10 @@ def tcpin_client(open_port: int, closed_port: int, out: list[str]) -> None:
 def prepare_fat16(root: str) -> str:
     """Host-visible FAT16 image for A7 + catalog samples. Not a guest probe by itself."""
     img = os.environ.get("CTOS_BLK_IMAGE") or os.path.join(root, "target", "fat16.img")
+    # ADR-114 R4c / R3.4: opt-in reuse of an existing host disk image (e.g. reboot
+    # after mid-write SIGKILL on the exact same disk). Unset = rebuild as before.
+    if os.environ.get("CTOS_BLK_KEEP") == "1" and os.path.isfile(img):
+        return img
     app = os.environ.get("CTOS_APP_ELF") or os.path.join(root, "target", "hello-libctos.elf")
     app2 = os.environ.get("CTOS_APP2_ELF") or os.path.join(root, "target", "fs-libctos.elf")
     app3 = os.environ.get("CTOS_APP3_ELF") or os.path.join(root, "target", "fat-libctos.elf")
@@ -443,6 +447,14 @@ def main() -> int:
                 sys.stdout.buffer.write(rest)
                 sys.stdout.buffer.flush()
             break
+
+    # Harness lines below must start on a fresh line: a CTOS_QEMU_STOP_AT cue
+    # can stop the run before the guest's trailing newline arrives, and the
+    # smoke checks match cue lines exactly (grep -x).
+    if buf and not buf.endswith(b"\n"):
+        sys.stdout.buffer.write(b"\n")
+        sys.stdout.buffer.flush()
+        buf += b"\n"
 
     if tcpin_thread is not None:
         tcpin_thread.join(timeout=2)
