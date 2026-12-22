@@ -448,6 +448,14 @@ def main() -> int:
                 sys.stdout.buffer.flush()
             break
 
+    # Harness lines below must start on a fresh line: a CTOS_QEMU_STOP_AT cue
+    # can stop the run before the guest's trailing newline arrives, and the
+    # smoke checks match cue lines exactly (grep -x).
+    if buf and not buf.endswith(b"\n"):
+        sys.stdout.buffer.write(b"\n")
+        sys.stdout.buffer.flush()
+        buf += b"\n"
+
     if tcpin_thread is not None:
         tcpin_thread.join(timeout=2)
         for line in tcpin_out:
