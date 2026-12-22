@@ -79,12 +79,13 @@ jobs:
           CTOS_QEMU: ${{ github.workspace }}/tools/qemu-nmi/bin/qemu-system-aarch64
         run: ./scripts/smp2-serror-pin.sh
   qemu-smp2:
-    # ADR-100..105: opt-in SMP probe smoke (QEMU -smp 2). S1 bring-up, S2
-    # MMU/PAN/VBAR, S3 broadcast TLBI, S4 PerCpu + EL0 probes on core 1, S5
-    # concurrent EL0 on both cores with ASID generations. Plus the -smp 1
-    # negative and the S2–S5 leak / reserve-drop negatives. NOT a required
+    # ADR-100..105, ADR-116: opt-in SMP probe smoke (QEMU -smp 2). S1 bring-up,
+    # S2 MMU/PAN/VBAR, S3 broadcast TLBI, S4 PerCpu + EL0 probes on core 1, S5
+    # concurrent EL0 on both cores with ASID generations, S6 IRQ-driven
+    # cross-core preemption and per-core timer ticks. Plus the -smp 1 negative
+    # and the S2–S6 leak / reserve-drop / no-preempt negatives. NOT a required
     # check: ADR-091 rev 4 stays one core until a written sponsor accept.
-    name: QEMU -smp 2 bring-up (opt-in, ADR-100..105; not required)
+    name: QEMU -smp 2 bring-up (opt-in, ADR-100..105 + ADR-116; not required)
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:

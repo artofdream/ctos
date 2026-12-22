@@ -88,6 +88,7 @@ struct Block {
     s4_probes: AtomicU64,
     s4_failed: AtomicU64,
     s5_go: AtomicU64,
+    s6_go: AtomicU64,
 }
 
 static mut BLOCK: Block = Block {
@@ -117,6 +118,7 @@ static mut BLOCK: Block = Block {
     s4_probes: AtomicU64::new(0),
     s4_failed: AtomicU64::new(0),
     s5_go: AtomicU64::new(0),
+    s6_go: AtomicU64::new(0),
 };
 
 /// Secondary's own stack (no guard page; ADR-102 limits).
@@ -772,6 +774,21 @@ extern "C" fn cpu1_kernel_main(block: &'static Block) -> ! {
             core::hint::spin_loop();
         }
         cpu1_s5_entry();
+        // ADR-116 (S6): wait for core 0 to either run S6 (1) or skip straight
+        // to the S5 fatal-stack check (2).
+        let mode = loop {
+            let v = block.s6_go.load(Ordering::SeqCst);
+            if v != 0 {
+                break v;
+            }
+            core::hint::spin_loop();
+        };
+        if mode == 1 {
+            cpu1_s6();
+        }
+        // ADR-105: prove the nested BRK lands on this core's own fatal stack.
+        // Noreturn on core 1; core 0 waits on CPU1_FATAL_SEEN.
+        crate::exception::trigger_fatal_nested();
     }
     loop {
         unsafe { asm!("wfe", options(nomem, nostack)) };
@@ -1403,9 +1420,6 @@ fn cpu1_s5() {
         crate::runq::put(id, true);
     }
     let _ = still;
-    // ADR-105: prove the nested BRK lands on this core's own fatal stack.
-    // Noreturn on core 1; core 0 waits on CPU1_FATAL_SEEN.
-    crate::exception::trigger_fatal_nested();
 }
 
 /// ADR-105 (S5) on core 0, after S4. Spawns two tasks, signals core 1,
@@ -1506,21 +1520,7 @@ pub fn observe_s5() -> bool {
     } else {
         !reissued && rolled
     };
-    // Core 1's fatal nested probe: it triggers after its hold, before park.
-    let t2 = crate::timer::cntpct();
-    while crate::timer::cntpct().wrapping_sub(t2) < freq {
-        if CPU1_FATAL_SEEN.load(Ordering::SeqCst) != 0 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    let fatal_ok = CPU1_FATAL_SEEN.load(Ordering::SeqCst) == 1;
-    if fatal_ok {
-        line(format_args!("smp: s5 cpu1 fatal nested stack=own cpu=1"));
-    } else {
-        line(format_args!("smp: s5 cpu1 fatal missed seen={}", CPU1_FATAL_SEEN.load(Ordering::SeqCst)));
-    }
-    let ok = spaces_ok && guards_ok && concurrent && reserve_ok && xo_ok && viol == 0 && fatal_ok && r0 + r1 >= 2;
+    let ok = spaces_ok && guards_ok && concurrent && reserve_ok && xo_ok && viol == 0 && r0 + r1 >= 2;
     line(format_args!(
         "smp: s5 runs cpu0={r0} cpu1={r1} rollover={} reissued={} reach={} xo={} viol={viol}",
         if rolled { "yes" } else { "no" },
@@ -1549,4 +1549,439 @@ pub fn observe_s5() -> bool {
 /// Core 1 entry into S5 (called from `cpu1_kernel_main` after S4 probes).
 fn cpu1_s5_entry() {
     cpu1_s5();
+}
+
+// =========================================================================
+// ADR-116 (S6, smp2-probe): IRQ-driven preemption across cores and
+// per-core CNTP timer tick counting.
+// =========================================================================
+
+const S6_NTASKS: usize = 3;
+const S6_MAGICS: [u64; S6_NTASKS] = [
+    0x5601_a11a_0001_c0de,
+    0x5602_b22b_0002_c0de,
+    0x5603_c33c_0003_c0de,
+];
+const S6_X19_XOR: u64 = 0xa5a5_5a5a_1234_5678;
+
+#[allow(dead_code)]
+struct S6Task {
+    id: usize,
+    space: crate::paging::TaskSpace,
+    slot: crate::asidgen::Slot,
+    frame: crate::exception::El0Frame,
+    text: u64,
+    data: u64,
+    stack: u64,
+    magic: u64,
+    last_cpu: u8, // 0 = never run, 1 = cpu0, 2 = cpu1
+    preempts: u64,
+    migrations: u64,
+    ok: bool,
+}
+
+static mut S6_TEXT: [TaskPage; S6_NTASKS] = [
+    TaskPage([0; 4096]),
+    TaskPage([0; 4096]),
+    TaskPage([0; 4096]),
+];
+static mut S6_DATA: [TaskPage; S6_NTASKS] = [
+    TaskPage([0; 4096]),
+    TaskPage([0; 4096]),
+    TaskPage([0; 4096]),
+];
+static mut S6_STACK: [TaskPage; S6_NTASKS] = [
+    TaskPage([0; 4096]),
+    TaskPage([0; 4096]),
+    TaskPage([0; 4096]),
+];
+static mut S6_TASKS: [Option<S6Task>; S6_NTASKS] = [None, None, None];
+
+static S6_PREEMPT_ARMED: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
+static S6_PREEMPTED: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
+static mut S6_SAVED_FRAME: [crate::exception::El0Frame; crate::percpu::NCPU] = [
+    crate::exception::El0Frame::ZERO,
+    crate::exception::El0Frame::ZERO,
+];
+
+static S6_CPU1_READY: AtomicU64 = AtomicU64::new(0);
+static S6_GO: AtomicU64 = AtomicU64::new(0);
+static S6_DONE_COUNT: AtomicU64 = AtomicU64::new(0);
+static S6_CPU1_DONE: AtomicU64 = AtomicU64::new(0);
+static S6_CPU_PREEMPTS: [AtomicU64; crate::percpu::NCPU] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Called from handle_irq_lower_el on a CNTP timer tick for this core.
+/// If this core is running an S6 preemptible EL0 slice, saves the full EL0
+/// register context (GPRs, ELR, SPSR, SP_EL0) and returns true so the
+/// exception handler unwinds to EL1.
+pub fn try_preempt_el0(ctx: &crate::exception::ExceptionContext) -> bool {
+    if S6_PREEMPT_ARMED.swap(0, Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let cpu = crate::percpu::id();
+    let sp_el0: u64;
+    unsafe {
+        asm!("mrs {s}, sp_el0", s = out(reg) sp_el0, options(nomem, nostack, preserves_flags));
+        S6_SAVED_FRAME[cpu] = crate::exception::El0Frame {
+            x: ctx.x,
+            lr: ctx.lr,
+            elr: ctx.elr,
+            spsr: ctx.spsr,
+            sp_el0,
+        };
+    }
+    S6_PREEMPTED.store(1, Ordering::SeqCst);
+    true
+}
+
+/// Write the S6 EL0 loop into execute-only text page pa (no literal pool).
+/// Entry registers:
+///   x0  = TASK_DATA_VA
+///   x1  = magic
+///   x2  = duration_ticks (CNTPCT_EL0 delta)
+///   x19 = magic ^ S6_X19_XOR (callee-saved + stack canary)
+///   x28 = magic.rotate_left(17) (high-GPR canary)
+fn fill_s6_text(pa: u64) {
+    let mrs_cntpct = |rt: u32| 0xD53B_E020u32 | rt;
+    let movz0 = |rd: u32| 0xD280_0000u32 | rd;
+    let str_sp0 = |rt: u32| 0xF900_03E0u32 | rt;
+    let ldr_sp0 = |rt: u32| 0xF940_03E0u32 | rt;
+    let add_imm = |rd: u32, rn: u32, imm: u32| 0x9100_0000u32 | (imm << 10) | (rn << 5) | rd;
+    let eor_reg = |rd: u32, rn: u32, rm: u32| 0xCA00_0000u32 | (rm << 16) | (rn << 5) | rd;
+    let sub_reg = |rd: u32, rn: u32, rm: u32| 0xCB00_0000u32 | (rm << 16) | (rn << 5) | rd;
+    let cmp_reg = |rn: u32, rm: u32| 0xEB00_001Fu32 | (rm << 16) | (rn << 5);
+    let str_u64 = |rt: u32, rn: u32, off_qwords: u32| {
+        0xF900_0000u32 | (off_qwords << 10) | (rn << 5) | rt
+    };
+    let b_lo = |rel_insns: i32| 0x5400_0003u32 | (((rel_insns as u32) & 0x7_ffff) << 5);
+
+    write_u32(pa, 0, mrs_cntpct(3));        // x3 = t0
+    write_u32(pa, 1, movz0(4));             // x4 = iters = 0
+    write_u32(pa, 2, str_sp0(19));          // [sp, #0] = x19 canary
+    // loop (insn 3):
+    write_u32(pa, 3, add_imm(4, 4, 1));     // x4 += 1
+    write_u32(pa, 4, ldr_sp0(5));           // x5 = [sp, #0]
+    write_u32(pa, 5, eor_reg(6, 5, 19));    // x6 = x5 ^ x19 (0 if intact)
+    write_u32(pa, 6, str_u64(6, 0, 3));     // DATA[3] = x6
+    write_u32(pa, 7, mrs_cntpct(7));        // x7 = now
+    write_u32(pa, 8, sub_reg(8, 7, 3));     // x8 = now - t0
+    write_u32(pa, 9, cmp_reg(8, 2));        // cmp elapsed, duration
+    write_u32(pa, 10, b_lo(-7));            // b.lo insn 3
+    // exit (insn 11):
+    write_u32(pa, 11, ldr_sp0(5));          // x5 = [sp, #0]
+    write_u32(pa, 12, eor_reg(6, 5, 19));   // x6 = x5 ^ x19
+    write_u32(pa, 13, eor_reg(7, 1, 6));    // x7 = magic ^ x6
+    write_u32(pa, 14, str_u64(7, 0, 0));    // DATA[0] = magic
+    write_u32(pa, 15, str_u64(4, 0, 1));    // DATA[1] = iters
+    write_u32(pa, 16, str_u64(28, 0, 2));   // DATA[2] = x28 canary
+    write_u32(pa, 17, SVC_EXIT_A64);        // svc #16
+    sync_icache_pa(pa);
+}
+
+fn make_s6_task(i: usize, magic: u64, duration_ticks: u64) -> Option<S6Task> {
+    let space = crate::paging::task_space_new()?;
+    let text = crate::paging::identity_pa(unsafe { core::ptr::addr_of!(S6_TEXT[i]) as u64 });
+    let data = crate::paging::identity_pa(unsafe { core::ptr::addr_of!(S6_DATA[i]) as u64 });
+    let stack = crate::paging::identity_pa(unsafe { core::ptr::addr_of!(S6_STACK[i]) as u64 });
+    fill_s6_text(text);
+    unsafe {
+        core::ptr::write_bytes(crate::paging::frame_cpu_va(data) as *mut u8, 0, 4096);
+        core::ptr::write_bytes(crate::paging::frame_cpu_va(stack) as *mut u8, 0, 4096);
+    }
+    let leaf = if cfg!(feature = "xo-leak-probe") {
+        crate::paging::TaskLeaf::Rx
+    } else {
+        crate::paging::TaskLeaf::Xo
+    };
+    if !crate::paging::task_space_map(&space, 0, text, leaf)
+        || !crate::paging::task_space_map(&space, 1, data, crate::paging::TaskLeaf::Rw)
+        || !crate::paging::task_space_map(&space, 2, stack, crate::paging::TaskLeaf::Rw)
+    {
+        crate::paging::task_space_free(&space);
+        return None;
+    }
+    let id = match crate::runq::spawn() {
+        Some(id) => id,
+        None => {
+            crate::paging::task_space_free(&space);
+            return None;
+        }
+    };
+    let slot = crate::asidgen::alloc();
+    let irq_enabled = !cfg!(feature = "preempt-no-irq-probe");
+    let mut frame = crate::exception::El0Frame::new(
+        crate::paging::TASK_TEXT_VA,
+        crate::paging::TASK_STACK_VA + 4096 - 16,
+        irq_enabled,
+    );
+    frame.x[0] = crate::paging::TASK_DATA_VA;
+    frame.x[1] = magic;
+    frame.x[2] = duration_ticks;
+    frame.x[19] = magic ^ S6_X19_XOR;
+    frame.x[28] = magic.rotate_left(17);
+    Some(S6Task {
+        id,
+        space,
+        slot,
+        frame,
+        text,
+        data,
+        stack,
+        magic,
+        last_cpu: 0,
+        preempts: 0,
+        migrations: 0,
+        ok: false,
+    })
+}
+
+enum S6Slice {
+    Preempted,
+    Exited,
+}
+
+fn s6_run_slice(t: &mut S6Task) -> S6Slice {
+    let cpu = crate::percpu::id();
+    let cpu_tag = (cpu as u8) + 1;
+    if t.last_cpu != 0 && t.last_cpu != cpu_tag {
+        t.migrations += 1;
+    }
+    t.last_cpu = cpu_tag;
+
+    let asid = crate::asidgen::switch_to(&mut t.slot);
+    let ttbr = crate::paging::task_ttbr0(&t.space, asid);
+    crate::el0::install_task(t.frame.elr, t.frame.sp_el0, ttbr);
+    if !crate::el0::is_active() {
+        crate::asidgen::release_cpu();
+        return S6Slice::Exited;
+    }
+    S6_PREEMPTED.store(0, Ordering::SeqCst);
+    S6_PREEMPT_ARMED.store(1, Ordering::SeqCst);
+    unsafe {
+        crate::exception::eret_to_el0_frame_ttbr(&t.frame, ttbr);
+    }
+    S6_PREEMPT_ARMED.store(0, Ordering::SeqCst);
+    let was_preempted = S6_PREEMPTED.swap(0, Ordering::SeqCst) != 0;
+    crate::asidgen::release_cpu();
+    crate::paging::switch_ttbr0_no_tlbi(crate::paging::kernel_ttbr0());
+
+    if was_preempted {
+        t.frame = unsafe { S6_SAVED_FRAME[cpu] };
+        t.preempts += 1;
+        S6_CPU_PREEMPTS[cpu].fetch_add(1, Ordering::SeqCst);
+        S6Slice::Preempted
+    } else {
+        let exited = !crate::el0::is_active();
+        let base = crate::paging::frame_cpu_va(t.data) as *const u64;
+        let (got_magic, iters, got_x28, corrupt) = unsafe {
+            (
+                core::ptr::read_volatile(base.add(0)),
+                core::ptr::read_volatile(base.add(1)),
+                core::ptr::read_volatile(base.add(2)),
+                core::ptr::read_volatile(base.add(3)),
+            )
+        };
+        let ok = exited
+            && got_magic == t.magic
+            && iters >= 1
+            && got_x28 == t.magic.rotate_left(17)
+            && corrupt == 0;
+        t.ok = ok;
+        S6Slice::Exited
+    }
+}
+
+fn s6_worker_loop(freq: u64) {
+    let tasks = unsafe { &mut *core::ptr::addr_of_mut!(S6_TASKS) };
+    let t0 = crate::timer::cntpct();
+    let timeout = freq.saturating_mul(6);
+    while S6_DONE_COUNT.load(Ordering::SeqCst) < S6_NTASKS as u64 {
+        if crate::timer::cntpct().wrapping_sub(t0) > timeout {
+            break;
+        }
+        if let Some(id) = crate::runq::pick() {
+            let outcome = if let Some(t) = tasks
+                .iter_mut()
+                .find(|x| x.as_ref().map(|y| y.id) == Some(id))
+                .and_then(|x| x.as_mut())
+            {
+                s6_run_slice(t)
+            } else {
+                S6Slice::Exited
+            };
+            match outcome {
+                S6Slice::Preempted => {
+                    crate::runq::put(id, false);
+                }
+                S6Slice::Exited => {
+                    crate::runq::put(id, true);
+                    S6_DONE_COUNT.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn cpu1_s6() {
+    let freq = cntfrq().max(1);
+    crate::timer::init();
+    S6_CPU1_READY.store(1, Ordering::SeqCst);
+    let t0 = crate::timer::cntpct();
+    while S6_GO.load(Ordering::SeqCst) == 0 {
+        if crate::timer::cntpct().wrapping_sub(t0) > freq * 4 {
+            crate::timer::stop();
+            S6_CPU1_DONE.store(1, Ordering::SeqCst);
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    s6_worker_loop(freq);
+    crate::timer::stop();
+    S6_CPU1_DONE.store(1, Ordering::SeqCst);
+}
+
+/// ADR-116 (S6) on core 0, after S5. Spawns 3 preemptible EL0 tasks, arms
+/// per-core CNTP timers on core 0 and core 1, and proves IRQ-driven preemption,
+/// cross-core task migration with intact register/stack state, and separate
+/// per-core timer tick counts.
+pub fn observe_s6() -> bool {
+    let freq = cntfrq().max(1);
+    crate::runq::reset();
+    S6_CPU1_READY.store(0, Ordering::SeqCst);
+    S6_GO.store(0, Ordering::SeqCst);
+    S6_DONE_COUNT.store(0, Ordering::SeqCst);
+    S6_CPU1_DONE.store(0, Ordering::SeqCst);
+    S6_CPU_PREEMPTS[0].store(0, Ordering::SeqCst);
+    S6_CPU_PREEMPTS[1].store(0, Ordering::SeqCst);
+
+    // Core 0 arms its own CNTP PPI 30 (and sets INTERVAL + EL0PCTEN).
+    crate::timer::init();
+    let iv = crate::timer::interval_ticks().max(1000);
+    // ~3.5 timer intervals (~35 ms of CNTPCT) per task -> ~3 CNTP IRQs per task.
+    let dur = iv.saturating_mul(3).saturating_add(iv / 2);
+
+    let tasks = unsafe { &mut *core::ptr::addr_of_mut!(S6_TASKS) };
+    for i in 0..S6_NTASKS {
+        match make_s6_task(i, S6_MAGICS[i], dur) {
+            Some(t) => tasks[i] = Some(t),
+            None => {
+                crate::timer::stop();
+                for slot in tasks.iter_mut() {
+                    if let Some(t) = slot.take() {
+                        crate::paging::task_space_free(&t.space);
+                    }
+                }
+                line(format_args!("smp: s6 missed (alloc task {i})"));
+                return false;
+            }
+        }
+    }
+
+    line(format_args!("smp: s6 go cpu0+cpu1 tasks={S6_NTASKS}"));
+    let b = unsafe { &*core::ptr::addr_of!(BLOCK) };
+    b.s6_go.store(1, Ordering::SeqCst);
+    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+
+    // Barrier: wait for core 1 to arm its CNTP timer before starting.
+    let t0 = crate::timer::cntpct();
+    while S6_CPU1_READY.load(Ordering::SeqCst) == 0 {
+        if crate::timer::cntpct().wrapping_sub(t0) > freq * 4 {
+            crate::timer::stop();
+            line(format_args!("smp: s6 missed (cpu1 not ready)"));
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+
+    let ticks0_before = crate::timer::cpu_tick_count(0);
+    let ticks1_before = crate::timer::cpu_tick_count(1);
+    S6_GO.store(1, Ordering::SeqCst);
+    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+
+    s6_worker_loop(freq);
+    crate::timer::stop();
+
+    // Wait for core 1 to stop its timer and finish.
+    let t1 = crate::timer::cntpct();
+    while S6_CPU1_DONE.load(Ordering::SeqCst) == 0 {
+        if crate::timer::cntpct().wrapping_sub(t1) > freq * 4 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    let dt0 = crate::timer::cpu_tick_count(0).saturating_sub(ticks0_before);
+    let dt1 = crate::timer::cpu_tick_count(1).saturating_sub(ticks1_before);
+    let p0 = S6_CPU_PREEMPTS[0].load(Ordering::SeqCst);
+    let p1 = S6_CPU_PREEMPTS[1].load(Ordering::SeqCst);
+    let viol = crate::runq::violations();
+
+    let mut done_ok = 0u64;
+    let mut migrations = 0u64;
+    for slot in tasks.iter_mut() {
+        if let Some(t) = slot.take() {
+            if t.ok {
+                done_ok += 1;
+            }
+            migrations += t.migrations;
+            crate::paging::task_space_free(&t.space);
+        }
+    }
+
+    line(format_args!("smp: s6 ticks cpu0={dt0} cpu1={dt1}"));
+    line(format_args!(
+        "smp: s6 preempt cpu0={p0} cpu1={p1} migrations={migrations} done={done_ok}/{S6_NTASKS} viol={viol}"
+    ));
+
+    let ok = dt0 >= 1
+        && dt1 >= 1
+        && p0 >= 1
+        && p1 >= 1
+        && migrations >= 1
+        && done_ok == S6_NTASKS as u64
+        && viol == 0;
+
+    if ok && !cfg!(feature = "preempt-no-irq-probe") {
+        line(format_args!(
+            "smp: ok cpu0+cpu1 s6 preempt=irq ticks=percpu migrated=yes"
+        ));
+        true
+    } else if p0 == 0 && p1 == 0 {
+        line(format_args!(
+            "smp: s6 missed no-preempt cpu0={p0} cpu1={p1} ticks0={dt0} ticks1={dt1}"
+        ));
+        false
+    } else {
+        line(format_args!("smp: s6 missed"));
+        false
+    }
+}
+
+/// Finish core 1's ADR-105 fatal-stack check after S5/S6 complete.
+pub fn finish_cpu1_fatal() -> bool {
+    let freq = cntfrq().max(1);
+    let b = unsafe { &*core::ptr::addr_of!(BLOCK) };
+    let _ = b
+        .s6_go
+        .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
+    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+    let t2 = crate::timer::cntpct();
+    while crate::timer::cntpct().wrapping_sub(t2) < freq * 2 {
+        if CPU1_FATAL_SEEN.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let fatal_ok = CPU1_FATAL_SEEN.load(Ordering::SeqCst) == 1;
+    if fatal_ok {
+        line(format_args!("smp: s5 cpu1 fatal nested stack=own cpu=1"));
+    } else {
+        line(format_args!(
+            "smp: s5 cpu1 fatal missed seen={}",
+            CPU1_FATAL_SEEN.load(Ordering::SeqCst)
+        ));
+    }
+    fatal_ok
 }

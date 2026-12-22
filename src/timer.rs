@@ -20,6 +20,8 @@ const INTERVAL_DIV: u64 = 100;
 const INTERVAL_MIN: u64 = 1000;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
+static PER_CPU_TICKS: [AtomicU64; crate::percpu::NCPU] =
+    [const { AtomicU64::new(0) }; crate::percpu::NCPU];
 static INTERVAL: AtomicU64 = AtomicU64::new(INTERVAL_MIN);
 
 /// IRQ-to-handler CNTPCT−CVAL samples (NFR-07). Not a latency budget.
@@ -168,6 +170,23 @@ pub fn tick_count() -> u64 {
     TICKS.load(Ordering::SeqCst)
 }
 
+/// Per-core CNTP tick counter (ADR-116 S6).
+#[allow(dead_code)]
+pub fn cpu_tick_count(cpu: usize) -> u64 {
+    PER_CPU_TICKS[cpu.min(crate::percpu::NCPU - 1)].load(Ordering::SeqCst)
+}
+
+/// This core's CNTP tick counter (ADR-116 S6).
+pub fn tick_count_this_cpu() -> u64 {
+    cpu_tick_count(crate::percpu::id())
+}
+
+/// Current CNTP tick interval in counter ticks.
+#[allow(dead_code)]
+pub fn interval_ticks() -> u64 {
+    interval()
+}
+
 /// Rearm and count. First tick is the serial marker for qemu-smoke.
 /// Records CNTPCT−CVAL before rearm (IRQ-to-handler delta).
 pub fn on_interrupt() {
@@ -176,6 +195,8 @@ pub fn on_interrupt() {
     let delta = if now >= cval { now - cval } else { 0 };
     record_irq_delta(delta);
     write_tval(interval());
+    let cpu = crate::percpu::id();
+    PER_CPU_TICKS[cpu].fetch_add(1, Ordering::SeqCst);
     let n = TICKS.fetch_add(1, Ordering::SeqCst);
     if n == 0 {
         uart::write_str_raw("timer: tick\n");
