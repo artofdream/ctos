@@ -2335,6 +2335,50 @@ if echo "workfault: app-crash dabort load_ec=0x24 load_far=0x1234 store_ec=0x24 
     exit 1
 fi
 echo "qemu-smoke: ADR-114 R3e app-crash survival tests ok (dabort load+store, brk 0x42, mid-run open-handle crash; esr/elr/far recorded; leaks=0; /hello + /workapp survive)"
+# ADR-114 R4b: per-app resource limits (src/el0.rs + src/exception.rs +
+# src/loader.rs + src/syscall.rs + src/timer.rs + src/workfault.rs).
+# Enforces per-app concurrent handle cap (default 2, spanning FAT16+memfs),
+# explicit per-app total page/frame budget (complementary to R3d TooManyLoads),
+# and lower-EL CNTP timer CPU budget (preempts runaway spin loops, releases
+# open handles and frames with 0 leaks, and lets /hello and /workapp survive).
+for r4b_k_re in \
+    'el0: app-limit kind=handles open=2 max=2' \
+    'el0: app-limit kind=pages need=3 max=2' \
+    'el0: app-limit kind=cpu ticks=4 max=4 elr=0x80002004' \
+    'el0: app-limit kind=cpu ticks=4 max=4 elr=0x8000201c'; do
+    if ! grep -E -q "(^|[[:space:]])$r4b_k_re[[:space:]]*\$" "$test_log"; then
+        rm -f "$test_log"
+        echo "qemu-smoke: missing ADR-114 R4b kernel limit line matching '$r4b_k_re'" >&2
+        exit 1
+    fi
+done
+for r4b_re in \
+    'workfault: r4b-limit handles max=2 refused=1 reopen_ok=1 leaks=0 hello_ok=1 workapp_ok=1' \
+    'workfault: r4b-limit pages fit2=1 reject3_at2=1 fit3_at3=1 reject2_at1=1 frames_leaked=0 hello_ok=1 workapp_ok=1' \
+    'workfault: r4b-limit cpu spin_ticks=4 max=4 spin_elr=0x80002004 mid_elr=0x8000201c handles_leaked=0 frames_leaked=0 workout=old hello_ok=1 workapp_ok=1'; do
+    if ! grep -E -q "(^|[[:space:]])$r4b_re[[:space:]]*\$" "$test_log"; then
+        rm -f "$test_log"
+        echo "qemu-smoke: missing exact ADR-114 R4b line matching '$r4b_re'" >&2
+        exit 1
+    fi
+done
+# Negative controls for the R4b grep checks: any leak must not match.
+if echo "workfault: r4b-limit handles max=2 refused=1 reopen_ok=1 leaks=1 hello_ok=1 workapp_ok=1" | grep -E -q '(^|[[:space:]])workfault: r4b-limit handles max=2 refused=1 reopen_ok=1 leaks=0 hello_ok=1 workapp_ok=1[[:space:]]*$'; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R4b handles check accepted leaks=1 (check is not fail-closed)" >&2
+    exit 1
+fi
+if echo "workfault: r4b-limit pages fit2=1 reject3_at2=1 fit3_at3=1 reject2_at1=1 frames_leaked=1 hello_ok=1 workapp_ok=1" | grep -E -q '(^|[[:space:]])workfault: r4b-limit pages fit2=1 reject3_at2=1 fit3_at3=1 reject2_at1=1 frames_leaked=0 hello_ok=1 workapp_ok=1[[:space:]]*$'; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R4b pages check accepted frames_leaked=1 (check is not fail-closed)" >&2
+    exit 1
+fi
+if echo "workfault: r4b-limit cpu spin_ticks=4 max=4 spin_elr=0x80002004 mid_elr=0x8000201c handles_leaked=1 frames_leaked=0 workout=old hello_ok=1 workapp_ok=1" | grep -E -q '(^|[[:space:]])workfault: r4b-limit cpu spin_ticks=4 max=4 spin_elr=0x80002004 mid_elr=0x8000201c handles_leaked=0 frames_leaked=0 workout=old hello_ok=1 workapp_ok=1[[:space:]]*$'; then
+    rm -f "$test_log"
+    echo "qemu-smoke: ADR-114 R4b cpu check accepted handles_leaked=1 (check is not fail-closed)" >&2
+    exit 1
+fi
+echo "qemu-smoke: ADR-114 R4b per-app resource limits ok (handles max=2 refused+reopen; pages fit2/reject3_at2/fit3_at3/reject2_at1; cpu ticks=4 preempts spin+mid-run; leaks=0; /hello + /workapp survive)"
 # ADR-114 R4: soak and restart tests (src/worksoak.rs). Default CI runs 100
 # consecutive golden runs + 20 restart-recovery cycles (write-stop, read-error,
 # stale /worktmp, missing/empty /workin), checking zero frame/handle/cluster/

@@ -12,6 +12,7 @@
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::hint::black_box;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::el0;
 use crate::exception;
@@ -19,6 +20,7 @@ use crate::fat;
 use crate::frame;
 use crate::paging;
 use crate::syscall;
+use crate::timer;
 use crate::uart;
 
 include!(concat!(env!("OUT_DIR"), "/hello_libctos_meta.rs"));
@@ -50,6 +52,50 @@ const PHDR_SIZE: usize = 56;
 const PAGE: u64 = 4096;
 const MAX_SEGS: usize = 8;
 const MAX_PAGES: usize = 8;
+
+/// ADR-114 R4b: default per-app resource limits for loader-launched KIND_APP runs.
+/// Every valid EL0 app maps at most 2 PT_LOAD pages (RO + XO text) plus 1 user
+/// stack page = 3 total 4 KiB physical frames.
+pub(crate) const DEFAULT_APP_MAX_PAGES: usize = 3;
+pub(crate) const DEFAULT_APP_MAX_HANDLES: u32 = syscall::DEFAULT_APP_MAX_HANDLES;
+pub(crate) const DEFAULT_APP_MAX_CPU_TICKS: u64 = 200;
+
+/// ADR-114 R4b: explicit per-app resource limits enforced by the loader and
+/// lower-EL handlers for KIND_APP runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AppLimits {
+    /// Max total 4 KiB physical frames (PT_LOAD pages + 1 stack page).
+    pub max_pages: usize,
+    /// Max concurrent open VFS handles (FAT16 + memfs) held by the app.
+    pub max_handles: u32,
+    /// Max lower-EL CNTP timer ticks before the kernel preempts the app.
+    pub max_cpu_ticks: u64,
+}
+
+impl AppLimits {
+    pub(crate) const fn default_limits() -> Self {
+        Self {
+            max_pages: DEFAULT_APP_MAX_PAGES,
+            max_handles: DEFAULT_APP_MAX_HANDLES,
+            max_cpu_ticks: DEFAULT_APP_MAX_CPU_TICKS,
+        }
+    }
+}
+
+static APP_PAGE_LIMIT_NEED: AtomicUsize = AtomicUsize::new(0);
+static APP_PAGE_LIMIT_MAX: AtomicUsize = AtomicUsize::new(0);
+
+/// ADR-114 R4b: (needed_frames, max_frames) if the last load_image_with_limit
+/// call was rejected by the per-app page/frame quota.
+#[allow(dead_code)]
+pub(crate) fn last_page_limit() -> Option<(usize, usize)> {
+    let need = APP_PAGE_LIMIT_NEED.load(Ordering::SeqCst);
+    if need > 0 {
+        Some((need, APP_PAGE_LIMIT_MAX.load(Ordering::SeqCst)))
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ParseError {
@@ -366,10 +412,28 @@ fn load_image(
     elf: &[u8],
     img: &Image,
 ) -> Result<(u64, [Option<MappedPage>; MAX_PAGES], Option<(u64, u64)>), ()> {
+    load_image_with_limit(elf, img, DEFAULT_APP_MAX_PAGES)
+}
+
+fn load_image_with_limit(
+    elf: &[u8],
+    img: &Image,
+    max_pages: usize,
+) -> Result<(u64, [Option<MappedPage>; MAX_PAGES], Option<(u64, u64)>), ()> {
+    APP_PAGE_LIMIT_NEED.store(0, Ordering::SeqCst);
+    APP_PAGE_LIMIT_MAX.store(0, Ordering::SeqCst);
     let mut pages: [Option<MappedPage>; MAX_PAGES] = [None; MAX_PAGES];
     let Ok((plan, nplan)) = plan_pages(img) else {
         return Err(());
     };
+    let total_frames = nplan + 1;
+    if max_pages > 0 && total_frames > max_pages {
+        APP_PAGE_LIMIT_NEED.store(total_frames, Ordering::SeqCst);
+        APP_PAGE_LIMIT_MAX.store(max_pages, Ordering::SeqCst);
+        let mut u = uart::raw();
+        let _ = writeln!(u, "el0: app-limit kind=pages need={} max={}", total_frames, max_pages);
+        return Err(());
+    }
     for i in 0..nplan {
         let (page_va, perm) = plan[i].unwrap();
         let Some(pa) = frame::alloc() else {
@@ -606,8 +670,9 @@ pub(crate) fn run_image_expecting_uart_range(
     let Ok(img) = parse_elf64(elf) else {
         return false;
     };
+    let limits = AppLimits::default_limits();
     syscall::reset_probe_flags();
-    let Ok((entry, pages, stack)) = load_image(elf, &img) else {
+    let Ok((entry, pages, stack)) = load_image_with_limit(elf, &img, limits.max_pages) else {
         return false;
     };
     let Some((stack_va, stack_pa)) = stack else {
@@ -616,12 +681,17 @@ pub(crate) fn run_image_expecting_uart_range(
     };
     let user_sp = stack_va + PAGE;
     el0::install_app(entry, user_sp, paging::user_ttbr0());
+    el0::arm_app_cpu_budget(limits.max_cpu_ticks);
     #[cfg(feature = "workapp-vserror")]
     crate::wvserror::before_eret();
     syscall::app_run_begin();
+    syscall::set_app_handle_limit(limits.max_handles);
+    timer::arm_app_tick();
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
     }
+    timer::stop();
+    el0::disarm_app_cpu_budget();
     // ADR-114 R3c: an SError that became pending during the last call
     // (SYS_EXIT) is not taken either; check it before trusting the run.
     if exception::serror_at_el0_return() {
@@ -649,23 +719,35 @@ pub(crate) fn run_image_expecting_uart_range(
 /// `SYS_EXIT` status, or `None` if it did not exit cleanly.
 #[cfg(test)]
 pub(crate) fn run_image_status(elf: &[u8]) -> Option<u64> {
+    run_image_status_with_limits(elf, AppLimits::default_limits())
+}
+
+/// ADR-114 R4b (test builds): like run_image_status, with explicit per-app
+/// resource limits (pages, concurrent handles, lower-EL CNTP timer ticks).
+#[cfg(test)]
+pub(crate) fn run_image_status_with_limits(elf: &[u8], limits: AppLimits) -> Option<u64> {
     if el0::is_active() || !paging::user_map_ready() {
         return None;
     }
     let img = parse_elf64(elf).ok()?;
     syscall::reset_probe_flags();
     syscall::clear_last_uart_bytes();
-    let (entry, pages, stack) = load_image(elf, &img).ok()?;
+    let (entry, pages, stack) = load_image_with_limit(elf, &img, limits.max_pages).ok()?;
     let Some((stack_va, stack_pa)) = stack else {
         teardown(&pages, None);
         return None;
     };
     let user_sp = stack_va + PAGE;
     el0::install_app(entry, user_sp, paging::user_ttbr0());
+    el0::arm_app_cpu_budget(limits.max_cpu_ticks);
     syscall::app_run_begin();
+    syscall::set_app_handle_limit(limits.max_handles);
+    timer::arm_app_tick();
     unsafe {
         exception::eret_to_el0(black_box(entry), 0, user_sp);
     }
+    timer::stop();
+    el0::disarm_app_cpu_budget();
     if exception::serror_at_el0_return() {
         syscall::kill_app();
     }
@@ -1142,6 +1224,139 @@ pub(crate) fn build_open_write_then_dabort_elf(bad_addr_lo16: u16) -> Vec<u8> {
         0xD400_0001u32 | ((syscall::SYS_FS_WRITE as u32) << 5),
         movz_x9_bad,
         0xF900_013Fu32,
+        0xD280_0000u32,
+        0xD400_0001u32 | ((syscall::SYS_EXIT as u32) << 5),
+    ];
+    build_app_elf(Some(&ro), &insns)
+}
+
+/// ADR-114 R4b: minimal valid EL0 app that immediately calls SYS_EXIT(0).
+/// with_ro = false -> 2 total frames (1 XO text + 1 stack);
+/// with_ro = true  -> 3 total frames (1 RO data + 1 XO text + 1 stack).
+#[cfg(test)]
+pub(crate) fn build_exit_zero_elf(with_ro: bool) -> Vec<u8> {
+    let insns = [
+        0xD280_0000u32, // MOVZ X0, #0
+        0xD400_0001u32 | ((syscall::SYS_EXIT as u32) << 5),
+    ];
+    if with_ro {
+        build_app_elf(Some(b"r4b-page-quota"), &insns)
+    } else {
+        build_app_elf(None, &insns)
+    }
+}
+
+/// ADR-114 R4b: EL0 app that opens /workin (FAT16, handle 1), creates /memlim
+/// (memfs, handle 2), attempts a 3rd concurrent open (/probe, must return 0),
+/// closes /memlim, re-opens /probe (must succeed), closes both handles, and
+/// exits 0. Non-zero exit codes 1..=7 identify any unexpected step failure.
+#[cfg(test)]
+pub(crate) fn build_handle_quota_elf() -> Vec<u8> {
+    let mut ro = [0u8; 48];
+    ro[0..7].copy_from_slice(b"/workin");
+    ro[16..23].copy_from_slice(b"/memlim");
+    ro[32..38].copy_from_slice(b"/probe");
+
+    let map_hi16 = ((paging::MAP_WINDOW >> 16) & 0xffff) as u32;
+    let movz = |rd: u32, imm16: u32| 0xD280_0000u32 | (imm16 << 5) | rd;
+    let movz16 = |rd: u32, hi16: u32| 0xD2A0_0000u32 | (hi16 << 5) | rd;
+    let add_imm = |rd: u32, rn: u32, imm12: u32| 0x9100_0000u32 | (imm12 << 10) | (rn << 5) | rd;
+    let mov_r = |rd: u32, rm: u32| 0xAA00_03E0u32 | (rm << 16) | rd;
+    let svc = |nr: u64| 0xD400_0001u32 | ((nr as u32) << 5);
+    let cbz_x0_skip2 = 0xB400_0060u32; // CBZ X0, +3 insns
+    let cbnz_x0_skip2 = 0xB500_0060u32; // CBNZ X0, +3 insns
+
+    let insns = [
+        // 1. fd1 = fs_open("/workin", 7) -> must be != 0
+        movz16(0, map_hi16),
+        movz(1, 7),
+        svc(syscall::SYS_FS_OPEN),
+        cbnz_x0_skip2,
+        movz(0, 1),
+        svc(syscall::SYS_EXIT),
+        mov_r(19, 0),
+        // 2. fd2 = fs_create("/memlim", 7) -> must be != 0
+        movz16(0, map_hi16),
+        add_imm(0, 0, 16),
+        movz(1, 7),
+        svc(syscall::SYS_FS_CREATE),
+        cbnz_x0_skip2,
+        movz(0, 2),
+        svc(syscall::SYS_EXIT),
+        mov_r(20, 0),
+        // 3. 3rd concurrent open fs_open("/probe", 6) -> must be refused (0)
+        movz16(0, map_hi16),
+        add_imm(0, 0, 32),
+        movz(1, 6),
+        svc(syscall::SYS_FS_OPEN),
+        cbz_x0_skip2,
+        movz(0, 3),
+        svc(syscall::SYS_EXIT),
+        // 4. fs_close(fd2) -> must return 0
+        mov_r(0, 20),
+        svc(syscall::SYS_FS_CLOSE),
+        cbz_x0_skip2,
+        movz(0, 4),
+        svc(syscall::SYS_EXIT),
+        // 5. fd3 = fs_open("/probe", 6) -> must now succeed (!= 0)
+        movz16(0, map_hi16),
+        add_imm(0, 0, 32),
+        movz(1, 6),
+        svc(syscall::SYS_FS_OPEN),
+        cbnz_x0_skip2,
+        movz(0, 5),
+        svc(syscall::SYS_EXIT),
+        mov_r(21, 0),
+        // 6. fs_close(fd3) -> must return 0
+        mov_r(0, 21),
+        svc(syscall::SYS_FS_CLOSE),
+        cbz_x0_skip2,
+        movz(0, 6),
+        svc(syscall::SYS_EXIT),
+        // 7. fs_close(fd1) -> must return 0
+        mov_r(0, 19),
+        svc(syscall::SYS_FS_CLOSE),
+        cbz_x0_skip2,
+        movz(0, 7),
+        svc(syscall::SYS_EXIT),
+        // 8. exit(0)
+        movz(0, 0),
+        svc(syscall::SYS_EXIT),
+    ];
+    build_app_elf(Some(&ro), &insns)
+}
+
+/// ADR-114 R4b: runaway EL0 app that spins forever (B .) at EL0_PAGE + 4.
+#[cfg(test)]
+pub(crate) fn build_spin_loop_elf() -> Vec<u8> {
+    let insns = [
+        0xD503_201Fu32, // NOP
+        0x1400_0000u32, // B . (infinite loop at EL0_PAGE + 4)
+        0xD280_0000u32,
+        0xD400_0001u32 | ((syscall::SYS_EXIT as u32) << 5),
+    ];
+    build_app_elf(None, &insns)
+}
+
+/// ADR-114 R4b: runaway EL0 app that creates /worktmp, writes 8 partial bytes,
+/// leaves the FAT16 handle open, and spins forever (B .) at EL0_PAGE + 7 * 4.
+#[cfg(test)]
+pub(crate) fn build_open_write_then_spin_elf() -> Vec<u8> {
+    let mut ro = [0u8; 24];
+    ro[0..8].copy_from_slice(b"/worktmp");
+    ro[16..24].copy_from_slice(b"PARTIAL\n");
+    let map_hi16 = ((paging::MAP_WINDOW >> 16) & 0xffff) as u32;
+    let movz_x0_map = 0xD2A0_0000u32 | (map_hi16 << 5) | 0;
+    let movz_x1_map = 0xD2A0_0000u32 | (map_hi16 << 5) | 1;
+    let insns = [
+        movz_x0_map,
+        0xD280_0101u32,
+        0xD400_0001u32 | ((syscall::SYS_FS_CREATE as u32) << 5),
+        movz_x1_map,
+        0x9100_4021u32,
+        0xD280_0102u32,
+        0xD400_0001u32 | ((syscall::SYS_FS_WRITE as u32) << 5),
+        0x1400_0000u32, // B . (infinite loop at EL0_PAGE + 7 * 4 = 0x8000201c)
         0xD280_0000u32,
         0xD400_0001u32 | ((syscall::SYS_EXIT as u32) << 5),
     ];

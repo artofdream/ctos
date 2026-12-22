@@ -87,6 +87,10 @@ static APP_FAULT_SEEN: crate::percpu::Banked<AtomicBool> = crate::banked!(Atomic
 static APP_FAULT_ESR: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
 static APP_FAULT_ELR: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
 static APP_FAULT_FAR: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
+static APP_CPU_LIMIT: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
+static APP_CPU_TICKS: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
+static APP_CPU_EXCEEDED: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
+static APP_CPU_ELR: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
 
 const KIND_NONE: u8 = 0;
 const KIND_PROBE: u8 = 1;
@@ -150,11 +154,66 @@ pub(crate) fn install_app(pc: u64, sp: u64, ttbr: u64) {
     APP_FAULT_ESR.store(0, Ordering::SeqCst);
     APP_FAULT_ELR.store(0, Ordering::SeqCst);
     APP_FAULT_FAR.store(0, Ordering::SeqCst);
+    APP_CPU_LIMIT.store(0, Ordering::SeqCst);
+    APP_CPU_TICKS.store(0, Ordering::SeqCst);
+    APP_CPU_EXCEEDED.store(false, Ordering::SeqCst);
+    APP_CPU_ELR.store(0, Ordering::SeqCst);
     USER_PC.store(pc, Ordering::SeqCst);
     USER_SP.store(sp, Ordering::SeqCst);
     USER_TTBR.store(ttbr, Ordering::SeqCst);
     KIND.store(KIND_APP, Ordering::SeqCst);
     ACTIVE.store(true, Ordering::SeqCst);
+}
+
+/// ADR-114 R4b: arm the per-app lower-EL timer tick budget (0 = disabled).
+pub(crate) fn arm_app_cpu_budget(max_ticks: u64) {
+    APP_CPU_TICKS.store(0, Ordering::SeqCst);
+    APP_CPU_EXCEEDED.store(false, Ordering::SeqCst);
+    APP_CPU_ELR.store(0, Ordering::SeqCst);
+    APP_CPU_LIMIT.store(max_ticks, Ordering::SeqCst);
+}
+
+/// ADR-114 R4b: disarm the per-app CPU tick budget after ERET returns.
+/// Keeps exceeded snapshot intact so callers can inspect last_app_cpu_limit().
+pub(crate) fn disarm_app_cpu_budget() {
+    if !APP_CPU_EXCEEDED.load(Ordering::SeqCst) {
+        APP_CPU_LIMIT.store(0, Ordering::SeqCst);
+    }
+}
+
+/// ADR-114 R4b: charge one CNTP timer tick to a standing KIND_APP.
+/// Returns true when the app reaches its tick budget and has been cleared.
+pub(crate) fn app_cpu_tick(elr: u64) -> bool {
+    if !is_app() {
+        return false;
+    }
+    let limit = APP_CPU_LIMIT.load(Ordering::SeqCst);
+    if limit == 0 {
+        return false;
+    }
+    let used = APP_CPU_TICKS.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+    if used >= limit {
+        APP_CPU_ELR.store(elr, Ordering::SeqCst);
+        APP_CPU_EXCEEDED.store(true, Ordering::SeqCst);
+        clear_active();
+        return true;
+    }
+    false
+}
+
+/// ADR-114 R4b: (ticks_used, max_ticks, elr) if the last KIND_APP was
+/// preempted for exceeding its CPU tick budget.
+#[allow(dead_code)]
+pub fn last_app_cpu_limit() -> Option<(u64, u64, u64)> {
+    if APP_CPU_EXCEEDED.load(Ordering::SeqCst) {
+        Some((
+            APP_CPU_TICKS.load(Ordering::SeqCst),
+            APP_CPU_LIMIT.load(Ordering::SeqCst),
+            APP_CPU_ELR.load(Ordering::SeqCst),
+        ))
+    } else {
+        None
+    }
 }
 
 /// ADR-105: in the SMP build both cores enter tasks at once, so task lines
