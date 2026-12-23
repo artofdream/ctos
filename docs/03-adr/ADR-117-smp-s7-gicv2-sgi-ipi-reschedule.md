@@ -1,6 +1,6 @@
 # ADR-117 — SMP slice S7: cross-core GICv2 SGI / IPI reschedule wakeups
 
-- Status: **Proposed** (pending sponsor review, merge, and green `main` CI). Changes **no claim**; does not widen ADR-091 rev 4, ADR-106, or ADR-114.
+- Status: **Accepted** (2026-12-23 CET). Merged via [#215](https://github.com/artofdream/ctos/pull/215) (`50fda99e`, reviewed head `41a061f7`); green `main` CI on `50fda99e`: [smoke 51343695708](https://github.com/artofdream/ctos/actions/runs/51343695708), [archify-honesty 51343695710](https://github.com/artofdream/ctos/actions/runs/51343695710), [pages 51343695782](https://github.com/artofdream/ctos/actions/runs/51343695782). Changes **no claim** beyond the S7 ledger row; does not widen ADR-091 rev 4, ADR-106, or ADR-114. QEMU TCG only; not KVM, not real hardware (not run on the arm64 KVM box).
 - Date: 2026-12-22
 - Follows: [ADR-100](ADR-100-smp-race-story-plan.md) (SMP plan), [ADR-105](ADR-105-smp-s5-concurrent-el0-runq.md) (S5 concurrent EL0 and run-queue lock), [ADR-116](ADR-116-smp-s6-irq-preempt.md) (S6 IRQ-driven preemption and per-core timer ticks; explicitly left cross-core IPI/SGI reschedule wakeups out of scope), [ADR-106](ADR-106-smp-claim-sentence-proposal.md) (accepted multi-core claim sentence, unchanged).
 - `_start` untouched. The default single-core build keeps its behaviour and its full smoke.
