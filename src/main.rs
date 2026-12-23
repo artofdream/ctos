@@ -220,6 +220,9 @@ extern "C" fn kernel_main_high() -> ! {
             }
         }
         uart::UART.lock().write_string("smp: done\n");
+        #[cfg(feature = "psci-exit")]
+        qemu::exit_success();
+        #[cfg(not(feature = "psci-exit"))]
         loop {
             unsafe {
                 core::arch::asm!("wfe", options(nomem, nostack));
@@ -488,9 +491,9 @@ fn panic(info: &PanicInfo) -> ! {
     // Lock-free: a panic may fire pre-MMU (where `spin::Mutex` exclusives fail
     // on real hardware) or while the interrupted context holds `UART`.
     let _ = core::fmt::Write::write_fmt(&mut uart::raw(), format_args!("{}\n", info));
-    #[cfg(any(test, feature = "force-fail"))]
+    #[cfg(any(test, feature = "force-fail", feature = "psci-exit"))]
     qemu::exit_failure();
-    #[cfg(not(any(test, feature = "force-fail")))]
+    #[cfg(not(any(test, feature = "force-fail", feature = "psci-exit")))]
     loop {
         unsafe {
             core::arch::asm!("wfe", options(nomem, nostack));
@@ -502,9 +505,9 @@ fn panic(info: &PanicInfo) -> ! {
 fn alloc_error(_layout: core::alloc::Layout) -> ! {
     // Do not format — formatting an OOM could allocate again.
     uart::write_str_raw("heap: oom\n");
-    #[cfg(any(test, feature = "force-fail"))]
+    #[cfg(any(test, feature = "force-fail", feature = "psci-exit"))]
     qemu::exit_failure();
-    #[cfg(not(any(test, feature = "force-fail")))]
+    #[cfg(not(any(test, feature = "force-fail", feature = "psci-exit")))]
     loop {
         unsafe {
             core::arch::asm!("wfe", options(nomem, nostack));

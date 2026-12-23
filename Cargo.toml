@@ -11,6 +11,13 @@ default = []
 # Panic after UART hello so sensors can prove a non-zero QEMU exit.
 # Not enabled in the default build or default `cargo test`.
 force-fail = []
+# ADR-118: opt-in PSCI 0.2+ SYSTEM_OFF (0x8400_0008, HVC conduit) exit
+# path for QEMU virt under KVM (where ARM semihosting HLT #0xf000 traps
+# as EL1 UNDEF instead of stopping QEMU). Emits an explicit serial
+# marker (`ctos: psci-exit status=ok|fail`) before powering off so the
+# host runner decides pass/fail fail-closed. Default TCG semihosting
+# path unchanged.
+psci-exit = []
 # ADR-085 B2-P: boot straight to the standing-EL0 SError probe under
 # QEMU -accel kvm on real arm64 (Graviton). Skips GIC/timer/virtio/FAT/
 # samples (KVM hosts may lack GICv2). Opt-in only; default build unchanged.
