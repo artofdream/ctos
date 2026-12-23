@@ -41,28 +41,28 @@ Under real-silicon arm64 KVM (`-accel kvm -machine virt,gic-version=2 -cpu host`
 
 ## Real-silicon KVM evidence (two Raspberry Pi 5 boards, 2026-12-23 CET)
 
-Both boards are Raspberry Pi 5 (BCM2712, 4× Cortex-A76, 8 GB RAM, SD card boot), running Debian 13 trixie aarch64, Linux `6.18.65+rpt-rpi-2712`, QEMU `10.0.13`, native `/dev/kvm`, and Rust `nightly-2026-09-12`. All KVM runs used `-accel kvm -machine virt,gic-version=2 -cpu host` via `scripts/qemu-aarch64.sh` with `CTOS_KVM=1` (plus `CTOS_QEMU_SMP=2` for two-core runs), with no inference or other local workloads running during the measurements.
+Both boards are Raspberry Pi 5 (BCM2712, 4× Cortex-A76, 8 GB RAM, SD card boot), running Debian 13 trixie aarch64, Linux `6.18.65+rpt-rpi-2712`, QEMU `10.0.13`, native `/dev/kvm`, and Rust `nightly-2026-09-12`. All KVM runs used `-accel kvm -machine virt,gic-version=2 -cpu host` via `scripts/qemu-aarch64.sh` with `CTOS_KVM=1` (plus `CTOS_QEMU_SMP=2` for two-core runs).
 
 ### Commit provenance
 
 - **Workload, soak, and `force-fail` runs** were executed on both boards at commit `e22909d134d2ad56caba47a5267ef1880325e470`.
 - **`-smp 2` positive and negative-control reruns** were executed on both boards at merge commit `8284c97ae2eb869bc1166085bfc9b9f647325186` (merging `origin/main` `ff212553` — docs-only PR #216 — into `e22909d1`; `git diff e22909d1 8284c97a -- src scripts Cargo.toml` is empty).
-- **Why `-smp 2` was rerun:** An initial `-smp 2` pass on `e22909d1` failed to define `smp2_check` in its temporary wrapper (logging exit `127` instead of running the marker checker), and a follow-up wrapper enabled `set -o pipefail`, which caused `tr -d '\r' | grep -a -E -q` inside `smp2_check` to fail intermittently on `SIGPIPE` even when the line was present (`scripts/qemu-smoke.sh` uses `set -eu` without `pipefail`). Both earlier passes were discarded and replaced by the clean reruns below using `set -eu` (no `pipefail`) with `declare -F smp2_check` verified before running.
+- **Why `-smp 2` was rerun:** An initial `-smp 2` pass on `e22909d1` failed to define `smp2_check` in its temporary wrapper (logging exit `127` instead of running the marker checker), and a follow-up wrapper enabled `set -o pipefail`, which `scripts/qemu-smoke.sh` does not use (it runs `set -eu`). Re-checking the same saved `cts-pi51` logs with `smp2_check` gave 20/40 passes with `pipefail` and 40/40 without, so the `pipefail` results were not treated as evidence. Both earlier passes were discarded and replaced by the clean reruns below using `set -eu` (no `pipefail`) with `declare -F smp2_check` verified before running.
 
 ### Per-board workload, soak, and `force-fail` results (commit `e22909d1`)
 
 | Board | `/workapp` hello boot (T1) | `worksoak-100` | `worksoak-1000` | `force-fail,psci-exit` | Thermal / throttling |
 |---|---|---|---|---|---|
-| `cts-pi5` | exit `0`, `work: ok records=33 rejected=22 ticks=520610`, `/workout` 447 B byte-exact, wall 18.017 s | 205/205 in 37.631 s | 205/205 in 52.877 s (1,000 runs, 0 mismatches, 0 leaks) | exit `1`, `status=fail` in 0.788 s | peak 67.5 °C, `throttled=0x0` |
-| `cts-pi51` | exit `0`, `work: ok records=33 rejected=22 ticks=961288`, `/workout` 447 B byte-exact, wall 18.513 s | 205/205 in 45.353 s | 205/205 in 60.437 s (1,000 runs, 0 mismatches, 0 leaks) | exit `1`, `status=fail` in 1.026 s | peak 73.6 °C, `throttled=0x0` |
+| `cts-pi5` | exit `0`, `work: ok records=33 rejected=22 ticks=520610`, `/workout` 447 B byte-exact, wall 18.017 s | 205/205 in 37.631 s | 205/205 in 52.877 s (1,000 runs, 0 mismatches, 0 leaks) | exit `1`, `status=fail` in 0.788 s | highest reading 67.5 °C (after T2), `throttled=0x0` |
+| `cts-pi51` | exit `0`, `work: ok records=33 rejected=22 ticks=961288`, `/workout` 447 B byte-exact, wall 18.513 s | 205/205 in 45.353 s | 205/205 in 60.437 s (1,000 runs, 0 mismatches, 0 leaks) | exit `1`, `status=fail` in 1.026 s | highest reading 73.6 °C, `throttled=0x0` |
 
-**T1 wall-time breakdown (`~18 s` vs `0.447 s` in the earlier `ba890bbe` trial):** Timed line-by-line on `cts-pi5` at `8284c97a`, running the hello kernel through `scripts/qemu-aarch64.sh` spends 0.057 s in `mkfat16.py`, 0.116 s in `mkfat32.sh`, 0.293 s booting to `net: tcp-in-listen`, **15.004 s** waiting for the uninjected ADR-109 inbound TCP probe (`net: tcp-in-fail reason=timeout`), 0.166 s on the remaining probes including `/workapp` (~0.006 s for `/workapp` itself), and **2.000 s** waiting for uninjected PL011 UART RX (`input: rx missed`), totaling 17.613 s in QEMU (~17.8–18.5 s end-to-end). The ~18 s figure therefore measures a full uninjected hello-kernel boot including ~17.0 s of host-injection timeouts; the 0.447 s figure from the separate `ba890bbe` trial below did not sit through those uninjected timeouts.
+**T1 wall-time breakdown (`~18 s` vs `0.447 s` in the earlier `ba890bbe` trial):** Timed line-by-line on `cts-pi5` at `8284c97a`, running the hello kernel through `scripts/qemu-aarch64.sh` spends 0.057 s in `mkfat16.py`, 0.116 s in `mkfat32.sh`, 0.293 s booting to `net: tcp-in-listen`, **15.004 s** waiting for the uninjected ADR-109 inbound TCP probe (`net: tcp-in-fail reason=timeout`), 0.166 s on the remaining probes including `/workapp` (~0.006 s for `/workapp` itself), and **2.000 s** waiting for uninjected PL011 UART RX (`input: rx missed`), totaling 17.613 s in QEMU (~17.8–18.5 s end-to-end). The ~18 s figure therefore measures a full uninjected hello-kernel boot including ~17.0 s of host-injection timeouts; by arithmetic, the 0.447 s figure from the separate `ba890bbe` trial below cannot include those ~17 s of waits; why it did not is not recorded.
 
 ### Per-board `-smp 2` S1–S7 clean rerun results (commit `8284c97a`, code identical to `e22909d1`)
 
 This is the **first real-silicon KVM result for ADR-117 (SMP S7)** on both boards.
 
-#### `cts-pi5` (temp 56.5 °C before → 57.6 °C after, `throttled=0x0`)
+#### `cts-pi5` (temp 55.4 °C at start, 63.7 °C just before runs, 64.2 °C at end; point readings, `throttled=0x0` at each)
 
 - **5/5 positive runs** (`smp2-probe,psci-exit`, `-smp 2`): every run exited `0`, printed `ctos: psci-exit status=ok`, and passed `smp2_check` (exit `0`).
   - S6: `ticks cpu0=4 cpu1=4`, `preempt cpu0=4 cpu1=4`, `migrations` = 8, 8, 6, 8, 6 across the 5 runs, `done=3/3 viol=0`.
@@ -72,7 +72,7 @@ This is the **first real-silicon KVM result for ADR-117 (SMP S7)** on both board
   - `preempt-no-irq-probe` (S6): runner exit `1`, `status=fail` (no `status=ok`), `smp2_check=1`, missing `/^smp: s6 ticks cpu0=[1-9][0-9]* cpu1=[1-9][0-9]*[[:space:]]*$/` (`smp: s6 missed no-preempt cpu0=0 cpu1=0 ticks0=0 ticks1=0`).
   - `sgi-no-ipi-probe` (S7): runner exit `1`, `status=fail` (no `status=ok`), `smp2_check=1`, missing `/^smp: s7 wake cpu0->cpu1 sgi=1 sent=1 recv=1 src=0 ticks=0 task=ok[[:space:]]*$/` (`smp: s7 wake cpu0->cpu1 sgi=1 sent=0 recv=0 src=none ticks=1 task=missed`, `smp: s7 missed no-ipi sent0=0 recv1=0 ticks1=1`).
 
-#### `cts-pi51` (temp 64.8 °C before, peak 74.7 °C during build, 69.2 °C after, `throttled=0x0`)
+#### `cts-pi51` (temp 64.8 °C at start, 73.0 °C just before runs, 71.4 °C at end, 69.2 °C ten seconds later; point readings, `throttled=0x0` at each)
 
 - **5/5 positive runs** (`smp2-probe,psci-exit`, `-smp 2`): every run exited `0`, printed `ctos: psci-exit status=ok`, and passed `smp2_check` (exit `0`).
   - S6: runs 1–4 `ticks cpu0=4 cpu1=4`, `preempt cpu0=4 cpu1=4`, `migrations` = 8, 8, 6, 8; run 5 `ticks cpu0=3 cpu1=4`, `preempt cpu0=3 cpu1=4`, `migrations=5`; all 5/5 `done=3/3 viol=0`.
@@ -86,7 +86,7 @@ This is the **first real-silicon KVM result for ADR-117 (SMP S7)** on both board
 
 Kept separate from the `e22909d1` / `8284c97a` evidence above because it predates both `psci-exit` and ADR-117:
 
-- On 2026-12-22–23 CET on `cts-pi5` at `main` `ba890bbe` (`-accel kvm -machine virt,gic-version=2 -cpu host`): `/workapp` completed in 0.447 s (447 B `/workout` byte-exact; run without sitting through the uninjected 17 s TCP/UART timeouts), `worksoak-100` 205/205 in 29.410 s, `worksoak-1000` 205/205 in 40.362 s, ADR-116 `-smp 2` 5/5 in 0.385–0.392 s (5–8 migrations, `viol=0`), `-smp 1` negative failed closed (`rc=-2`); peak 67.0 °C, `throttled=0x0`. That trial exposed that semihosting `HLT #0xf000` traps (`esr=0x2000000`) and loops under KVM, motivating `psci-exit`.
+- On 2026-12-22–23 CET on `cts-pi5` at `main` `ba890bbe` (`-accel kvm -machine virt,gic-version=2 -cpu host`): `/workapp` completed in 0.447 s (447 B `/workout` byte-exact; by arithmetic this time excludes the ~17 s TCP/UART waits), `worksoak-100` 205/205 in 29.410 s, `worksoak-1000` 205/205 in 40.362 s, ADR-116 `-smp 2` 5/5 in 0.385–0.392 s (5–8 migrations, `viol=0`), `-smp 1` negative failed closed (`rc=-2`); peak 67.0 °C, `throttled=0x0`. That trial exposed that semihosting `HLT #0xf000` traps (`esr=0x2000000`) and loops under KVM, motivating `psci-exit`.
 
 ## What this does not claim
 
