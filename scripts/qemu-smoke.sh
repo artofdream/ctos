@@ -2513,6 +2513,83 @@ if [ "$fail_ec" -eq 124 ]; then
 fi
 echo "qemu-smoke: force-fail exited $fail_ec (fail-closed ok)"
 
+# ADR-118: opt-in PSCI SYSTEM_OFF exit path (no -semihosting) + fail-closed
+# host-side serial-marker decision.
+echo "qemu-smoke: ADR-118 psci-exit checker self-tests + TCG positive/negative"
+psci_tmp=$(mktemp)
+: >"$psci_tmp"
+if "$ROOT/scripts/qemu-aarch64.sh" --check-psci-log "$psci_tmp" 2>/dev/null; then
+    echo "qemu-smoke: psci-exit checker PASSED on empty log" >&2; rm -f "$psci_tmp"; exit 1
+fi
+printf 'Hello World!\n' >"$psci_tmp"
+if "$ROOT/scripts/qemu-aarch64.sh" --check-psci-log "$psci_tmp" 2>/dev/null; then
+    echo "qemu-smoke: psci-exit checker PASSED on missing status marker" >&2; rm -f "$psci_tmp"; exit 1
+fi
+printf 'Hello World!\nctos: psci-exit status=fail\n' >"$psci_tmp"
+if "$ROOT/scripts/qemu-aarch64.sh" --check-psci-log "$psci_tmp" 2>/dev/null; then
+    echo "qemu-smoke: psci-exit checker PASSED on status=fail" >&2; rm -f "$psci_tmp"; exit 1
+fi
+printf 'ctos: psci-exit status=ok\nctos: psci-exit status=fail\n' >"$psci_tmp"
+if "$ROOT/scripts/qemu-aarch64.sh" --check-psci-log "$psci_tmp" 2>/dev/null; then
+    echo "qemu-smoke: psci-exit checker PASSED on mixed ok+fail" >&2; rm -f "$psci_tmp"; exit 1
+fi
+printf 'Hello World!\nctos: psci-exit status=ok\n' >"$psci_tmp"
+if ! "$ROOT/scripts/qemu-aarch64.sh" --check-psci-log "$psci_tmp"; then
+    echo "qemu-smoke: psci-exit checker FAILED on valid status=ok" >&2; rm -f "$psci_tmp"; exit 1
+fi
+rm -f "$psci_tmp"
+
+psci_neg_log=$(mktemp)
+set +e
+CTOS_PSCI_EXIT=1 timeout "$FORCE_FAIL_TIMEOUT_SECS" cargo test --features force-fail,psci-exit -- --nocapture >"$psci_neg_log" 2>&1
+psci_neg_ec=$?
+set -e
+if [ "$psci_neg_ec" -eq 0 ]; then
+    tail -n 30 "$psci_neg_log" >&2
+    echo "qemu-smoke: force-fail,psci-exit unexpectedly passed" >&2
+    rm -f "$psci_neg_log"; exit 1
+fi
+if [ "$psci_neg_ec" -eq 124 ]; then
+    tail -n 30 "$psci_neg_log" >&2
+    echo "qemu-smoke: force-fail,psci-exit timed out (PSCI SYSTEM_OFF exit missing?)" >&2
+    rm -f "$psci_neg_log"; exit 1
+fi
+if ! tr -d '\r' <"$psci_neg_log" | grep -a -E -q '^ctos: psci-exit status=fail[[:space:]]*$'; then
+    tail -n 30 "$psci_neg_log" >&2
+    echo "qemu-smoke: force-fail,psci-exit missing status=fail marker" >&2
+    rm -f "$psci_neg_log"; exit 1
+fi
+if tr -d '\r' <"$psci_neg_log" | grep -a -E -q '^ctos: psci-exit status=ok[[:space:]]*$'; then
+    tail -n 30 "$psci_neg_log" >&2
+    echo "qemu-smoke: force-fail,psci-exit unexpectedly emitted status=ok" >&2
+    rm -f "$psci_neg_log"; exit 1
+fi
+rm -f "$psci_neg_log"
+
+cargo build --features psci-exit --target-dir target/psci-exit
+psci_pos_log=$(mktemp)
+set +e
+CTOS_PSCI_EXIT=1 timeout "$TIMEOUT_SECS" "$ROOT/scripts/qemu-aarch64.sh" target/psci-exit/aarch64-ctos/debug/ctos >"$psci_pos_log" 2>&1
+psci_pos_ec=$?
+set -e
+if [ "$psci_pos_ec" -ne 0 ]; then
+    tail -n 40 "$psci_pos_log" >&2
+    echo "qemu-smoke: psci-exit positive boot failed (exit $psci_pos_ec)" >&2
+    rm -f "$psci_pos_log"; exit 1
+fi
+for psci_re in \
+    '^work: ok records=33 rejected=22 ticks=[1-9][0-9]*[[:space:]]*$' \
+    '^exception: fatal nested[[:space:]]*$' \
+    '^ctos: psci-exit status=ok[[:space:]]*$'; do
+    if ! tr -d '\r' <"$psci_pos_log" | grep -a -E -q "$psci_re"; then
+        tail -n 40 "$psci_pos_log" >&2
+        echo "qemu-smoke: psci-exit positive boot missing marker matching '$psci_re'" >&2
+        rm -f "$psci_pos_log"; exit 1
+    fi
+done
+rm -f "$psci_pos_log"
+echo "qemu-smoke: ADR-118 psci-exit ok (checker self-tests + force-fail,psci-exit exited $psci_neg_ec + positive PSCI SYSTEM_OFF boot exited 0 without -semihosting)"
+
 # ADR-087 negative probe: a kernel with one planted identity page must make
 # the TTBR0 identity inventory report the leak and withhold inv-ok / ident: ok.
 INV_LEAK_TIMEOUT_SECS="${CTOS_INV_LEAK_TIMEOUT:-$TIMEOUT_SECS}"

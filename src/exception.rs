@@ -83,6 +83,8 @@ const SPSR_EL0_MASKED: u64 = 0x3c0;
 
 static BRK_COUNT: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
 static NEST_FATAL: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
+#[cfg(all(not(any(test, feature = "force-fail")), feature = "psci-exit"))]
+static NEST_FATAL_ARMED: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
 static EXPECT_NX: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
 static NX_CAUGHT: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
 static EXPECT_GUARD: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
@@ -1498,15 +1500,20 @@ pub fn trigger_fatal_nested() -> ! {
     fatal_probe_missed();
 }
 
-fn park() -> ! {
-    #[cfg(any(test, feature = "force-fail"))]
-    crate::qemu::exit_failure();
-    #[cfg(not(any(test, feature = "force-fail")))]
+#[allow(dead_code)] // used by cpu1 fatal park under smp2-probe
+fn park_forever() -> ! {
     loop {
         unsafe {
             core::arch::asm!("wfe", options(nomem, nostack));
         }
     }
+}
+
+fn park() -> ! {
+    #[cfg(any(test, feature = "force-fail", feature = "psci-exit"))]
+    crate::qemu::exit_failure();
+    #[cfg(not(any(test, feature = "force-fail", feature = "psci-exit")))]
+    park_forever();
 }
 
 /// Drop to EL1 if needed, point `VBAR_EL1` at the table, then split stacks.
@@ -1681,6 +1688,8 @@ pub extern "C" fn handle_sync_exception(ctx: &mut ExceptionContext) {
         );
         ctx.elr = ctx.elr.wrapping_add(4);
         if NEST_FATAL.swap(false, Ordering::SeqCst) {
+            #[cfg(all(not(any(test, feature = "force-fail")), feature = "psci-exit"))]
+            NEST_FATAL_ARMED.store(true, Ordering::SeqCst);
             // Still on SP_EL1 / SPSel=1. Nested BRK takes the SP_ELx bank.
             unsafe {
                 core::arch::asm!("brk #0");
@@ -2068,7 +2077,7 @@ pub extern "C" fn handle_fatal_exception(esr: u64, elr: u64, kind: u64) -> ! {
             let sp: u64;
             unsafe { core::arch::asm!("mov {s}, sp", s = out(reg) sp, options(nomem, nostack)) };
             crate::smp::note_cpu1_fatal(crate::smp::on_cpu1_fatal_stack(sp));
-            park();
+            park_forever();
         }
     }
     // Marker first, before any formatting, and without the UART mutex.
@@ -2079,6 +2088,10 @@ pub extern "C" fn handle_fatal_exception(esr: u64, elr: u64, kind: u64) -> ! {
         "exception: fatal esr={:#x} elr={:#x} kind={:#x}",
         esr, elr, kind
     );
+    #[cfg(all(not(any(test, feature = "force-fail")), feature = "psci-exit"))]
+    if NEST_FATAL_ARMED.swap(false, Ordering::SeqCst) {
+        crate::qemu::exit_success();
+    }
     park();
 }
 

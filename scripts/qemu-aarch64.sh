@@ -11,6 +11,35 @@
 # Host `-netdev` without guest virtio-net code is not a probe.
 # ADR-045 taken-SError QMP lives in qemu-serial-inject.py (hello smoke),
 # not this cargo-test runner — no #[test_case] without a host inject.
+psci_check_log() {
+    # Strict fail-closed check for PSCI SYSTEM_OFF exit (ADR-118).
+    # SYSTEM_OFF carries no exit status (QEMU exits 0 either way), so pass/fail
+    # is decided strictly from explicit serial markers:
+    #   - any `ctos: psci-exit status=fail` line -> FAIL (exit 1)
+    #   - missing `ctos: psci-exit status=ok` line -> FAIL (exit 1)
+    #   - otherwise -> PASS (exit 0)
+    log_file="$1"
+    if tr -d '\r' <"$log_file" | grep -a -E -q '^ctos: psci-exit status=fail[[:space:]]*$'; then
+        echo "qemu-aarch64: psci-exit fail-closed: saw 'ctos: psci-exit status=fail'" >&2
+        return 1
+    fi
+    if ! tr -d '\r' <"$log_file" | grep -a -E -q '^ctos: psci-exit status=ok[[:space:]]*$'; then
+        echo "qemu-aarch64: psci-exit fail-closed: missing 'ctos: psci-exit status=ok'" >&2
+        return 1
+    fi
+    return 0
+}
+
+if [ "${1:-}" = "--check-psci-log" ]; then
+    shift
+    if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+        echo "qemu-aarch64: usage: $0 --check-psci-log <logfile>" >&2
+        exit 1
+    fi
+    psci_check_log "$1"
+    exit $?
+fi
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 IMG="${CTOS_BLK_IMAGE:-$ROOT/target/fat16.img}"
 if ! command -v python3 >/dev/null 2>&1; then
@@ -82,18 +111,49 @@ if [ -z "${CTOS_FAT32_IMAGE:-}" ] && ! "$ROOT/scripts/mkfat32.sh" "$F32"; then
 fi
 # ADR-079: default probe CPU is cortex-a76 (FEAT_PAN; pan: present).
 # Historical cortex-a57 stays pan: absent (ADR-026/054). Do not silent -cpu.
+KERNEL_ELF="$1"
 QEMU_BIN="${CTOS_QEMU:-qemu-system-aarch64}"
-exec "$QEMU_BIN" \
-    -machine virt \
-    -cpu cortex-a76 \
-    -m 128M \
-    -display none \
-    -serial stdio \
-    -semihosting \
+PSCI_EXIT="${CTOS_PSCI_EXIT:-0}"
+KVM_MODE="${CTOS_KVM:-0}"
+if [ "$KVM_MODE" = 1 ]; then
+    PSCI_EXIT=1
+fi
+
+set --
+if [ "$KVM_MODE" = 1 ]; then
+    set -- "$@" -accel kvm -machine virt,gic-version=2 -cpu host
+else
+    set -- "$@" -machine virt -cpu cortex-a76
+fi
+if [ -n "${CTOS_QEMU_SMP:-}" ]; then
+    set -- "$@" -smp "$CTOS_QEMU_SMP"
+fi
+set -- "$@" -m 128M -display none -serial stdio
+if [ "$PSCI_EXIT" != 1 ]; then
+    set -- "$@" -semihosting
+fi
+set -- "$@" \
     -drive if=none,file="$F32",format=raw,readonly=on,id=hd32 \
     -device virtio-blk-device,drive=hd32 \
     -drive if=none,file="$IMG",format=raw,cache=writethrough,id=hd0 \
     -device virtio-blk-device,drive=hd0 \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.4:7-cmd:"$ROOT/scripts/tcp-echo-stdio.sh" \
     -device virtio-net-device,netdev=net0 \
-    -kernel "$1"
+    -kernel "$KERNEL_ELF"
+
+if [ "$PSCI_EXIT" != 1 ]; then
+    exec "$QEMU_BIN" "$@"
+fi
+
+psci_log=$(mktemp)
+trap 'rm -f "$psci_log"' EXIT
+set +e
+"$QEMU_BIN" "$@" >"$psci_log" 2>&1
+qemu_rc=$?
+set -e
+cat "$psci_log"
+if [ "$qemu_rc" -ne 0 ]; then
+    echo "qemu-aarch64: QEMU exited $qemu_rc" >&2
+    exit "$qemu_rc"
+fi
+psci_check_log "$psci_log"
