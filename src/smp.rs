@@ -89,6 +89,7 @@ struct Block {
     s4_failed: AtomicU64,
     s5_go: AtomicU64,
     s6_go: AtomicU64,
+    s7_go: AtomicU64,
 }
 
 static mut BLOCK: Block = Block {
@@ -119,6 +120,7 @@ static mut BLOCK: Block = Block {
     s4_failed: AtomicU64::new(0),
     s5_go: AtomicU64::new(0),
     s6_go: AtomicU64::new(0),
+    s7_go: AtomicU64::new(0),
 };
 
 /// Secondary's own stack (no guard page; ADR-102 limits).
@@ -785,6 +787,18 @@ extern "C" fn cpu1_kernel_main(block: &'static Block) -> ! {
         };
         if mode == 1 {
             cpu1_s6();
+        }
+        // ADR-117 (S7): wait for core 0 to either run S7 (1) or skip straight
+        // to the S5 fatal-stack check (2).
+        let mode7 = loop {
+            let v = block.s7_go.load(Ordering::SeqCst);
+            if v != 0 {
+                break v;
+            }
+            core::hint::spin_loop();
+        };
+        if mode7 == 1 {
+            cpu1_s7();
         }
         // ADR-105: prove the nested BRK lands on this core's own fatal stack.
         // Noreturn on core 1; core 0 waits on CPU1_FATAL_SEEN.
@@ -1959,12 +1973,429 @@ pub fn observe_s6() -> bool {
     }
 }
 
+
+// =========================================================================
+// ADR-117 (S7, smp2-probe): cross-core GICv2 SGI / IPI reschedule wakeups.
+// =========================================================================
+
+const S7_NTASKS: usize = 2;
+const S7_MAGICS: [u64; S7_NTASKS] = [
+    0x5701_cafe_0001_beef,
+    0x5702_cafe_0002_beef,
+];
+
+#[allow(dead_code)]
+struct S7Task {
+    id: usize,
+    space: crate::paging::TaskSpace,
+    slot: crate::asidgen::Slot,
+    frame: crate::exception::El0Frame,
+    text: u64,
+    data: u64,
+    stack: u64,
+    magic: u64,
+    ok: bool,
+}
+
+static mut S7_TEXT: [TaskPage; S7_NTASKS] = [
+    TaskPage([0; 4096]),
+    TaskPage([0; 4096]),
+];
+static mut S7_DATA: [TaskPage; S7_NTASKS] = [
+    TaskPage([0; 4096]),
+    TaskPage([0; 4096]),
+];
+static mut S7_STACK: [TaskPage; S7_NTASKS] = [
+    TaskPage([0; 4096]),
+    TaskPage([0; 4096]),
+];
+static mut S7_TASKS: [Option<S7Task>; S7_NTASKS] = [None, None];
+
+static S7_CPU1_PARKED: AtomicU64 = AtomicU64::new(0);
+static S7_P1_WOKE: AtomicU64 = AtomicU64::new(0);
+static S7_P1_TICKS: AtomicU64 = AtomicU64::new(0);
+static S7_P1_TASK_OK: AtomicU64 = AtomicU64::new(0);
+static S7_P1_DONE: AtomicU64 = AtomicU64::new(0);
+
+static S7_CPU0_PARKED: AtomicU64 = AtomicU64::new(0);
+static S7_P2_SKIP: AtomicU64 = AtomicU64::new(0);
+static S7_CPU1_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// Minimal execute-only EL0 payload for S7:
+///   x0 = TASK_DATA_VA, x1 = magic, x2 = magic.rotate_left(13)
+/// Stores x1 at [x0, #0], x2 at [x0, #8], then exits via SVC_EXIT.
+fn fill_s7_text(pa: u64) {
+    // str x1, [x0, #0]  -> 0xF900_0001
+    // str x2, [x0, #8]  -> 0xF900_0402
+    write_u32(pa, 0, 0xF900_0001);
+    write_u32(pa, 1, 0xF900_0402);
+    write_u32(pa, 2, SVC_EXIT_A64);
+    sync_icache_pa(pa);
+}
+
+fn make_s7_task(i: usize, magic: u64) -> Option<S7Task> {
+    let space = crate::paging::task_space_new()?;
+    let text = crate::paging::identity_pa(unsafe { core::ptr::addr_of!(S7_TEXT[i]) as u64 });
+    let data = crate::paging::identity_pa(unsafe { core::ptr::addr_of!(S7_DATA[i]) as u64 });
+    let stack = crate::paging::identity_pa(unsafe { core::ptr::addr_of!(S7_STACK[i]) as u64 });
+    fill_s7_text(text);
+    unsafe {
+        core::ptr::write_bytes(crate::paging::frame_cpu_va(data) as *mut u8, 0, 4096);
+        core::ptr::write_bytes(crate::paging::frame_cpu_va(stack) as *mut u8, 0, 4096);
+    }
+    let leaf = if cfg!(feature = "xo-leak-probe") {
+        crate::paging::TaskLeaf::Rx
+    } else {
+        crate::paging::TaskLeaf::Xo
+    };
+    if !crate::paging::task_space_map(&space, 0, text, leaf)
+        || !crate::paging::task_space_map(&space, 1, data, crate::paging::TaskLeaf::Rw)
+        || !crate::paging::task_space_map(&space, 2, stack, crate::paging::TaskLeaf::Rw)
+    {
+        crate::paging::task_space_free(&space);
+        return None;
+    }
+    let slot = crate::asidgen::alloc();
+    let mut frame = crate::exception::El0Frame::new(
+        crate::paging::TASK_TEXT_VA,
+        crate::paging::TASK_STACK_VA + 4096 - 16,
+        false,
+    );
+    frame.x[0] = crate::paging::TASK_DATA_VA;
+    frame.x[1] = magic;
+    frame.x[2] = magic.rotate_left(13);
+    Some(S7Task {
+        id: i,
+        space,
+        slot,
+        frame,
+        text,
+        data,
+        stack,
+        magic,
+        ok: false,
+    })
+}
+
+fn s7_run_el0_task(t: &mut S7Task) -> bool {
+    let asid = crate::asidgen::switch_to(&mut t.slot);
+    let ttbr = crate::paging::task_ttbr0(&t.space, asid);
+    crate::el0::install_task(t.frame.elr, t.frame.sp_el0, ttbr);
+    if !crate::el0::is_active() {
+        crate::asidgen::release_cpu();
+        return false;
+    }
+    unsafe {
+        crate::exception::eret_to_el0_frame_ttbr(&t.frame, ttbr);
+    }
+    crate::asidgen::release_cpu();
+    crate::paging::switch_ttbr0_no_tlbi(crate::paging::kernel_ttbr0());
+
+    let exited = !crate::el0::is_active();
+    let base = crate::paging::frame_cpu_va(t.data) as *const u64;
+    let (got0, got1) = unsafe {
+        (
+            core::ptr::read_volatile(base.add(0)),
+            core::ptr::read_volatile(base.add(1)),
+        )
+    };
+    let ok = exited && got0 == t.magic && got1 == t.magic.rotate_left(13);
+    t.ok = ok;
+    ok
+}
+
+/// Race-free ARM64 WFI wait for RESCHED_SGI_ID, bounded by a long-period
+/// one-shot CNTP safety watchdog.
+///
+/// With PSTATE.I masked, any pending GIC interrupt (SGI or watchdog PPI)
+/// wakes WFI without lost wakeups; briefly unmasking IRQs lets the EL1 IRQ
+/// vector acknowledge (GICC_IAR), count, and EOI it. In the positive path
+/// the SGI arrives long before the watchdog, so timer_ticks_during_wait == 0.
+fn s7_wait_for_sgi(parked_flag: &AtomicU64, watchdog_ticks: u64) -> (bool, u64) {
+    let cpu = crate::percpu::id();
+    crate::gic::mask_irqs();
+    crate::timer::stop();
+    let ticks_before = crate::timer::cpu_tick_count(cpu);
+    let sgi_before = crate::gic::sgi_received_count(cpu);
+    crate::timer::arm_oneshot(watchdog_ticks);
+
+    parked_flag.store(1, Ordering::SeqCst);
+    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+
+    loop {
+        let got_sgi = crate::gic::sgi_received_count(cpu) > sgi_before;
+        let got_tick = crate::timer::cpu_tick_count(cpu) > ticks_before;
+        if got_sgi || got_tick {
+            break;
+        }
+        unsafe {
+            asm!("dsb sy", "wfi", options(nomem, nostack));
+        }
+        crate::gic::unmask_irqs();
+        unsafe {
+            asm!("isb", options(nomem, nostack));
+        }
+        crate::gic::mask_irqs();
+    }
+    crate::timer::stop();
+
+    let sgi_delta = crate::gic::sgi_received_count(cpu).saturating_sub(sgi_before);
+    let tick_delta = crate::timer::cpu_tick_count(cpu).saturating_sub(ticks_before);
+    (sgi_delta >= 1, tick_delta)
+}
+
+fn cpu1_s7() {
+    let freq = cntfrq().max(1);
+    let watchdog = (freq / 2).max(100_000);
+    crate::gic::enable_sgi(crate::gic::RESCHED_SGI_ID);
+
+    // Phase 1: sleep in WFI until CPU0 sends RESCHED_SGI_ID (or watchdog).
+    let (woke1, ticks1) = s7_wait_for_sgi(&S7_CPU1_PARKED, watchdog);
+    S7_P1_WOKE.store(woke1 as u64, Ordering::SeqCst);
+    S7_P1_TICKS.store(ticks1, Ordering::SeqCst);
+
+    let mut task_ok = false;
+    if woke1 {
+        if let Some(id) = crate::runq::pick() {
+            let tasks = unsafe { &mut *core::ptr::addr_of_mut!(S7_TASKS) };
+            if let Some(t) = tasks.get_mut(id).and_then(|x| x.as_mut()) {
+                task_ok = s7_run_el0_task(t);
+            }
+            crate::runq::put(id, true);
+        }
+    }
+    S7_P1_TASK_OK.store(task_ok as u64, Ordering::SeqCst);
+    S7_P1_DONE.store(1, Ordering::SeqCst);
+    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+
+    // Phase 2: wait for CPU0 to park in WFI (or skip if Phase 1 failed).
+    let t0 = crate::timer::cntpct();
+    loop {
+        if S7_P2_SKIP.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        if S7_CPU0_PARKED.load(Ordering::SeqCst) != 0 {
+            let _ = crate::runq::spawn();
+            if !cfg!(feature = "sgi-no-ipi-probe") {
+                crate::gic::send_sgi(0, crate::gic::RESCHED_SGI_ID);
+            }
+            break;
+        }
+        if crate::timer::cntpct().wrapping_sub(t0) > freq * 4 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    S7_CPU1_DONE.store(1, Ordering::SeqCst);
+    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+}
+
+/// ADR-117 (S7) on core 0, after S6. Proves bidirectional cross-core GICv2
+/// SGI #1 reschedule wakeups out of WFI (CPU0 -> CPU1 and CPU1 -> CPU0)
+/// with timer_ticks_during_wait == 0 and immediate EL0 task execution on
+/// each woken core, plus a fail-closed negative build (sgi-no-ipi-probe).
+pub fn observe_s7() -> bool {
+    let freq = cntfrq().max(1);
+    let watchdog = (freq / 2).max(100_000);
+    crate::runq::reset();
+    S7_CPU1_PARKED.store(0, Ordering::SeqCst);
+    S7_P1_WOKE.store(0, Ordering::SeqCst);
+    S7_P1_TICKS.store(0, Ordering::SeqCst);
+    S7_P1_TASK_OK.store(0, Ordering::SeqCst);
+    S7_P1_DONE.store(0, Ordering::SeqCst);
+    S7_CPU0_PARKED.store(0, Ordering::SeqCst);
+    S7_P2_SKIP.store(0, Ordering::SeqCst);
+    S7_CPU1_DONE.store(0, Ordering::SeqCst);
+
+    crate::gic::enable_sgi(crate::gic::RESCHED_SGI_ID);
+
+    let sent0_before = crate::gic::sgi_sent_count(0);
+    let recv0_before = crate::gic::sgi_received_count(0);
+    let sent1_before = crate::gic::sgi_sent_count(1);
+    let recv1_before = crate::gic::sgi_received_count(1);
+
+    let tasks = unsafe { &mut *core::ptr::addr_of_mut!(S7_TASKS) };
+    for i in 0..S7_NTASKS {
+        match make_s7_task(i, S7_MAGICS[i]) {
+            Some(t) => tasks[i] = Some(t),
+            None => {
+                for slot in tasks.iter_mut() {
+                    if let Some(t) = slot.take() {
+                        crate::paging::task_space_free(&t.space);
+                    }
+                }
+                line(format_args!("smp: s7 missed (alloc task {i})"));
+                return false;
+            }
+        }
+    }
+
+    line(format_args!("smp: s7 go cpu0+cpu1 sgi={}", crate::gic::RESCHED_SGI_ID));
+    let b = unsafe { &*core::ptr::addr_of!(BLOCK) };
+    b.s7_go.store(1, Ordering::SeqCst);
+    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+
+    // Phase 1: wait for CPU1 to park in WFI, then enqueue task 0 and send SGI #1.
+    let t0 = crate::timer::cntpct();
+    while S7_CPU1_PARKED.load(Ordering::SeqCst) == 0 {
+        if crate::timer::cntpct().wrapping_sub(t0) > freq * 4 {
+            S7_P2_SKIP.store(1, Ordering::SeqCst);
+            line(format_args!("smp: s7 missed (cpu1 not parked)"));
+            for slot in tasks.iter_mut() {
+                if let Some(t) = slot.take() {
+                    crate::paging::task_space_free(&t.space);
+                }
+            }
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+
+    let id0 = crate::runq::spawn();
+    if id0 != Some(0) {
+        S7_P2_SKIP.store(1, Ordering::SeqCst);
+        line(format_args!("smp: s7 missed (spawn task 0)"));
+        for slot in tasks.iter_mut() {
+            if let Some(t) = slot.take() {
+                crate::paging::task_space_free(&t.space);
+            }
+        }
+        return false;
+    }
+
+    if !cfg!(feature = "sgi-no-ipi-probe") {
+        crate::gic::send_sgi(1, crate::gic::RESCHED_SGI_ID);
+    }
+
+    // Wait for CPU1 to finish Phase 1 (either SGI wakeup + EL0 task or watchdog).
+    let t1 = crate::timer::cntpct();
+    while S7_P1_DONE.load(Ordering::SeqCst) == 0 {
+        if crate::timer::cntpct().wrapping_sub(t1) > freq * 4 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    let woke1 = S7_P1_WOKE.load(Ordering::SeqCst) != 0;
+    let ticks1 = S7_P1_TICKS.load(Ordering::SeqCst);
+    let task0_ok = S7_P1_TASK_OK.load(Ordering::SeqCst) != 0;
+    let sent0 = crate::gic::sgi_sent_count(0).saturating_sub(sent0_before);
+    let recv1 = crate::gic::sgi_received_count(1).saturating_sub(recv1_before);
+    let src1 = crate::gic::last_sgi_src(1);
+
+    if recv1 >= 1 {
+        line(format_args!(
+            "smp: s7 wake cpu0->cpu1 sgi={} sent={sent0} recv={recv1} src={src1} ticks={ticks1} task={}",
+            crate::gic::RESCHED_SGI_ID,
+            if task0_ok { "ok" } else { "missed" }
+        ));
+    } else {
+        line(format_args!(
+            "smp: s7 wake cpu0->cpu1 sgi={} sent={sent0} recv={recv1} src=none ticks={ticks1} task={}",
+            crate::gic::RESCHED_SGI_ID,
+            if task0_ok { "ok" } else { "missed" }
+        ));
+    }
+
+    // Phase 2: bidirectional wakeup (CPU1 -> CPU0) if Phase 1 succeeded.
+    let mut woke0 = false;
+    let mut ticks0 = 0u64;
+    let mut task1_ok = false;
+
+    if woke1 && task0_ok {
+        let (w0, tk0) = s7_wait_for_sgi(&S7_CPU0_PARKED, watchdog);
+        woke0 = w0;
+        ticks0 = tk0;
+        if woke0 {
+            if let Some(id) = crate::runq::pick() {
+                if let Some(t) = tasks.get_mut(id).and_then(|x| x.as_mut()) {
+                    task1_ok = s7_run_el0_task(t);
+                }
+                crate::runq::put(id, true);
+            }
+        }
+    } else {
+        S7_P2_SKIP.store(1, Ordering::SeqCst);
+        unsafe { asm!("dsb ish", "sev", options(nostack)) };
+    }
+
+    // Wait for CPU1 to exit cpu1_s7().
+    let t2 = crate::timer::cntpct();
+    while S7_CPU1_DONE.load(Ordering::SeqCst) == 0 {
+        if crate::timer::cntpct().wrapping_sub(t2) > freq * 4 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    let sent1 = crate::gic::sgi_sent_count(1).saturating_sub(sent1_before);
+    let recv0 = crate::gic::sgi_received_count(0).saturating_sub(recv0_before);
+    let src0 = crate::gic::last_sgi_src(0);
+    let viol = crate::runq::violations();
+
+    if woke1 && task0_ok {
+        if recv0 >= 1 {
+            line(format_args!(
+                "smp: s7 wake cpu1->cpu0 sgi={} sent={sent1} recv={recv0} src={src0} ticks={ticks0} task={}",
+                crate::gic::RESCHED_SGI_ID,
+                if task1_ok { "ok" } else { "missed" }
+            ));
+        } else {
+            line(format_args!(
+                "smp: s7 wake cpu1->cpu0 sgi={} sent={sent1} recv={recv0} src=none ticks={ticks0} task={}",
+                crate::gic::RESCHED_SGI_ID,
+                if task1_ok { "ok" } else { "missed" }
+            ));
+        }
+    }
+
+    for slot in tasks.iter_mut() {
+        if let Some(t) = slot.take() {
+            crate::paging::task_space_free(&t.space);
+        }
+    }
+
+    let ok = woke1
+        && sent0 == 1
+        && recv1 == 1
+        && src1 == 0
+        && ticks1 == 0
+        && task0_ok
+        && woke0
+        && sent1 == 1
+        && recv0 == 1
+        && src0 == 1
+        && ticks0 == 0
+        && task1_ok
+        && viol == 0;
+
+    if ok && !cfg!(feature = "sgi-no-ipi-probe") {
+        line(format_args!(
+            "smp: ok cpu0+cpu1 s7 ipi=sgi{} wfi=yes bidir=yes timer_ticks=0 done=2/2 viol={viol}",
+            crate::gic::RESCHED_SGI_ID
+        ));
+        true
+    } else if sent0 == 0 && recv1 == 0 {
+        line(format_args!(
+            "smp: s7 missed no-ipi sent0={sent0} recv1={recv1} ticks1={ticks1}"
+        ));
+        false
+    } else {
+        line(format_args!("smp: s7 missed"));
+        false
+    }
+}
+
 /// Finish core 1's ADR-105 fatal-stack check after S5/S6 complete.
 pub fn finish_cpu1_fatal() -> bool {
     let freq = cntfrq().max(1);
     let b = unsafe { &*core::ptr::addr_of!(BLOCK) };
     let _ = b
         .s6_go
+        .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
+    let _ = b
+        .s7_go
         .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
     unsafe { asm!("dsb ish", "sev", options(nostack)) };
     let t2 = crate::timer::cntpct();
