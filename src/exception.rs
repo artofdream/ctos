@@ -83,6 +83,8 @@ const SPSR_EL0_MASKED: u64 = 0x3c0;
 
 static BRK_COUNT: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64::new(0));
 static NEST_FATAL: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
+#[cfg(all(not(any(test, feature = "force-fail")), feature = "psci-exit"))]
+static NEST_FATAL_ARMED: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
 static EXPECT_NX: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
 static NX_CAUGHT: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
 static EXPECT_GUARD: crate::percpu::Banked<AtomicBool> = crate::banked!(AtomicBool::new(false));
@@ -1686,6 +1688,8 @@ pub extern "C" fn handle_sync_exception(ctx: &mut ExceptionContext) {
         );
         ctx.elr = ctx.elr.wrapping_add(4);
         if NEST_FATAL.swap(false, Ordering::SeqCst) {
+            #[cfg(all(not(any(test, feature = "force-fail")), feature = "psci-exit"))]
+            NEST_FATAL_ARMED.store(true, Ordering::SeqCst);
             // Still on SP_EL1 / SPSel=1. Nested BRK takes the SP_ELx bank.
             unsafe {
                 core::arch::asm!("brk #0");
@@ -2085,7 +2089,7 @@ pub extern "C" fn handle_fatal_exception(esr: u64, elr: u64, kind: u64) -> ! {
         esr, elr, kind
     );
     #[cfg(all(not(any(test, feature = "force-fail")), feature = "psci-exit"))]
-    if NEST_FATAL.load(Ordering::SeqCst) {
+    if NEST_FATAL_ARMED.swap(false, Ordering::SeqCst) {
         crate::qemu::exit_success();
     }
     park();
