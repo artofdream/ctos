@@ -17,6 +17,16 @@
 //! `ctos: psci-exit status=fail`) before invoking `hvc #0`, and the host
 //! runner (`scripts/qemu-aarch64.sh` with `CTOS_PSCI_EXIT=1` or `CTOS_KVM=1`)
 //! fails closed whenever `status=ok` is absent or `status=fail` is present.
+//!
+//! Semantics of `ctos: psci-exit status=ok`:
+//! - `#[cfg(test)]`: every `#[test_case]` returned without panic/OOM/fault.
+//! - `smp2-probe`: S1-S7 and `finish_cpu1_fatal` all returned `true` (any
+//!   miss emits `status=fail`); callers must still run `smp2_check` on the
+//!   serial log.
+//! - Non-test hello kernel: reached the end of boot (`trigger_fatal_nested`)
+//!   without panic/OOM/unexpected fault. Without `qemu-serial-inject.py`,
+//!   `input: rx missed` is expected, so callers must verify per-probe
+//!   markers (such as `work: ok` and `/workout`) in addition to `status=ok`.
 
 #![allow(dead_code)] // used from `cfg(test)` / `force-fail` / `psci-exit`; kept in the default crate.
 

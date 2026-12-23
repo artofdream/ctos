@@ -200,6 +200,8 @@ extern "C" fn kernel_main_high() -> ! {
     #[cfg(feature = "smp2-probe")]
     {
         uart::write_str_raw("smp: boot (ADR-100 opt-in)\n");
+        #[cfg(feature = "psci-exit")]
+        let mut smp_all_ok = false;
         if smp::observe_probe() {
             // ADR-104 (S4): drivers / FAT / scheduler / GIC distributor on
             // core 0 (no timer on core 0), then core 1 runs the EL0
@@ -211,17 +213,25 @@ extern "C" fn kernel_main_high() -> ! {
             sched::init();
             gic::init();
             if smp::observe_s4() {
-                if smp::observe_s5() {
-                    if smp::observe_s6() {
-                        let _ = smp::observe_s7();
-                    }
+                let s5_ok = smp::observe_s5();
+                let s6_ok = s5_ok && smp::observe_s6();
+                let s7_ok = s6_ok && smp::observe_s7();
+                let fatal_ok = smp::finish_cpu1_fatal();
+                #[cfg(feature = "psci-exit")]
+                {
+                    smp_all_ok = s7_ok && fatal_ok;
                 }
-                let _ = smp::finish_cpu1_fatal();
+                #[cfg(not(feature = "psci-exit"))]
+                let _ = (s7_ok, fatal_ok);
             }
         }
         uart::UART.lock().write_string("smp: done\n");
         #[cfg(feature = "psci-exit")]
-        qemu::exit_success();
+        if smp_all_ok {
+            qemu::exit_success();
+        } else {
+            qemu::exit_failure();
+        }
         #[cfg(not(feature = "psci-exit"))]
         loop {
             unsafe {

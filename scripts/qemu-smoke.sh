@@ -2577,11 +2577,16 @@ if [ "$psci_pos_ec" -ne 0 ]; then
     echo "qemu-smoke: psci-exit positive boot failed (exit $psci_pos_ec)" >&2
     rm -f "$psci_pos_log"; exit 1
 fi
-if ! tr -d '\r' <"$psci_pos_log" | grep -a -E -q '^ctos: psci-exit status=ok[[:space:]]*$'; then
-    tail -n 40 "$psci_pos_log" >&2
-    echo "qemu-smoke: psci-exit positive boot missing status=ok marker" >&2
-    rm -f "$psci_pos_log"; exit 1
-fi
+for psci_re in \
+    '^work: ok records=33 rejected=22 ticks=[1-9][0-9]*[[:space:]]*$' \
+    '^exception: fatal nested[[:space:]]*$' \
+    '^ctos: psci-exit status=ok[[:space:]]*$'; do
+    if ! tr -d '\r' <"$psci_pos_log" | grep -a -E -q "$psci_re"; then
+        tail -n 40 "$psci_pos_log" >&2
+        echo "qemu-smoke: psci-exit positive boot missing marker matching '$psci_re'" >&2
+        rm -f "$psci_pos_log"; exit 1
+    fi
+done
 rm -f "$psci_pos_log"
 echo "qemu-smoke: ADR-118 psci-exit ok (checker self-tests + force-fail,psci-exit exited $psci_neg_ec + positive PSCI SYSTEM_OFF boot exited 0 without -semihosting)"
 
