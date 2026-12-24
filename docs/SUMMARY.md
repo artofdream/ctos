@@ -164,6 +164,7 @@
 - [ADR-120: FAT16 orphan-cluster reclaim at mount (Proposed 2026-12-24; no claim change)](03-adr/ADR-120-fat16-orphan-cluster-reclaim-at-mount.md)
 - [ADR-121: Second target app scope, one small telemetry collector (Proposed 2026-12-24; docs only, no claim change)](03-adr/ADR-121-telemetry-collector-scope.md)
   - [ADR-121 T1 spec: telemetry datagram grammar, golden script, golden /telout (no measurement)](03-adr/ADR-121-t1-telemetry-spec.md)
+  - [ADR-121 T2: kernel inbound UDP on guest port 9000 over QEMU hostfwd (Proposed)](03-adr/ADR-121-t2-udp-in.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap

@@ -40,6 +40,46 @@ TCPIN_SEND = b"ctos-hello\n"
 TCPIN_EXPECT = b"ctos-in:ctos-hello\n"
 
 
+UDPIN_CUE = b"net: udp-in-listen"
+# ADR-121 T2 host script: (guest port role, payload). Paced, one datagram at a
+# time, because the guest posts one RX buffer. The payload "end" ends the probe.
+UDPIN_SCRIPT = [
+    ("open", b"seq=1 id=1 value=1"),
+    ("closed", b"seq=2 id=2 value=2"),
+    ("open", b"seq=3 id=3 value=3"),
+    ("open", b"seq=4 id=4 value=4"),
+    ("closed", b"seq=5 id=5 value=5"),
+    ("open", b"end"),
+]
+UDPIN_PACE_S = float(os.environ.get("CTOS_UDPIN_PACE_S", "0.15"))
+
+
+def free_udp_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def udpin_client(open_port: int, closed_port: int, out: list[str]) -> None:
+    """ADR-121 T2 host side: send the paced script to the two loopback
+    hostfwd ports and report how many datagrams went to each."""
+    sent = {"open": 0, "closed": 0}
+    err = ""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for role, payload in UDPIN_SCRIPT:
+            port = open_port if role == "open" else closed_port
+            s.sendto(payload, ("127.0.0.1", port))
+            sent[role] += 1
+            time.sleep(UDPIN_PACE_S)
+        s.close()
+    except OSError as e:
+        err = f" err={type(e).__name__}"
+    out.append(f"udp-in-client: sent-open={sent['open']} sent-closed={sent['closed']}{err}")
+
+
 def free_port() -> int:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind(("127.0.0.1", 0))
@@ -289,6 +329,12 @@ def main() -> int:
     while tcpin_closed == tcpin_open:
         tcpin_closed = free_port()
     tcpin_out: list[str] = []
+    udpin_open = free_udp_port()
+    udpin_closed = free_udp_port()
+    while udpin_closed == udpin_open:
+        udpin_closed = free_udp_port()
+    udpin_out: list[str] = []
+    udpin_thread: threading.Thread | None = None
     tcpin_thread: threading.Thread | None = None
     cmd = [
         qemu,
@@ -317,7 +363,9 @@ def main() -> int:
         "-netdev",
         f"user,id=net0,guestfwd=tcp:10.0.2.4:7-cmd:{Path(__file__).resolve().parent / 'tcp-echo-stdio.sh'}"
         # ADR-109: inbound TCP. Host loopback only; 8080 listens, 8081 does not.
-        f",hostfwd=tcp:127.0.0.1:{tcpin_open}-:8080,hostfwd=tcp:127.0.0.1:{tcpin_closed}-:8081",
+        f",hostfwd=tcp:127.0.0.1:{tcpin_open}-:8080,hostfwd=tcp:127.0.0.1:{tcpin_closed}-:8081"
+        # ADR-121 T2: inbound UDP. Host loopback only; guest 9000 accepts, 9001 does not.
+        f",hostfwd=udp:127.0.0.1:{udpin_open}-:9000,hostfwd=udp:127.0.0.1:{udpin_closed}-:9001",
         "-device",
         "virtio-net-device,netdev=net0",
         "-kernel",
@@ -398,6 +446,13 @@ def main() -> int:
                         daemon=True,
                     )
                     tcpin_thread.start()
+                if udpin_thread is None and UDPIN_CUE in buf:
+                    udpin_thread = threading.Thread(
+                        target=udpin_client,
+                        args=(udpin_open, udpin_closed, udpin_out),
+                        daemon=True,
+                    )
+                    udpin_thread.start()
                 if not injected and HELLO in buf:
                     proc.stdin.write(INJECT)
                     proc.stdin.flush()
@@ -462,6 +517,14 @@ def main() -> int:
             sys.stdout.buffer.write((line + "\n").encode())
         if not tcpin_out:
             sys.stdout.buffer.write(b"hostfwd-client: not finished\n")
+        sys.stdout.buffer.flush()
+
+    if udpin_thread is not None:
+        udpin_thread.join(timeout=5)
+        for line in udpin_out:
+            sys.stdout.buffer.write((line + "\n").encode())
+        if not udpin_out:
+            sys.stdout.buffer.write(b"udp-in-client: not finished\n")
         sys.stdout.buffer.flush()
 
     if serror_armed and not serror_injected:
