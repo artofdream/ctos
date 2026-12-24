@@ -140,7 +140,7 @@
 - [ADR-109 Inbound TCP over QEMU hostfwd (N6)](03-adr/ADR-109-n6-inbound-tcp-hostfwd.md)
 - [ADR-110 N1: taken SError on core 1 (pinned QEMU, cpu-index=1)](03-adr/ADR-110-n1-cpu1-taken-serror-pin.md)
 - [ADR-111 N2: EL2 shim, virtual SError on stock QEMU (opt-in)](03-adr/ADR-111-n2-el2-shim-virtual-serror.md)
-- [ADR-112 B3: real-hardware SError on Graviton metal, plan (host-chosen-syndrome virtual SError; proposed, no launch)](03-adr/ADR-112-b3-graviton-real-hardware-serror-plan.md)
+- [ADR-112 B3: virtual SError under KVM on Graviton metal (result recorded; kvm-recheck run #5 PASS; virtual SError under KVM only)](03-adr/ADR-112-b3-graviton-real-hardware-serror-plan.md)
 - [ADR-113 Own an arm64 KVM validation box (Accepted 2026-12-21; Verified on cts-pi5; no purchase)](03-adr/ADR-113-own-arm64-kvm-validation-box.md)
 - [ADR-114 First target workload: one EL0 record-processing app (Accepted 2026-12-22; Verified)](03-adr/ADR-114-first-target-workload-record-processing.md)
   - [ADR-114 R1 spec: record format, golden files, reject rules (no measurement)](03-adr/ADR-114-r1-record-spec.md)
@@ -161,6 +161,7 @@
 - [ADR-117: SMP slice S7 — cross-core GICv2 SGI / IPI reschedule wakeups (Accepted 2026-12-23; no claim change)](03-adr/ADR-117-smp-s7-gicv2-sgi-ipi-reschedule.md)
 - [ADR-118: Opt-in PSCI SYSTEM_OFF exit (psci-exit) and Raspberry Pi 5 KVM evidence (Accepted 2026-12-23; no claim change)](03-adr/ADR-118-psci-system-off-exit-and-pi5-kvm-evidence.md)
 - [ADR-120: FAT16 orphan-cluster reclaim at mount (Proposed 2026-12-24; no claim change)](03-adr/ADR-120-fat16-orphan-cluster-reclaim-at-mount.md)
+- [ADR-121: Second target app scope, one small telemetry collector (Proposed 2026-12-24; docs only, no claim change)](03-adr/ADR-121-telemetry-collector-scope.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap

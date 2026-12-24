@@ -204,12 +204,12 @@ Explicit **no**. Do not paper over these with a “porting guide.”
 | A Linux ELF / glibc / musl binary | No `exec`, no ELF loader, no syscall table. Custom target is `os: none`. |
 | A shell (`sh`, bash) or line-oriented TTY | RX probe is one injected byte. No line discipline. |
 | Python, Node, or any hosted interpreter | Needs a process ABI, heap policy, and usually a filesystem. |
-| Network / sockets / HTTP | No virtio-net, no stack, no sockets. |
+| Network / sockets / HTTP | virtio-net probes only: ARP, ICMP, minimal UDP, thin TCP, one inbound TCP passive open over QEMU `hostfwd` ([ADR-109](../03-adr/ADR-109-n6-inbound-tcp-hostfwd.md)). No sockets, no HTTP. |
 | POSIX / Linux disk apps | memfs (A6) + FAT16 on virtio-blk (A7 / [ADR-028](../03-adr/ADR-028-virtio-blk-fat16.md) + write [ADR-050](../03-adr/ADR-050-fat16-write.md)). Not POSIX. Not FAT32. Stance: [filesystem.md](filesystem.md). |
-| SMP / a second CPU / preemptive threads | M9 is cooperative EL1 on one vCPU. |
+| SMP / a second CPU / preemptive threads | M9 is cooperative EL1 on one vCPU, and the default boot is still one core. The opt-in `-smp 2` `smp2-probe` build runs SMP slices S1–S7, including IRQ-driven preemption across cores (S6) and SGI / IPI reschedule wakeups (S7) ([ADR-100](../03-adr/ADR-100-smp-race-story-plan.md), [ADR-116](../03-adr/ADR-116-smp-s6-irq-preempt.md), [ADR-117](../03-adr/ADR-117-smp-s7-gicv2-sgi-ipi-reschedule.md)); the accepted multi-core sentence is [ADR-106](../03-adr/ADR-106-smp-claim-sentence-proposal.md). |
 | Isolated userspace / “an app you compile and exec” | Standing EL0 is a stub. “EL0 isolated” is **Verified** only as the accepted [ADR-091](../03-adr/ADR-091-el0-isolated-accept-draft.md) sentence (one core, TCG; limits there): PAN enabled on a76 ([ADR-080](../03-adr/ADR-080-pan-enable-fault.md)); `_start` stays; leftover identity RAM torn ([ADR-049](../03-adr/ADR-049-identity-ram-tear.md)). Identity `.rodata`/`.data`/heap are torn (ADR-025/037/038). Gaps: [host-apps.md](host-apps.md). |
 | OCI / Docker / k8s **in the guest** | **No — non-goal** ([ADR-029](../03-adr/ADR-029-containers-nongoal.md)). Host `docker-smoke.sh` only builds the kernel. |
-| Raspberry Pi or any board other than QEMU `virt` | Unprobed. Do not copy virt Verified onto hardware. |
+| Booting on a Raspberry Pi or any board other than QEMU `virt` | Unprobed. Do not copy virt Verified onto hardware. Recorded Raspberry Pi 5 work is QEMU `virt` KVM guests hosted on `cts-pi5` and `cts-pi51` ([ADR-113](../03-adr/ADR-113-own-arm64-kvm-validation-box.md), [ADR-118](../03-adr/ADR-118-psci-system-off-exit-and-pi5-kvm-evidence.md)), not a bare-metal Pi boot. |
 | GPU / desktop / windowing / virtio devices | Out of scope on this horizon. |
 
 Umbrella “EL0 isolated” is **Verified** only as the accepted [ADR-091](../03-adr/ADR-091-el0-isolated-accept-draft.md) sentence (M6). PAN is enabled on default cortex-a76 ([ADR-080](../03-adr/ADR-080-pan-enable-fault.md)). Identity `.rodata` / `.data` / heap / leftover RAM tears are probed (ADR-025/037/038/049); `_start` stays. See [el0.md](el0.md).

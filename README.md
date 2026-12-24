@@ -76,7 +76,7 @@ Start here before adding kernel features:
 | [Hosting apps / containers](docs/overview/hosting-apps.md) | Freestanding product claim **Verified** (ADR-048/052); guest containers: **non-goal** |
 | [Prerequisites](docs/overview/prerequisites.md) | Nightly Rust + QEMU virt; Pages not required for kernel work |
 | [Advantages](docs/overview/advantages.md) | Document-first, probed claims, pillars as NFRs |
-| [Drawbacks / limits](docs/overview/limits.md) | Learning kernel; identity stub; PAN unclaimed; no net/DMA |
+| [Drawbacks / limits](docs/overview/limits.md) | Learning kernel; identity stub; PAN enable Verified on cortex-a76 (ADR-080); virtio-net probes incl. thin + inbound TCP; virtio-blk + FAT16 |
 | [Product vision](docs/01-vision/product-vision.md) | What ctos is and is not |
 | [Core principles](docs/framework/principles.md) | Non-negotiable driving force; tracks are subordinate. Display nickname **ctsOS** only |
 | [Overview (extra)](docs/framework/overview.md) | Extra stance; site SoT is the [Overview](docs/overview/) chapters |
