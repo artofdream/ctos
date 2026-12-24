@@ -8,7 +8,7 @@ Status of each probe: [honesty ledger](../framework/honesty-ledger.md). Walkthro
 
 ## Freestanding sample catalog (glance)
 
-Six published EL0 ELFs on one FAT16 volume. Same rebuild path. Not Linux/POSIX.
+Eight published freestanding EL0 ELFs on one FAT16 volume, plus the EL0 record-processing app `/workapp` ([ADR-114](../03-adr/ADR-114-first-target-workload-record-processing.md); recipe in [`user/README.md`](https://github.com/artofdream/ctos/blob/main/user/README.md)). Same rebuild path. Not Linux/POSIX.
 
 ```mermaid
 flowchart LR
@@ -257,7 +257,7 @@ flowchart TD
   Q{"Want to run it on ctos today?"}
   Q -->|UART worker / echo / stub / memfs / FAT probe| Y["Yes — extend the kernel in-tree"]
   Q -->|Linux binary, shell, Python| N1["No"]
-  Q -->|Network server or Linux disk apps| N2["No — ARP/ICMP/UDP probe only, no sockets / no POSIX FS"]
+  Q -->|Network server or Linux disk apps| N2["No — network probes only (ARP/ICMP/UDP, thin + inbound TCP), no sockets / no POSIX FS"]
   Q -->|Docker / OCI container| N3["No — not a goal"]
 ```
 
@@ -268,11 +268,11 @@ Do not imply these work:
 - Linux binaries (no Linux ABI, no ELF loader for third-party programs)
 - A shell
 - Python (or any hosted language runtime)
-- Network servers (virtio-net ARP + ICMP + minimal UDP + thin TCP probe + EL0 UDP DNS SVC + EL0 TCP echo SVC samples only — [ADR-066](../03-adr/ADR-066-virtio-net-first-frame.md) / [ADR-067](../03-adr/ADR-067-virtio-net-icmp-ping.md) / [ADR-070](../03-adr/ADR-070-n3-udp-transport.md) / [ADR-071](../03-adr/ADR-071-n3x-el0-udp-svc.md) / [ADR-074](../03-adr/ADR-074-n5-thin-tcp.md) / [ADR-076](../03-adr/ADR-076-el0-tcp-svc.md); no BSD sockets / TCP product)
+- Network servers (virtio-net ARP + ICMP + minimal UDP + thin TCP probe + one inbound TCP passive open over QEMU `hostfwd` ([ADR-109](../03-adr/ADR-109-n6-inbound-tcp-hostfwd.md), kernel path only) + EL0 UDP DNS SVC + EL0 TCP echo SVC samples only — [ADR-066](../03-adr/ADR-066-virtio-net-first-frame.md) / [ADR-067](../03-adr/ADR-067-virtio-net-icmp-ping.md) / [ADR-070](../03-adr/ADR-070-n3-udp-transport.md) / [ADR-071](../03-adr/ADR-071-n3x-el0-udp-svc.md) / [ADR-074](../03-adr/ADR-074-n5-thin-tcp.md) / [ADR-076](../03-adr/ADR-076-el0-tcp-svc.md); no BSD sockets / TCP product)
 - POSIX / Linux filesystem apps (memfs + FAT16 read/write miles are not that — [Filesystem](filesystem.md))
-- Extra-CPU workloads (one CPU, cooperative yield only)
+- Extra-CPU workloads (the default boot is one CPU, cooperative yield only; the opt-in `-smp 2` `smp2-probe` build runs SMP slices S1–S7 with its own test tasks — [ADR-100](../03-adr/ADR-100-smp-race-story-plan.md), [ADR-116](../03-adr/ADR-116-smp-s6-irq-preempt.md), [ADR-117](../03-adr/ADR-117-smp-s7-gicv2-sgi-ipi-reschedule.md))
 - Product freestanding app hosting (**Verified** under [ADR-048](../03-adr/ADR-048-app-hosting-claim-criteria.md) / [ADR-052](../03-adr/ADR-052-sponsor-accept-app-hosting.md); not Linux/POSIX/containers/OTA — [issue #48](https://github.com/artofdream/ctos/issues/48))
 
-Also not claimed: POSIX, GPU, Raspberry Pi, certified security, “production ready,” or **containers** (**non-goal**, [ADR-029](../03-adr/ADR-029-containers-nongoal.md); [Hosting apps / containers](hosting-apps.md)).
+Also not claimed: POSIX, GPU, booting on Raspberry Pi hardware (recorded Raspberry Pi 5 work is QEMU `virt` KVM guests hosted on those boards — [ADR-113](../03-adr/ADR-113-own-arm64-kvm-validation-box.md), [ADR-118](../03-adr/ADR-118-psci-system-off-exit-and-pi5-kvm-evidence.md)), certified security, “production ready,” or **containers** (**non-goal**, [ADR-029](../03-adr/ADR-029-containers-nongoal.md); [Hosting apps / containers](hosting-apps.md)).
 
 How you would add something in-tree (and why Linux apps do not port): [Building or porting](porting.md).
