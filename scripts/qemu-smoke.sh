@@ -3079,6 +3079,71 @@ if cmp -s "$or_dir/base.img" "$or_dir/neg.img"; then
     or_fail "negative build did not change the image"
 fi
 echo "qemu-smoke: ADR-120 negative build caught (reached cluster freed, --check-fat fails)"
+
+# 6. interrupt the repair itself: host SIGKILL right after the first FAT
+#    sector pair the reclaim wrote (orphan-reclaim-cut-cue) on an image with
+#    8 planted orphans spread over several FAT sectors. The cut image must
+#    still hold some orphans; the next boot finishes the repair and the
+#    image must be byte-identical to an uninterrupted repair of the same
+#    planted image, with every file byte-identical to the base.
+cargo build --features orphan-reclaim-cut-cue --target-dir target/orphan-reclaim-cut-cue
+python3 -c '
+import sys
+src, dst = sys.argv[1:3]
+img = bytearray(open(src, "rb").read())
+def put(c, v):
+    for cp in (0, 1):
+        off = 512 + cp * 32 * 512 + c * 2
+        img[off:off + 2] = v.to_bytes(2, "little")
+put(300, 301); put(301, 0xFFFF); put(310, 0xFFFF); put(311, 0xFFFF)
+for c in (1000, 3000, 5000, 7000):
+    put(c, 0xFFFF)
+open(dst, "wb").write(img)
+' "$or_dir/base.img" "$or_dir/rp-planted.img"
+cp -f "$or_dir/rp-planted.img" "$or_dir/rp-full.img"
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/rp-full.img" CTOS_QEMU_STOP_AT="fat: mount" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$or_dir/rp-full.log" 2>&1
+set -e
+if ! grep -E -q '^fat: orphan-reclaim ok orphans=8 freed=8 mirror_fixed=0 ticks=[0-9]+[[:space:]]*$' "$or_dir/rp-full.log"; then
+    or_fail "uninterrupted repair of the 8-orphan image did not report orphans=8 freed=8"
+fi
+cp -f "$or_dir/rp-planted.img" "$or_dir/rp-cut.img"
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/rp-cut.img" CTOS_QEMU_STOP_AT="fatcut: reclaim-first-sector-written" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" target/orphan-reclaim-cut-cue/aarch64-ctos/debug/ctos >"$or_dir/rp-cut.log" 2>&1
+or_rp_ec=$?
+set -e
+if [ "$or_rp_ec" -ne 124 ]; then
+    or_fail "repair cut expected exit 124 (SIGKILL), got $or_rp_ec"
+fi
+if ! grep -E -q '^fatcut: reclaim-first-sector-written[[:space:]]*$' "$or_dir/rp-cut.log"; then
+    or_fail "repair cut missing 'fatcut: reclaim-first-sector-written'"
+fi
+or_rp_cut=$(python3 "$ROOT/scripts/mkfat16.py" --check-fat "$or_dir/rp-cut.img" 2>&1 || true)
+or_rp_left=$(printf '%s\n' "$or_rp_cut" | sed -n 's/^mkfat16: check-fat \([0-9][0-9]*\) orphan cluster(s).*/\1/p')
+if [ -z "$or_rp_left" ] || [ "$or_rp_left" -eq 0 ] || [ "$or_rp_left" -ge 8 ]; then
+    echo "$or_rp_cut" >&2
+    or_fail "repair cut image should keep some but not all of the 8 orphans"
+fi
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/rp-cut.img" CTOS_QEMU_STOP_AT="fat: mount" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$or_dir/rp-rerun.log" 2>&1
+set -e
+if ! grep -E -q "^fat: orphan-reclaim ok orphans=$or_rp_left freed=$or_rp_left mirror_fixed=0 ticks=[0-9]+[[:space:]]*$" "$or_dir/rp-rerun.log"; then
+    grep -a 'orphan-reclaim' "$or_dir/rp-rerun.log" >&2 || true
+    or_fail "boot after the interrupted repair did not report orphans=$or_rp_left freed=$or_rp_left"
+fi
+if ! cmp -s "$or_dir/rp-full.img" "$or_dir/rp-cut.img"; then
+    or_fail "image after the interrupted repair + rerun differs from the uninterrupted repair"
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-fat "$or_dir/rp-cut.img" >/dev/null; then
+    or_fail "image after the interrupted repair + rerun fails --check-fat"
+fi
+if ! python3 "$or_dir/orcheck.py" compare "$or_dir/base.img" "$or_dir/rp-cut.img" >/dev/null; then
+    or_fail "image after the interrupted repair + rerun: files or non-FAT bytes differ from the base"
+fi
+echo "qemu-smoke: ADR-120 interrupted repair: SIGKILL after the first FAT sector written left $or_rp_left of 8 orphans; next boot freed them; image byte-identical to the uninterrupted repair"
 rm -rf "$or_dir"
 rm -f "$or_r4c_log"
 

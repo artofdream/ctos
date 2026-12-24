@@ -457,6 +457,16 @@ pub fn reclaim(g: Geo) -> Report {
                     rep.ticks = timer::cntpct().wrapping_sub(t0);
                     return rep;
                 }
+                // ADR-120 test cue: stop after the first FAT sector pair the
+                // repair wrote, print a marker and spin until the host kills
+                // QEMU. Default build unchanged.
+                #[cfg(feature = "orphan-reclaim-cut-cue")]
+                if (o1 != s1 || o2 != s2) && !REPAIR_CUT_DONE.swap(true, Ordering::SeqCst) {
+                    crate::uart::write_str_raw("fatcut: reclaim-first-sector-written\n");
+                    loop {
+                        core::hint::spin_loop();
+                    }
+                }
             }
             sec += 1;
         }
@@ -490,6 +500,8 @@ pub fn reclaim(g: Geo) -> Report {
 }
 
 static DONE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "orphan-reclaim-cut-cue")]
+static REPAIR_CUT_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Called from `fat::init` after a successful mount.
 pub fn reclaim_at_mount(g: Geo) {

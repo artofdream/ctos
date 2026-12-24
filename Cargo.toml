@@ -123,3 +123,8 @@ orphan-reclaim-neg-free-reachable = []
 # freed, print `fatcut: unlink-dirent-deleted /worktmp` and spin until the
 # host kills QEMU. Default build unchanged.
 fat-unlink-cut-cue = []
+# ADR-120 test only: host-side power-cut cue. Stop the mount-time orphan
+# reclaim right after the first FAT sector pair it wrote, print
+# 'fatcut: reclaim-first-sector-written' and spin until the host kills QEMU.
+# Default build unchanged.
+orphan-reclaim-cut-cue = []
