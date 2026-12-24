@@ -1411,6 +1411,12 @@ fn svc_imm(esr: u64) -> u64 {
 /// AArch64 SVC preferred return is the *next* insn — do not add 4.
 /// Last `.data` access must finish before the `msr` (user map omits it).
 fn stay_at_el0(_ctx: &mut ExceptionContext) {
+    #[cfg(feature = "smp2-probe")]
+    let uttbr = {
+        let t = crate::el0::active_ttbr0();
+        if t != 0 { t } else { crate::paging::user_ttbr0() }
+    };
+    #[cfg(not(feature = "smp2-probe"))]
     let uttbr = crate::paging::user_ttbr0();
     unsafe {
         core::arch::asm!(

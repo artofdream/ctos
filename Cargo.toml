@@ -80,6 +80,12 @@ preempt-no-irq-probe = ["smp2-probe"]
 # via the bounded CNTP safety watchdog), print `smp: s7 missed no-ipi ...`,
 # and withhold `smp: ok cpu0+cpu1 s7 ...`.
 sgi-no-ipi-probe = ["smp2-probe"]
+# ADR-119: opt-in two-core run of the ADR-114 record app (/workapp) through
+# the shared runq and IRQ preemption (S5-S7), alongside companion EL0 work on
+# the peer core. Builds on smp2-probe; default single-core build unchanged.
+# -no-preempt is the fail-closed negative build (EL0 enters with IRQs masked).
+workapp-smp2 = ["smp2-probe"]
+workapp-smp2-no-preempt = ["workapp-smp2"]
 # ADR-087 negative probe: leave one planted identity page (VIRT_RAM_BASE)
 # in kernel TTBR0 before the identity inventory. The walk must print
 # `ident: inv-leak` and withhold `ident: inv-ok` / `ident: ok`.

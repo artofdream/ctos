@@ -246,36 +246,45 @@ enum UAccess {
     Write,
 }
 
+#[cfg(feature = "smp2-probe")]
+fn active_task_ttbr() -> Option<u64> {
+    let t = el0::active_ttbr0();
+    if t == 0 { return None; }
+    let l1 = t & 0x0000_ffff_ffff_f000;
+    let shared_l1 = paging::user_ttbr0() & 0x0000_ffff_ffff_f000;
+    if l1 != 0 && l1 != shared_l1 { Some(t) } else { None }
+}
+
 fn user_range_ok_max(ptr: u64, len: u64, max: u64, access: UAccess) -> bool {
-    if len == 0 || len > max {
-        return false;
-    }
-    if ptr.checked_add(len).is_none() {
-        return false;
-    }
+    if len == 0 || len > max { return false; }
+    if ptr.checked_add(len).is_none() { return false; }
     let last = ptr + len - 1;
-    // Walks mask to 39 bits. A TTBR1 / non-canonical alias of a mapped
-    // page would otherwise pass, and `copy_user` would load the original
-    // pointer (kernel abort instead of `uart_write` → 0).
-    if ptr != paging::identity_pa(ptr) || last != paging::identity_pa(last) {
-        return false;
+    if ptr != paging::identity_pa(ptr) || last != paging::identity_pa(last) { return false; }
+    #[cfg(feature = "smp2-probe")]
+    if let Some(ttbr) = active_task_ttbr() {
+        let mut page = ptr & !0xfff;
+        let end = last & !0xfff;
+        while page <= end {
+            let Some((_pa, readable, writable)) = paging::ttbr_el0_translate(ttbr, page) else { return false; };
+            #[cfg(not(feature = "sysptr-leak-probe"))]
+            {
+                let ok = match access { UAccess::Read => readable, UAccess::Write => writable };
+                if !ok { SYSPTR_DENIED.fetch_add(1, Ordering::SeqCst); return false; }
+            }
+            #[cfg(feature = "sysptr-leak-probe")]
+            let _ = (readable, writable);
+            if page == end { break; }
+            page = match page.checked_add(4096) { Some(p) => p, None => return false };
+        }
+        return true;
     }
     let mut page = ptr & !0xfff;
     let end = last & !0xfff;
     while page <= end {
-        if !paging::user_mapped(page) || !paging::is_mapped(page) {
-            return false;
-        }
-        if !page_el0_access_ok(page, access) {
-            return false;
-        }
-        if page == end {
-            break;
-        }
-        page = match page.checked_add(4096) {
-            Some(p) => p,
-            None => return false,
-        };
+        if !paging::user_mapped(page) || !paging::is_mapped(page) { return false; }
+        if !page_el0_access_ok(page, access) { return false; }
+        if page == end { break; }
+        page = match page.checked_add(4096) { Some(p) => p, None => return false };
     }
     true
 }
@@ -316,31 +325,52 @@ fn copy_user(ptr: u64, len: usize, dst: &mut [u8]) -> Option<usize> {
 }
 
 fn copy_user_max(ptr: u64, len: usize, dst: &mut [u8], max: u64) -> Option<usize> {
-    if len > dst.len() || !user_range_ok_max(ptr, len as u64, max, UAccess::Read) {
-        return None;
+    if len > dst.len() || !user_range_ok_max(ptr, len as u64, max, UAccess::Read) { return None; }
+    #[cfg(feature = "smp2-probe")]
+    if let Some(ttbr) = active_task_ttbr() {
+        let mut off = 0usize;
+        while off < len {
+            let va = ptr + off as u64;
+            let (pa_page, _, _) = paging::ttbr_el0_translate(ttbr, va & !0xfff)?;
+            let page_off = (va & 0xfff) as usize;
+            let chunk = (len - off).min(4096 - page_off);
+            let src_va = paging::frame_cpu_va(pa_page) + page_off as u64;
+            for j in 0..chunk {
+                dst[off + j] = unsafe { core::ptr::read_volatile((src_va as *const u8).add(j)) };
+            }
+            off += chunk;
+        }
+        return Some(len);
     }
     // ADR-080: PSTATE.PAN blocks privileged loads of EL0-accessible pages.
     crate::pan::with_user_access(|| {
-        for i in 0..len {
-            dst[i] = unsafe { core::ptr::read_volatile((ptr as *const u8).add(i)) };
-        }
+        for i in 0..len { dst[i] = unsafe { core::ptr::read_volatile((ptr as *const u8).add(i)) }; }
         Some(len)
     })
 }
 
 fn copy_to_user(ptr: u64, src: &[u8]) -> Option<usize> {
-    if src.is_empty() {
-        return Some(0);
-    }
-    if !user_range_ok_max(ptr, src.len() as u64, FS_IO_MAX, UAccess::Write) {
-        return None;
+    if src.is_empty() { return Some(0); }
+    if !user_range_ok_max(ptr, src.len() as u64, FS_IO_MAX, UAccess::Write) { return None; }
+    #[cfg(feature = "smp2-probe")]
+    if let Some(ttbr) = active_task_ttbr() {
+        let len = src.len();
+        let mut off = 0usize;
+        while off < len {
+            let va = ptr + off as u64;
+            let (pa_page, _, _) = paging::ttbr_el0_translate(ttbr, va & !0xfff)?;
+            let page_off = (va & 0xfff) as usize;
+            let chunk = (len - off).min(4096 - page_off);
+            let dst_va = paging::frame_cpu_va(pa_page) + page_off as u64;
+            for j in 0..chunk {
+                unsafe { core::ptr::write_volatile((dst_va as *mut u8).add(j), src[off + j]) };
+            }
+            off += chunk;
+        }
+        return Some(len);
     }
     crate::pan::with_user_access(|| {
-        for (i, &b) in src.iter().enumerate() {
-            unsafe {
-                core::ptr::write_volatile((ptr as *mut u8).add(i), b);
-            }
-        }
+        for (i, &b) in src.iter().enumerate() { unsafe { core::ptr::write_volatile((ptr as *mut u8).add(i), b); } }
         Some(src.len())
     })
 }
@@ -526,6 +556,12 @@ pub fn app_killed() -> bool {
     APP_KILLED.load(Ordering::SeqCst)
 }
 
+/// ADR-119 (workapp-smp2): coarse spinlock serializing FS and UART syscalls
+/// across cores. EL1 runs with IRQs masked during syscalls and IRQ handlers
+/// never acquire this lock.
+#[cfg(feature = "workapp-smp2")]
+static SMP_SYSCALL_IO_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 /// Dispatch a public ABI `SVC`. Probe immediates 0–2 stay in `exception`.
 pub fn dispatch(ctx: &mut ExceptionContext) -> Option<SvcAction> {
     let nr = ctx.esr & 0xffff;
@@ -537,6 +573,11 @@ pub fn dispatch(ctx: &mut ExceptionContext) -> Option<SvcAction> {
         kill_app();
         return Some(SvcAction::ReturnEl1);
     }
+    #[cfg(feature = "workapp-smp2")]
+    let _io_guard = match nr {
+        SYS_UART_WRITE | SYS_FS_CREATE | SYS_FS_OPEN | SYS_FS_READ | SYS_FS_WRITE | SYS_FS_CLOSE | SYS_FS_MKDIR | SYS_FS_UNLINK | SYS_FS_RENAME | SYS_FS_SYNC => Some(SMP_SYSCALL_IO_LOCK.lock()),
+        _ => None,
+    };
     let r = dispatch_inner(ctx, nr);
     #[cfg(feature = "workapp-vserror")]
     crate::wvserror::after_svc(nr);
@@ -565,6 +606,13 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
             let mut buf = [0u8; UART_WRITE_MAX as usize];
             match copy_user(ptr, len as usize, &mut buf) {
                 Some(n) => {
+                    #[cfg(feature = "workapp-smp2")]
+                    {
+                        let mut u = uart::UART.lock();
+                        u.write_bytes(&buf[..n]);
+                        let _ = writeln!(u, "svc: uart n={n}");
+                    }
+                    #[cfg(not(feature = "workapp-smp2"))]
                     uart::write_bytes_raw(&buf[..n]);
                     UART_LAST.store(n as u64, Ordering::SeqCst);
                     #[cfg(test)]
@@ -575,8 +623,11 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
                     }
                     UART_OK.store(true, Ordering::SeqCst);
                     ctx.x[0] = n as u64;
-                    let mut w = uart::raw();
-                    let _ = writeln!(w, "svc: uart n={n}");
+                    #[cfg(not(feature = "workapp-smp2"))]
+                    {
+                        let mut w = uart::raw();
+                        let _ = writeln!(w, "svc: uart n={n}");
+                    }
                     Some(SvcAction::StayEl0)
                 }
                 None => {

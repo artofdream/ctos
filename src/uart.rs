@@ -186,6 +186,7 @@ pub fn write_str_raw(s: &str) {
 }
 
 /// Exception-safe byte write (no UART mutex). Used by `SYS_UART_WRITE`.
+#[allow(dead_code)]
 pub fn write_bytes_raw(bytes: &[u8]) {
     raw().write_bytes(bytes);
 }

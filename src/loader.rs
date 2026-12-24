@@ -637,6 +637,80 @@ pub(crate) fn unload(l: Loaded) {
     teardown(&l.pages, l.stack);
 }
 
+#[cfg(feature = "workapp-smp2")]
+pub(crate) struct TaskElf {
+    pub space: paging::TaskSpace,
+    pub entry: u64,
+    pub stack_top: u64,
+    frames: [u64; MAX_PAGES + 1],
+    nframes: usize,
+}
+
+#[cfg(feature = "workapp-smp2")]
+pub(crate) fn load_elf_into_task_space(elf: &[u8]) -> Option<TaskElf> {
+    let img = parse_elf64(elf).ok()?;
+    let (plan, nplan) = plan_pages(&img).ok()?;
+    let space = paging::task_space_new()?;
+    let mut frames = [0u64; MAX_PAGES + 1];
+    let mut nframes = 0usize;
+    let mut pages: [Option<MappedPage>; MAX_PAGES] = [None; MAX_PAGES];
+    let free_all = |space: &paging::TaskSpace, frames: &[u64], nframes: usize| {
+        for &pa in &frames[..nframes] { frame::free(pa); }
+        paging::task_space_free(space);
+    };
+    for i in 0..nplan {
+        let (page_va, perm) = plan[i].unwrap();
+        let Some(pa) = frame::alloc() else { free_all(&space, &frames, nframes); return None; };
+        frames[nframes] = pa;
+        nframes += 1;
+        unsafe { core::ptr::write_bytes(paging::frame_cpu_va(pa) as *mut u8, 0, PAGE as usize); }
+        let slot = ((page_va.checked_sub(paging::MAP_WINDOW)?) / PAGE) as usize;
+        let leaf = match perm {
+            Perm::Ro => paging::TaskLeaf::Ro,
+            Perm::Rw => paging::TaskLeaf::Rw,
+            Perm::Exec => if cfg!(feature = "xo-leak-probe") { paging::TaskLeaf::Rx } else { paging::TaskLeaf::Xo },
+        };
+        if !paging::task_space_map(&space, slot, pa, leaf) { free_all(&space, &frames, nframes); return None; }
+        pages[i] = Some(MappedPage { va: page_va, pa, perm });
+    }
+    for i in 0..img.nseg {
+        let seg = img.segs[i];
+        for j in 0..seg.filesz {
+            let dest = seg.vaddr + j;
+            let Some(idx) = find_page(&pages, dest) else { free_all(&space, &frames, nframes); return None; };
+            write_pa(pages[idx].unwrap().pa, dest & 0xfff, elf[(seg.offset + j) as usize]);
+        }
+        for j in seg.filesz..seg.memsz {
+            let dest = seg.vaddr + j;
+            let Some(idx) = find_page(&pages, dest) else { free_all(&space, &frames, nframes); return None; };
+            write_pa(pages[idx].unwrap().pa, dest & 0xfff, 0);
+        }
+    }
+    let entry_page = img.entry & !0xfff;
+    let Some(idx) = find_page(&pages, entry_page) else { free_all(&space, &frames, nframes); return None; };
+    if pages[idx].unwrap().perm != Perm::Exec { free_all(&space, &frames, nframes); return None; }
+    for slot in &pages {
+        if let Some(m) = slot {
+            if m.perm == Perm::Exec { sync_range(paging::frame_cpu_va(m.pa) as *const u8, PAGE as usize); }
+        }
+    }
+    let stack_va = paging::LOADER_STACK_VA;
+    if find_page(&pages, stack_va).is_some() { free_all(&space, &frames, nframes); return None; }
+    let Some(stack_pa) = frame::alloc() else { free_all(&space, &frames, nframes); return None; };
+    frames[nframes] = stack_pa;
+    nframes += 1;
+    unsafe { core::ptr::write_bytes(paging::frame_cpu_va(stack_pa) as *mut u8, 0, PAGE as usize); }
+    let stack_slot = ((stack_va.checked_sub(paging::MAP_WINDOW)?) / PAGE) as usize;
+    if !paging::task_space_map(&space, stack_slot, stack_pa, paging::TaskLeaf::Rw) { free_all(&space, &frames, nframes); return None; }
+    Some(TaskElf { space, entry: img.entry, stack_top: stack_va + PAGE - 16, frames, nframes })
+}
+
+#[cfg(feature = "workapp-smp2")]
+pub(crate) fn free_task_elf(t: TaskElf) {
+    for &pa in &t.frames[..t.nframes] { frame::free(pa); }
+    paging::task_space_free(&t.space);
+}
+
 /// FAT `/hello` bytes that this kernel `build.rs` published. Size must
 /// match `HELLO_ELF_LEN` so a swapped slot cannot silently satisfy A2–A4.
 pub(crate) fn hello_elf() -> Option<Vec<u8>> {
