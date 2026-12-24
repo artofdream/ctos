@@ -439,6 +439,7 @@ def main() -> int:
     deadline = time.monotonic() + TIMEOUT
     buf = bytearray()
     injected = False
+    stopped_at_cue = False
     serror_armed = False
     serror_standing_seen = False
     serror_injected = False
@@ -471,6 +472,7 @@ def main() -> int:
                 sys.stdout.buffer.flush()
                 buf += chunk
                 if stop_at and any(c in buf for c in stop_at):
+                    stopped_at_cue = True
                     break
                 if tcpin_thread is None and TCPIN_CUE in buf:
                     tcpin_thread = threading.Thread(
@@ -551,6 +553,18 @@ def main() -> int:
         sys.stdout.buffer.flush()
         buf += b"\n"
 
+    # A CTOS_QEMU_STOP_AT run must end at the cue: kill and reap QEMU before
+    # waiting for the host sender threads, or the guest keeps running (and,
+    # on a kept image, keeps writing) while the paced UDP sender finishes.
+    killed_at_cue = False
+    if stopped_at_cue and proc.poll() is None:
+        proc.kill()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+        killed_at_cue = True
+
     if tcpin_thread is not None:
         tcpin_thread.join(timeout=2)
         for line in tcpin_out:
@@ -600,6 +614,16 @@ def main() -> int:
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
             proc.terminate()
+        rest = b""
+        try:
+            rest = os.read(fd, 4096)
+        except OSError:
+            rest = b""
+        if rest:
+            sys.stdout.buffer.write(rest)
+            sys.stdout.buffer.flush()
+        return 124
+    if killed_at_cue:
         rest = b""
         try:
             rest = os.read(fd, 4096)
