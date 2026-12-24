@@ -160,6 +160,7 @@
 - [ADR-116: SMP slice S6 — IRQ-driven preemption across cores and per-core timer ticks (Accepted 2026-12-22; no claim change)](03-adr/ADR-116-smp-s6-irq-preempt.md)
 - [ADR-117: SMP slice S7 — cross-core GICv2 SGI / IPI reschedule wakeups (Accepted 2026-12-23; no claim change)](03-adr/ADR-117-smp-s7-gicv2-sgi-ipi-reschedule.md)
 - [ADR-118: Opt-in PSCI SYSTEM_OFF exit (psci-exit) and Raspberry Pi 5 KVM evidence (Accepted 2026-12-23; no claim change)](03-adr/ADR-118-psci-system-off-exit-and-pi5-kvm-evidence.md)
+- [ADR-119: Record app (/workapp) under the two-core scheduler (Proposed 2026-12-24; no claim change)](03-adr/ADR-119-workapp-smp2.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap
