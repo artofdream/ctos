@@ -3269,4 +3269,98 @@ echo "qemu-smoke: ADR-120 interrupted repair: SIGKILL after the first FAT sector
 rm -rf "$or_dir"
 rm -f "$or_r4c_log"
 
+# ADR-121 T4: /telapp golden run. Own FAT16 image with /telapp (opt-in), so the
+# default smoke image is unchanged. The host sends the 31 datagrams of
+# tests/fixtures/adr121/telscript, one per datagram, paced, after "tel: ready".
+tel_elf="${CTOS_TELAPP_ELF:-$ROOT/target/tel-libctos.elf}"
+tel_golden="$ROOT/tests/fixtures/adr121/telout"
+tel_script="$ROOT/tests/fixtures/adr121/telscript"
+tel_pace="${CTOS_TEL_PACE_S:-0.15}"
+tel_dir=$(mktemp -d /tmp/ctos-tel-XXXXXX)
+tel_fail() {
+    echo "qemu-smoke: ADR-121 T4 $1" >&2
+    rm -rf "$tel_dir"
+    exit 1
+}
+if [ ! -s "$tel_elf" ]; then
+    tel_fail "/telapp ELF missing: $tel_elf (build.rs publishes target/tel-libctos.elf)"
+fi
+python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --stale-work --telapp "$tel_elf" "$tel_dir/golden.img" >/dev/null
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$tel_dir/golden.img" CTOS_TEL_SCRIPT="$tel_script" CTOS_TEL_PACE_S="$tel_pace" \
+    CTOS_QEMU_STOP_AT="telapp: ok" CTOS_QEMU_TIMEOUT="$TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$tel_dir/golden.log" 2>&1
+set -e
+tel_ser="$tel_dir/golden.ser"
+tr -d '\r' <"$tel_dir/golden.log" >"$tel_ser"
+if grep -a -q "telapp: probe missed\|^tel: fail" "$tel_ser"; then
+    grep -a "^tel" "$tel_ser" >&2 || true
+    tel_fail "/telapp run failed (ADR-121 T4)"
+fi
+for re in '^telapp: fat bytes=[0-9]+$' \
+          '^tel: ready$' \
+          '^tel: ok ok=9 rejected=16 dup=3 lost=3 ticks=[1-9][0-9]*$' \
+          '^telapp: run ok=true pages=3 cpu_ticks=[0-9]+ frames_before=([0-9]+) frames_after=\1 open_handles=0 binding_free=true killed=false$' \
+          '^telapp: ok$' \
+          '^tel-client: sent=31 pace_ms=[0-9]+$'; do
+    if ! grep -a -E -q "$re" "$tel_ser"; then
+        grep -a "^tel" "$tel_ser" >&2 || true
+        tel_fail "golden run missing /$re/ (ADR-121 T4)"
+    fi
+done
+tel_ticks=$(sed -n -E 's/^telapp: run ok=true pages=3 cpu_ticks=([0-9]+) .*/\1/p' "$tel_ser" | head -1)
+if [ -z "$tel_ticks" ] || [ "$tel_ticks" -gt 200 ]; then
+    tel_fail "golden run cpu_ticks=$tel_ticks is not within the R4b cap of 200"
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-telout "$tel_golden" "$tel_dir/golden.img"; then
+    tel_fail "guest /telout differs from tests/fixtures/adr121/telout (ADR-121 T4)"
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-fat "$tel_dir/golden.img" >/dev/null; then
+    tel_fail "image after the /telapp golden run fails --check-fat"
+fi
+# Negative control 1: a golden with one trailer digit changed must be rejected.
+sed 's/rejected=16/rejected=15/' "$tel_golden" >"$tel_dir/bad-golden"
+if cmp -s "$tel_golden" "$tel_dir/bad-golden"; then
+    tel_fail "negative control 1 did not change the golden"
+fi
+if python3 "$ROOT/scripts/mkfat16.py" --check-telout "$tel_dir/bad-golden" "$tel_dir/golden.img" >/dev/null 2>&1; then
+    tel_fail "negative control 1 failed: /telout matched a corrupted golden"
+fi
+# Negative control 2: the image before the run has no /telout, so the check must fail.
+python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --stale-work --telapp "$tel_elf" "$tel_dir/fresh.img" >/dev/null
+if python3 "$ROOT/scripts/mkfat16.py" --check-telout "$tel_golden" "$tel_dir/fresh.img" >/dev/null 2>&1; then
+    tel_fail "negative control 2 failed: an image without /telout passed --check-telout"
+fi
+echo "qemu-smoke: ADR-121 T4 /telapp golden run ok (/telout == golden $(wc -c < "$tel_golden" | tr -d ' ') bytes, trailer ok=9 rejected=16 dup=3 lost=3; pages=3 cpu_ticks=$tel_ticks; frames unchanged, open_handles=0, binding free; pace $tel_pace s; corrupted golden + image without /telout caught)"
+# ADR-121 T4 negative: the golden script without "end" (and without the two
+# datagrams after it) must end by the idle deadline with the named result
+# "tel: idle ...", not hang, and write the same /telout.
+awk '{ if ($0 == "end") exit; print }' "$tel_script" >"$tel_dir/noend"
+cp "$tel_dir/fresh.img" "$tel_dir/noend.img"
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$tel_dir/noend.img" CTOS_TEL_SCRIPT="$tel_dir/noend" CTOS_TEL_PACE_S="$tel_pace" \
+    CTOS_QEMU_STOP_AT="telapp: ok" CTOS_QEMU_TIMEOUT="$TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$tel_dir/noend.log" 2>&1
+set -e
+tel_nser="$tel_dir/noend.ser"
+tr -d '\r' <"$tel_dir/noend.log" >"$tel_nser"
+for re in '^tel: ready$' \
+          '^tel: idle ok=9 rejected=16 dup=3 lost=3 ticks=[1-9][0-9]*$' \
+          '^telapp: run ok=true pages=3 cpu_ticks=[0-9]+ frames_before=([0-9]+) frames_after=\1 open_handles=0 binding_free=true killed=false$' \
+          '^telapp: ok$'; do
+    if ! grep -a -E -q "$re" "$tel_nser"; then
+        grep -a "^tel" "$tel_nser" >&2 || true
+        tel_fail "no-end run missing /$re/ (ADR-121 T4 idle deadline)"
+    fi
+done
+if grep -a -E -q '^tel: ok ' "$tel_nser"; then
+    tel_fail "no-end run printed 'tel: ok' (ADR-121 T4 idle deadline)"
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-telout "$tel_golden" "$tel_dir/noend.img"; then
+    tel_fail "no-end run /telout differs from tests/fixtures/adr121/telout (ADR-121 T4)"
+fi
+tel_idle_ticks=$(sed -n -E 's/^telapp: run ok=true pages=3 cpu_ticks=([0-9]+) .*/\1/p' "$tel_nser" | head -1)
+echo "qemu-smoke: ADR-121 T4 idle deadline ok (script without end: $(wc -l < "$tel_dir/noend" | tr -d ' ') datagrams, named result 'tel: idle', /telout == golden; cpu_ticks=$tel_idle_ticks)"
+rm -rf "$tel_dir"
+
 echo "qemu-smoke: ok"
