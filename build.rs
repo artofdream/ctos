@@ -40,6 +40,7 @@ fn main() {
     let work_dir = manifest_dir.join("user/work-libctos");
     let udpin_dir = manifest_dir.join("user/udpin-libctos");
     let udpin_crash_dir = manifest_dir.join("user/udpin-crash-libctos");
+    let tel_dir = manifest_dir.join("user/tel-libctos");
     let libctos_dir = manifest_dir.join("libctos");
 
     println!("cargo:rerun-if-changed={}", hello_dir.display());
@@ -53,6 +54,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", work_dir.display());
     println!("cargo:rerun-if-changed={}", udpin_dir.display());
     println!("cargo:rerun-if-changed={}", udpin_crash_dir.display());
+    println!("cargo:rerun-if-changed={}", tel_dir.display());
     println!("cargo:rerun-if-changed={}", libctos_dir.display());
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -332,6 +334,28 @@ fn main() {
         )
         .unwrap();
     }
+
+    // ADR-121 T4: telemetry collector app, published for FAT /telapp.
+    let tel_elf = build_user_rust(&manifest_dir, &tel_dir, &out_dir, "tel-libctos")
+        .unwrap_or_else(|e| panic!("libctos tel-libctos payload: {e}"));
+    let (tel_va, _) = elf64_pt_load(&tel_elf).unwrap_or_else(|e| panic!("tel-libctos ELF: {e}"));
+    if tel_va != EL0_PAGE {
+        panic!("tel-libctos load VA {tel_va:#x} != EL0_PAGE {EL0_PAGE:#x}");
+    }
+    if tel_elf.is_empty() || tel_elf.len() > 64 * 1024 {
+        panic!("tel-libctos ELF {} bytes empty or > 64 KiB", tel_elf.len());
+    }
+    fs::write(out_dir.join("tel-libctos.elf"), &tel_elf).unwrap();
+    fs::write(manifest_dir.join("target/tel-libctos.elf"), &tel_elf).unwrap();
+    fs::write(
+        out_dir.join("tel_libctos_meta.rs"),
+        format!(
+            "pub const TELAPP_LOAD_VA: u64 = {EL0_PAGE:#x};\n\
+             pub const TELAPP_ELF_LEN: usize = {};\n",
+            tel_elf.len()
+        ),
+    )
+    .unwrap();
 }
 
 fn build_user_rust(
