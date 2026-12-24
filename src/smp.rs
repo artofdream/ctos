@@ -2484,6 +2484,19 @@ static WA_CPU1_DONE: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "workapp-smp2")]
 static WA_CPU_PREEMPTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+// ADR-119 staged placement of /workapp, so the app itself runs on both cores
+// by construction rather than by timing:
+//   0: only cpu0 may pick /workapp (its first slice runs on cpu0);
+//   1: /workapp was preempted on cpu0; only cpu1 may pick it (so the next
+//      slice runs on cpu1 and the app migrates);
+//   2: /workapp has run on cpu1; either core may pick it.
+// Without preemption (workapp-smp2-no-preempt) stage 0 never advances and the
+// app stays on cpu0, so the both-cores check fails closed.
+#[cfg(feature = "workapp-smp2")]
+static WA_APP_STAGE: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "workapp-smp2")]
+static WA_APP_ID: AtomicU64 = AtomicU64::new(u64::MAX);
+
 #[cfg(feature = "workapp-smp2")]
 fn make_wa_workapp_task(bytes: &[u8]) -> Option<WaTask> {
     let elf = crate::loader::load_elf_into_task_space(bytes)?;
@@ -2626,6 +2639,7 @@ fn wa_run_slice(t: &mut WaTask) -> S6Slice {
 
 #[cfg(feature = "workapp-smp2")]
 fn wa_worker_loop(freq: u64) {
+    let cpu = crate::percpu::id().min(1);
     let tasks = unsafe { &mut *core::ptr::addr_of_mut!(WA_TASKS) };
     let t0 = crate::timer::cntpct();
     let timeout = freq.saturating_mul(15);
@@ -2633,7 +2647,16 @@ fn wa_worker_loop(freq: u64) {
         if crate::timer::cntpct().wrapping_sub(t0) > timeout {
             break;
         }
-        if let Some(id) = crate::runq::pick() {
+        // Staged placement: hide /workapp from the core that must not run it yet.
+        let stage = WA_APP_STAGE.load(Ordering::SeqCst);
+        let app_id = WA_APP_ID.load(Ordering::SeqCst);
+        let skip = if app_id != u64::MAX && ((stage == 0 && cpu == 1) || (stage == 1 && cpu == 0)) {
+            Some(app_id as usize)
+        } else {
+            None
+        };
+        if let Some(id) = crate::runq::pick_skipping(skip) {
+            let is_app = app_id == id as u64;
             let outcome = if let Some(t) = tasks
                 .iter_mut()
                 .find(|x| x.as_ref().map(|y| y.id) == Some(id))
@@ -2643,6 +2666,14 @@ fn wa_worker_loop(freq: u64) {
             } else {
                 S6Slice::Exited
             };
+            // Advance the placement stage before the app becomes pickable again.
+            if is_app && matches!(outcome, S6Slice::Preempted) {
+                if stage == 0 && cpu == 0 {
+                    WA_APP_STAGE.store(1, Ordering::SeqCst);
+                } else if stage == 1 && cpu == 1 {
+                    WA_APP_STAGE.store(2, Ordering::SeqCst);
+                }
+            }
             match outcome {
                 S6Slice::Preempted => {
                     crate::runq::put(id, false);
@@ -2687,6 +2718,8 @@ pub fn observe_workapp_smp2() -> bool {
     WA_CPU1_DONE.store(0, Ordering::SeqCst);
     WA_CPU_PREEMPTS[0].store(0, Ordering::SeqCst);
     WA_CPU_PREEMPTS[1].store(0, Ordering::SeqCst);
+    WA_APP_STAGE.store(0, Ordering::SeqCst);
+    WA_APP_ID.store(u64::MAX, Ordering::SeqCst);
 
     if !crate::fat::mounted() {
         line(format_args!("smp: workapp missed (fat not mounted)"));
@@ -2708,6 +2741,9 @@ pub fn observe_workapp_smp2() -> bool {
 
     let tasks = unsafe { &mut *core::ptr::addr_of_mut!(WA_TASKS) };
     tasks[0] = make_wa_workapp_task(&bytes);
+    if let Some(t) = tasks[0].as_ref() {
+        WA_APP_ID.store(t.id as u64, Ordering::SeqCst);
+    }
     drop(bytes);
     if tasks[0].is_none() {
         crate::timer::stop();
@@ -2821,6 +2857,10 @@ pub fn observe_workapp_smp2() -> bool {
         && p0 >= 1
         && p1 >= 1
         && tot_migrations >= 1
+        // ADR-119: /workapp itself must have run on both cores and migrated.
+        && wa_c0 >= 1
+        && wa_c1 >= 1
+        && wa_migrations >= 1
         && workout_bytes == WA_WORKOUT_GOLDEN_LEN
         && tmp_gone
         && frame_leaks == 0
@@ -2838,7 +2878,10 @@ pub fn observe_workapp_smp2() -> bool {
         ));
         false
     } else {
-        line(format_args!("smp: workapp missed"));
+        line(format_args!(
+            "smp: workapp missed app_cpu0={wa_c0} app_cpu1={wa_c1} app_migrations={wa_migrations} stage={}",
+            WA_APP_STAGE.load(Ordering::SeqCst)
+        ));
         false
     }
 }

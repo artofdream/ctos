@@ -219,7 +219,7 @@ workapp_smp2_check() {
     fi
     for re in '^smp: workapp go cpu0\+cpu1 elf=[0-9]+ tasks=3[[:space:]]*$' \
               '^work: ok records=33 rejected=22 ticks=[1-9][0-9]*[[:space:]]*$' \
-              '^smp: workapp run cpu0=[0-9]+ cpu1=[0-9]+ preempts=[0-9]+ migrations=[0-9]+ exit=0 peer_cpu0=[0-9]+ peer_cpu1=[0-9]+ peer_done=2/2[[:space:]]*$' \
+              '^smp: workapp run cpu0=[1-9][0-9]* cpu1=[1-9][0-9]* preempts=[0-9]+ migrations=[1-9][0-9]* exit=0 peer_cpu0=[0-9]+ peer_cpu1=[0-9]+ peer_done=2/2[[:space:]]*$' \
               '^smp: workapp check preempt0=[1-9][0-9]* preempt1=[1-9][0-9]* migrations=[1-9][0-9]* workout=447 tmp=gone frame_leaks=0 handle_leaks=0 viol=0[[:space:]]*$' \
               '^smp: ok cpu0\+cpu1 workapp runq=shared io_lock=spin preempt=irq workout=447 leaks=0 viol=0[[:space:]]*$'; do
         if ! tr -d '\r' <"$1" | grep -a -E -q "$re"; then
@@ -393,7 +393,7 @@ smp2_smoke() {
         echo "qemu-smoke: workapp-smp2 guest /workout differs from golden (ADR-119)" >&2
         rm -f "$smp2_log" "$wa_img"; exit 1
     fi
-    echo "qemu-smoke: workapp-smp2 ok (-smp 2: /workapp from FAT on shared runq + peer EL0 work, IRQ preemption, 447 B golden /workout exact, leaks=0, viol=0; ADR-119)"
+    echo "qemu-smoke: workapp-smp2 ok (-smp 2: /workapp from FAT on shared runq + peer EL0 work, IRQ preemption, /workapp itself ran on cpu0 and cpu1 and migrated (staged placement), 447 B golden /workout exact, leaks=0, viol=0; ADR-119)"
     # ADR-119 negative 1: -smp 1 must be rejected.
     smp2_run "$wa_elf" 1
     if workapp_smp2_check "$smp2_log" 2>/dev/null; then
