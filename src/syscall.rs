@@ -66,6 +66,10 @@ pub const SYS_FS_UNLINK: u64 = 29;
 pub const SYS_FS_RENAME: u64 = 30;
 /// Flush one open FAT file to the virtio disk (ADR-114 R2d). Not POSIX `fsync`.
 pub const SYS_FS_SYNC: u64 = 31;
+/// ADR-121 T3: bind the one inbound UDP port 9000 (receive-only).
+pub const SYS_NET_UDP_BIND: u64 = 32;
+/// ADR-121 T3: receive one UDP payload from the bound port.
+pub const SYS_NET_UDP_RECV: u64 = 33;
 
 /// `fs_rename` success.
 pub const FS_RENAME_OK: u64 = 0;
@@ -445,6 +449,7 @@ pub fn disarm_workapp_powercut() {
 /// remember which handles the kernel already holds, reset killed state, and
 /// restore the default per-app handle and output-byte quotas.
 pub fn app_run_begin() {
+    crate::udpin::release_binding();
     let (f, m) = vfs::handle_masks();
     APP_KEEP.store(((f as u64) << 8) | m as u64, Ordering::SeqCst);
     APP_KILLED.store(false, Ordering::SeqCst);
@@ -545,6 +550,7 @@ fn check_app_handle_quota() -> bool {
 /// ADR-114 R3c: kill the current EL0 app after a contained SError: release
 /// its handles (no flush, no write), record exit status 1, mark it killed.
 pub fn kill_app() {
+    crate::udpin::release_binding();
     let k = APP_KEEP.load(Ordering::SeqCst);
     let _ = vfs::release_handles_except(((k >> 8) as u8, k as u8));
     EXIT_STATUS.store(1, Ordering::SeqCst);
@@ -881,6 +887,45 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
                 None => FS_RENAME_BAD_PATH,
             };
             FS_RENAME_LAST.store(code, Ordering::SeqCst);
+            ctx.x[0] = code;
+            Some(SvcAction::StayEl0)
+        }
+        SYS_NET_UDP_BIND => {
+            // x0 = port. No pointer.
+            el0::note_active_while_standing();
+            ctx.x[0] = crate::udpin::el0_bind(ctx.x[0]);
+            Some(SvcAction::StayEl0)
+        }
+        SYS_NET_UDP_RECV => {
+            // x0 = handle, x1 = buf, x2 = len, x3 = timeout_ms.
+            el0::note_active_while_standing();
+            let h = ctx.x[0];
+            let ptr = ctx.x[1];
+            let len = ctx.x[2];
+            let timeout_ms = ctx.x[3];
+            let code = if !crate::udpin::el0_handle_ok(h) {
+                crate::udpin::UDP_RECV_BAD_HANDLE
+            } else if len == 0 || len > crate::udpin::PAYLOAD_MAX as u64 {
+                crate::udpin::UDP_RECV_BAD_LEN
+            } else if timeout_ms > crate::udpin::RECV_TIMEOUT_MAX_MS {
+                crate::udpin::UDP_RECV_BAD_TIMEOUT
+            } else if !user_range_ok_max(ptr, len, crate::udpin::PAYLOAD_MAX as u64, UAccess::Write) {
+                crate::udpin::UDP_RECV_BAD_PTR
+            } else {
+                let mut out = [0u8; crate::udpin::PAYLOAD_MAX];
+                match crate::udpin::el0_recv(len as usize, timeout_ms, &mut out) {
+                    crate::udpin::Rx::Timeout => 0,
+                    crate::udpin::Rx::Empty => crate::udpin::UDP_RECV_EMPTY,
+                    crate::udpin::Rx::TooLong => crate::udpin::UDP_RECV_TOO_LONG,
+                    crate::udpin::Rx::Data(n) => {
+                        if copy_to_user(ptr, &out[..n]).is_some() {
+                            n as u64
+                        } else {
+                            crate::udpin::UDP_RECV_BAD_PTR
+                        }
+                    }
+                }
+            };
             ctx.x[0] = code;
             Some(SvcAction::StayEl0)
         }

@@ -13,7 +13,7 @@
 
 use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::paging;
@@ -1166,6 +1166,19 @@ fn net_wait_used(dma: *mut NetDma, last: u16, secs_num: u64, secs_den: u64) -> b
     }
 }
 
+/// ADR-121 T3: `used.idx` of the last RX completion the driver has taken.
+/// With one posted RX buffer, `avail.idx == used.idx` means either "nothing
+/// posted" or "posted and already filled"; comparing `used.idx` with this
+/// value tells the two apart, so a frame that landed in the buffer while no
+/// `net_raw_rx` call was waiting is delivered instead of wiped by a re-post.
+static NET_RX_TAKEN: AtomicU16 = AtomicU16::new(0);
+
+fn net_rx_note_taken(dma: *mut NetDma) {
+    unsafe {
+        NET_RX_TAKEN.store((*dma).used.idx, Ordering::SeqCst);
+    }
+}
+
 fn net_post_rx(dev: &NetDev) -> Option<u16> {
     unsafe {
         let dma = addr_of_mut!(NET_RX);
@@ -1310,6 +1323,7 @@ fn net_rx_arp_reply(dev: &NetDev, mut last: u16) -> Option<[u8; 6]> {
             cache_sync(addr_of!((*dma).used) as u64, used_span);
             cache_sync(addr_of!((*dma).hdr) as u64, NET_HDR + NET_FRAME);
             let uidx = (*dma).used.idx.wrapping_sub(1) as usize % QSZ;
+            net_rx_note_taken(dma);
             let total = (*dma).used.ring[uidx].len as usize;
             if total > NET_HDR {
                 let frame_len = total - NET_HDR;
@@ -1442,6 +1456,7 @@ fn net_rx_icmp_echo_reply(dev: &NetDev, mut last: u16) -> bool {
             cache_sync(addr_of!((*dma).used) as u64, used_span);
             cache_sync(addr_of!((*dma).hdr) as u64, NET_HDR + NET_FRAME);
             let uidx = (*dma).used.idx.wrapping_sub(1) as usize % QSZ;
+            net_rx_note_taken(dma);
             let total = (*dma).used.ring[uidx].len as usize;
             if total > NET_HDR {
                 let frame_len = total - NET_HDR;
@@ -1588,6 +1603,7 @@ fn net_rx_udp_dns_reply(dev: &NetDev, mut last: u16) -> bool {
             cache_sync(addr_of!((*dma).used) as u64, used_span);
             cache_sync(addr_of!((*dma).hdr) as u64, NET_HDR + NET_FRAME);
             let uidx = (*dma).used.idx.wrapping_sub(1) as usize % QSZ;
+            net_rx_note_taken(dma);
             let total = (*dma).used.ring[uidx].len as usize;
             if total > NET_HDR {
                 let frame_len = total - NET_HDR;
@@ -1820,6 +1836,7 @@ fn net_rx_tcp_syn_ack(dev: &NetDev, mut last: u16, local_port: u16, expect_ack: 
             cache_sync(addr_of!((*dma).used) as u64, used_span);
             cache_sync(addr_of!((*dma).hdr) as u64, NET_HDR + NET_FRAME);
             let uidx = (*dma).used.idx.wrapping_sub(1) as usize % QSZ;
+            net_rx_note_taken(dma);
             let total = (*dma).used.ring[uidx].len as usize;
             if total > NET_HDR {
                 let frame_len = total - NET_HDR;
@@ -1850,6 +1867,7 @@ fn net_rx_tcp_echo(dev: &NetDev, mut last: u16, local_port: u16) -> Option<(u32,
             cache_sync(addr_of!((*dma).used) as u64, used_span);
             cache_sync(addr_of!((*dma).hdr) as u64, NET_HDR + NET_FRAME);
             let uidx = (*dma).used.idx.wrapping_sub(1) as usize % QSZ;
+            net_rx_note_taken(dma);
             let total = (*dma).used.ring[uidx].len as usize;
             if total > NET_HDR {
                 let frame_len = total - NET_HDR;
@@ -2130,6 +2148,7 @@ pub fn net_raw_tx(frame: &[u8]) -> bool {
     net_tx_frame(&net, frame.len())
 }
 
+
 /// ADR-109: receive one raw Ethernet frame within `ms` milliseconds.
 /// Reuses a still-posted RX buffer (avail != used) instead of posting twice.
 pub fn net_raw_rx(out: &mut [u8; NET_FRAME], ms: u64) -> Option<usize> {
@@ -2142,13 +2161,20 @@ pub fn net_raw_rx(out: &mut [u8; NET_FRAME], ms: u64) -> Option<usize> {
         let used_off = core::mem::offset_of!(NetDma, used);
         let used_span = core::mem::size_of::<NetDma>() - used_off;
         cache_sync(addr_of!((*dma).used) as u64, used_span);
-        let last = if (*dma).avail.idx != (*dma).used.idx {
+        let taken = NET_RX_TAKEN.load(Ordering::SeqCst);
+        let last = if (*dma).used.idx != taken {
+            // A frame already landed in the posted buffer: take it.
+            taken
+        } else if (*dma).avail.idx != (*dma).used.idx {
             (*dma).used.idx
         } else {
             net_post_rx(&net)?
         };
-        if !net_wait_used(dma, last, ms.max(1), 1000) {
-            return None;
+        if (*dma).used.idx == taken && !net_wait_used(dma, last, ms.max(1), 1000) {
+            cache_sync(addr_of!((*dma).used) as u64, used_span);
+            if (*dma).used.idx == taken {
+                return None;
+            }
         }
         cache_sync(addr_of!((*dma).used) as u64, used_span);
         cache_sync(addr_of!((*dma).hdr) as u64, NET_HDR + NET_FRAME);
@@ -2160,11 +2186,31 @@ pub fn net_raw_rx(out: &mut [u8; NET_FRAME], ms: u64) -> Option<usize> {
         let n = (total - NET_HDR).min(NET_FRAME);
         let src = &(*dma).frame;
         out[..n].copy_from_slice(&src[..n]);
+        net_rx_note_taken(dma);
         Some(n)
     }
 }
 
 pub const NET_FRAME_MAX: usize = NET_FRAME;
+
+/// ADR-121 T3: re-post the single RX buffer right after a frame was taken,
+/// so a frame that arrives before the next `net_raw_rx` call is kept instead
+/// of dropped by the device. No-op if a buffer is already posted.
+pub fn net_raw_rx_arm() {
+    if !net_ready() {
+        return;
+    }
+    let net = NET.lock();
+    unsafe {
+        let dma = addr_of_mut!(NET_RX);
+        let used_off = core::mem::offset_of!(NetDma, used);
+        let used_span = core::mem::size_of::<NetDma>() - used_off;
+        cache_sync(addr_of!((*dma).used) as u64, used_span);
+        if (*dma).avail.idx == (*dma).used.idx && (*dma).used.idx == NET_RX_TAKEN.load(Ordering::SeqCst) {
+            let _ = net_post_rx(&net);
+        }
+    }
+}
 
 /// Guest MAC when virtio-net is ready (ADR-068 EL0 `net_mac`).
 pub fn guest_mac() -> Option<[u8; 6]> {

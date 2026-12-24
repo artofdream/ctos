@@ -1373,6 +1373,10 @@ unsafe fn eret_to_el0_spsr_ttbr(user_pc: u64, user_arg: u64, user_sp: u64, spsr:
 }
 
 fn return_from_el0(ctx: &mut ExceptionContext) {
+    // ADR-121 T3: every way an EL0 run ends (SYS_EXIT, fault, CPU-budget
+    // kill, contained SError) comes back here, so the UDP binding is
+    // released on exit, kill and crash alike.
+    crate::udpin::release_binding();
     let ksp = EL0_KSP.load(Ordering::SeqCst);
     unsafe {
         core::arch::asm!(

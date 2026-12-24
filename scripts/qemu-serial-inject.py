@@ -80,6 +80,37 @@ def udpin_client(open_port: int, closed_port: int, out: list[str]) -> None:
     out.append(f"udp-in-client: sent-open={sent['open']} sent-closed={sent['closed']}{err}")
 
 
+UDPIN3_CUE = b"libctos: udp-in-ready"
+# ADR-121 T3 host script: datagrams for the EL0 sample, sent to guest 9000
+# unless marked closed (guest 9001). Paced.
+UDPIN3_SCRIPT = [
+    ("open", b"seq=1 id=1 value=11"),
+    ("closed", b"seq=9 id=9 value=9"),
+    ("open", b"seq=2 id=00000002 value=-7"),
+    ("open", b"t3-third-datagram"),
+    ("open", b""),
+    ("open", bytes(b"A"[0] + (i % 26) for i in range(214))),
+]
+
+
+def udpin3_client(open_port: int, closed_port: int, out: list[str]) -> None:
+    """ADR-121 T3 host side: send the sample's datagrams, paced."""
+    sent = {"open": 0, "closed": 0}
+    err = ""
+    try:
+        time.sleep(0.2)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for role, payload in UDPIN3_SCRIPT:
+            port = open_port if role == "open" else closed_port
+            s.sendto(payload, ("127.0.0.1", port))
+            sent[role] += 1
+            time.sleep(0.3)
+        s.close()
+    except OSError as e:
+        err = f" err={type(e).__name__}"
+    out.append(f"udp-in3-client: sent-open={sent['open']} sent-closed={sent['closed']}{err}")
+
+
 def free_port() -> int:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind(("127.0.0.1", 0))
@@ -335,6 +366,8 @@ def main() -> int:
         udpin_closed = free_udp_port()
     udpin_out: list[str] = []
     udpin_thread: threading.Thread | None = None
+    udpin3_out: list[str] = []
+    udpin3_thread: threading.Thread | None = None
     tcpin_thread: threading.Thread | None = None
     cmd = [
         qemu,
@@ -448,6 +481,13 @@ def main() -> int:
                         daemon=True,
                     )
                     tcpin_thread.start()
+                if udpin3_thread is None and UDPIN3_CUE in buf:
+                    udpin3_thread = threading.Thread(
+                        target=udpin3_client,
+                        args=(udpin_open, udpin_closed, udpin3_out),
+                        daemon=True,
+                    )
+                    udpin3_thread.start()
                 if udpin_thread is None and UDPIN_CUE in buf:
                     udpin_thread = threading.Thread(
                         target=udpin_client,
@@ -539,6 +579,14 @@ def main() -> int:
             sys.stdout.buffer.write((line + "\n").encode())
         if not udpin_out:
             sys.stdout.buffer.write(b"udp-in-client: not finished\n")
+        sys.stdout.buffer.flush()
+
+    if udpin3_thread is not None:
+        udpin3_thread.join(timeout=5)
+        for line in udpin3_out:
+            sys.stdout.buffer.write((line + "\n").encode())
+        if not udpin3_out:
+            sys.stdout.buffer.write(b"udp-in3-client: not finished\n")
         sys.stdout.buffer.flush()
 
     if serror_armed and not serror_injected:
