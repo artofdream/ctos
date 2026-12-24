@@ -2615,6 +2615,10 @@ rm -f "$test_log"
 # that recompile alone can take ~30s, and ADR-059 /fsdemo + ADR-061 /fatdemo + ADR-062 /yldemo + ADR-068 /netdemo + ADR-071 /udpdemo + ADR-075 /mkdemo + ADR-076 /tcpdemo also lengthen boot —
 # so the old 30s / 120s walls expired before semihosting exit (eighth sample tipped arm past 120s). Override via env.
 FORCE_FAIL_TIMEOUT_SECS="${CTOS_FORCE_FAIL_TIMEOUT:-180}"
+# Build before the timed run: a slow GHA runner spent the whole 180s compiling
+# (ADR-121 T3 adds two user crates to every rebuild), so the test never booted.
+# The wall now covers only the boot and the semihosting exit.
+cargo test --features force-fail --no-run
 echo "qemu-smoke: force-fail must be non-zero (timeout ${FORCE_FAIL_TIMEOUT_SECS}s)"
 set +e
 timeout "$FORCE_FAIL_TIMEOUT_SECS" cargo test --features force-fail -- --nocapture
@@ -2656,6 +2660,7 @@ if ! "$ROOT/scripts/qemu-aarch64.sh" --check-psci-log "$psci_tmp"; then
 fi
 rm -f "$psci_tmp"
 
+cargo test --features force-fail,psci-exit --no-run
 psci_neg_log=$(mktemp)
 set +e
 CTOS_PSCI_EXIT=1 timeout "$FORCE_FAIL_TIMEOUT_SECS" cargo test --features force-fail,psci-exit -- --nocapture >"$psci_neg_log" 2>&1
