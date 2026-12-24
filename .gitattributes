@@ -6,3 +6,5 @@
 Dockerfile text eol=lf
 # ADR-114 R1 golden files are byte-exact (CR / NUL / non-ASCII on purpose).
 tests/fixtures/adr114/* -text
+# ADR-121 T1 golden files are byte-exact (CR / NUL / non-ASCII on purpose).
+tests/fixtures/adr121/* -text

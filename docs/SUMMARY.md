@@ -162,6 +162,7 @@
 - [ADR-118: Opt-in PSCI SYSTEM_OFF exit (psci-exit) and Raspberry Pi 5 KVM evidence (Accepted 2026-12-23; no claim change)](03-adr/ADR-118-psci-system-off-exit-and-pi5-kvm-evidence.md)
 - [ADR-119: Record app (/workapp) under the two-core scheduler (Proposed 2026-12-24; no claim change)](03-adr/ADR-119-workapp-smp2.md)
 - [ADR-121: Second target app scope, one small telemetry collector (Proposed 2026-12-24; docs only, no claim change)](03-adr/ADR-121-telemetry-collector-scope.md)
+  - [ADR-121 T1 spec: telemetry datagram grammar, golden script, golden /telout (no measurement)](03-adr/ADR-121-t1-telemetry-spec.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap
