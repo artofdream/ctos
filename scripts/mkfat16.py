@@ -67,6 +67,10 @@ UDPDEMO_NAME = b"UDPDEMO " + b"   "
 MKDEMO_NAME = b"MKDEMO  " + b"   "
 TCPDEMO_NAME = b"TCPDEMO " + b"   "
 WORKAPP_NAME = b"WORKAPP " + b"   "
+TELAPP_NAME = b"TELAPP  " + b"   "
+TELOUT_NAME = b"TELOUT  " + b"   "
+TELTMP_NAME = b"TELTMP  " + b"   "
+TELSTG_NAME = b"TELSTG  " + b"   "
 WORKIN_NAME = b"WORKIN  " + b"   "
 WORKOUT_NAME = b"WORKOUT " + b"   "
 WORKTMP_NAME = b"WORKTMP " + b"   "
@@ -247,7 +251,7 @@ def _put_data(img: bytearray, start_cluster: int, data: bytes) -> None:
     img[data_off : data_off + len(data)] = data
 
 
-def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None) -> bytearray:
+def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None, telapp: bytes | None = None) -> bytearray:
     clusters = cluster_count()
     if clusters < 4085 or clusters >= 65525:
         raise SystemExit(f"mkfat16: cluster count {clusters} is not FAT16")
@@ -466,6 +470,24 @@ def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = Non
             next_cluster = last + 1
             dir_index += 1
 
+    if telapp is not None:
+        # ADR-121 T4: telemetry collector ELF as FAT /telapp (opt-in --telapp).
+        if not telapp:
+            raise SystemExit("mkfat16: --telapp is empty")
+        if len(telapp) > APP_MAX:
+            raise SystemExit(f"mkfat16: telapp {len(telapp)} bytes is > {APP_MAX}")
+        if telapp[0:4] != b"\x7fELF":
+            raise SystemExit("mkfat16: --telapp is not an ELF")
+        nclus = clusters_for(len(telapp))
+        last = next_cluster + nclus - 1
+        if last >= cluster_count() + 2:
+            raise SystemExit(f"mkfat16: telapp needs {nclus} clusters; volume too small")
+        _write_chain(fat, next_cluster, nclus)
+        _put_dirent(img, root, dir_index, TELAPP_NAME, next_cluster, len(telapp))
+        _put_data(img, next_cluster, telapp)
+        next_cluster = last + 1
+        dir_index += 1
+
     if wvse_at is not None:
         # ADR-114 R3c (opt-in `workapp-vserror` builds only): the virtual
         # SError point for the record app run, as decimal text.
@@ -651,6 +673,56 @@ def work_state(path: str, golden_path: str) -> str:
     tmp = len(_live_dirents(img, root, WORKTMP_NAME))
     print(f"mkfat16: work-state workout={state} live=1 tmp={tmp}")
     return state
+
+
+def telout_complete(data: bytes) -> bool:
+    """ADR-121 T1 completeness rule: ends with the trailer
+    ok=<n> rejected=<r> dup=<d> lost=<l> and n equals the sample lines."""
+    if not data.endswith(b"\n"):
+        return False
+    lines = data[:-1].split(b"\n")
+    t = lines[-1].split(b" ")
+    if len(t) != 4:
+        return False
+    vals = []
+    for part, key in zip(t, (b"ok=", b"rejected=", b"dup=", b"lost=")):
+        if not part.startswith(key):
+            return False
+        num = part[len(key):]
+        if not num.isdigit() or (len(num) > 1 and num[:1] == b"0"):
+            return False
+        vals.append(int(num))
+    return vals[0] == len(lines) - 1
+
+
+def check_telout(path: str, golden_path: str) -> None:
+    """Host-visible ADR-121 T4 check: guest /telout == golden, byte for byte,
+    complete under the T1 trailer rule, and no /teltmp or /telstg left."""
+    with open(path, "rb") as f:
+        img = f.read()
+    if len(img) != TOTAL_SEC * BYTES_PER_SEC:
+        raise SystemExit(f"mkfat16: bad size {len(img)}")
+    with open(golden_path, "rb") as f:
+        golden = f.read()
+    root = (first_data_sector() - (ROOT_ENTS * 32) // BYTES_PER_SEC) * BYTES_PER_SEC
+    for name in (TELTMP_NAME, TELSTG_NAME):
+        if _find_dirent(img, root, name) is not None:
+            raise SystemExit(f"mkfat16: {name.decode().strip()} still present (ADR-121 T4 temp/scratch file left)")
+    ent = _find_dirent(img, root, TELOUT_NAME)
+    if ent is None:
+        raise SystemExit("mkfat16: TELOUT dirent missing (EL0 /telapp did not write /telout)")
+    size = int.from_bytes(ent[28:32], "little")
+    cluster = int.from_bytes(ent[26:28], "little")
+    data = _read_chain(img, cluster, size) if size else b""
+    if not telout_complete(data):
+        raise SystemExit("mkfat16: TELOUT is incomplete under the T1 trailer rule")
+    if data != golden:
+        diff = next((i for i in range(min(len(data), len(golden))) if data[i] != golden[i]), min(len(data), len(golden)))
+        raise SystemExit(
+            f"mkfat16: TELOUT != {golden_path} (bytes {len(data)} vs {len(golden)}, first diff at offset {diff})"
+        )
+    trailer = data[:-1].rsplit(b"\n", 1)[-1].decode("ascii")
+    print(f"mkfat16: check-telout ok file=/telout bytes={size} trailer={trailer!r} golden={golden_path}")
 
 
 def check_fat(path: str) -> None:
@@ -1048,6 +1120,16 @@ def main() -> int:
         help="verify guest FAT write mile left /fwr=fat-nw and restored /probe (ADR-050)",
     )
     p.add_argument(
+        "--telapp",
+        metavar="ELF",
+        help="ADR-121 T4 telemetry collector ELF as FAT /telapp (opt-in; absent = image as before)",
+    )
+    p.add_argument(
+        "--check-telout",
+        metavar="GOLDEN",
+        help="after a guest run: FAT /telout equals GOLDEN byte for byte, /teltmp and /telstg gone (ADR-121 T4)",
+    )
+    p.add_argument(
         "--check-fat",
         action="store_true",
         help="verify FAT16 structural consistency (mirror, chains, no cycles/crosslinks/orphans; ADR-114 R4c)",
@@ -1064,6 +1146,9 @@ def main() -> int:
         return 0
     if args.check_fat:
         check_fat(args.image)
+        return 0
+    if args.check_telout:
+        check_telout(args.image, args.check_telout)
         return 0
     if args.check_worktmp_partial is not None:
         check_worktmp_partial(args.image, args.check_worktmp_partial)
@@ -1189,7 +1274,13 @@ def main() -> int:
                 workin_bytes = f.read()
 
     os.makedirs(os.path.dirname(os.path.abspath(args.image)) or ".", exist_ok=True)
-    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None)
+    telapp_bytes = None
+    if args.telapp:
+        if not os.path.isfile(args.telapp):
+            raise SystemExit(f"mkfat16: telapp ELF not found: {args.telapp}")
+        with open(args.telapp, "rb") as f:
+            telapp_bytes = f.read()
+    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None, telapp_bytes)
     with open(args.image, "wb") as f:
         f.write(img)
     extra = ""
@@ -1213,6 +1304,8 @@ def main() -> int:
         extra += f" file=/workapp bytes={len(app9_bytes)}"
     if workin_bytes is not None:
         extra += f" file=/workin bytes={len(workin_bytes)}"
+    if telapp_bytes is not None:
+        extra += f" file=/telapp bytes={len(telapp_bytes)}"
     print(
         f"mkfat16: wrote {args.image} bytes={len(img)} "
         f"file=/probe payload={PROBE_BYTES.decode()}{extra} "

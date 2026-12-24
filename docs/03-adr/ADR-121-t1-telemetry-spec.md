@@ -123,3 +123,5 @@ The longest output line is `seq=999 id=99999999 value=-2147483648` + LF = **38 B
 - No networking capability: T1 proves only host-side files. Not "has networking", not "has sockets". QEMU SLIRP / `hostfwd` on loopback only, once built.
 - A **virtual SError** keeps the existing fail-closed path; no survival claim.
 - The ADR-121 ledger row stays **Unknown**. Nothing flips until probes are Verified on CI and the sponsor accepts the wording.
+
+- **T4 note (2026-12-24, CET):** since ADR-121 T4, `NET_FRAME` is 260 B so the 216 B oversized datagram of the golden script reaches the classifier. The largest accepted UDP payload is unchanged at 214 B.

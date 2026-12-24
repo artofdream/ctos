@@ -34,6 +34,7 @@ mod fat64k;
 mod tcpin;
 mod udpin;
 mod udpinapp;
+mod telapp;
 mod frame;
 mod gic;
 mod guard;
@@ -447,6 +448,10 @@ extern "C" fn kernel_main_high() -> ! {
         // record spec; the host compares `/workout` byte for byte.
         if !workapp::observe_probe() {
             uart::write_str_raw("workapp: probe missed\n");
+        }
+        // ADR-121 T4: /telapp golden run, only when the FAT image has /telapp.
+        if !telapp::observe_probe() {
+            uart::write_str_raw("telapp: probe missed\n");
         }
         // Serial proof for qemu-smoke (NFR-10 / ADR-013): ASID isolation mile.
         if !asid::observe_probe() {

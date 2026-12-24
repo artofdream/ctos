@@ -943,7 +943,11 @@ fn virtio_blk_boot_sector_is_fat() {
 const DEV_NET: u32 = 1;
 const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 const NET_HDR: usize = 10; // no MRG_RXBUF → no num_buffers
-const NET_FRAME: usize = 256; // ARP/ICMP/UDP DNS reply; keep DMA modest
+// ARP/ICMP/UDP DNS reply; keep DMA modest. 270 B holds the virtio-net header
+// plus a 258 B frame, i.e. a UDP payload of up to 216 B, so ADR-121's 216 B
+// oversized datagram reaches the classifier and is rejected (T4). The largest
+// accepted UDP payload stays 214 B (udpin::PAYLOAD_MAX).
+const NET_FRAME: usize = 260;
 const NET_Q_RX: u32 = 0;
 const NET_Q_TX: u32 = 1;
 

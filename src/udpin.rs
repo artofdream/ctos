@@ -6,7 +6,7 @@
 //! datagrams are dropped and counted (the T2 negative).
 //!
 //! Every untrusted field is bounds-checked against the received length and
-//! the 256 B NET_FRAME limit before it is read: Ethernet type, IPv4 version
+//! the NET_FRAME limit (260 B since ADR-121 T4) before it is read: Ethernet type, IPv4 version
 //! and IHL, IPv4 total length, IPv4 header checksum, fragments, protocol,
 //! destination address, UDP length and UDP checksum (a zero UDP checksum is
 //! accepted, as IPv4 allows). Each drop is counted by reason. Nothing here
@@ -25,8 +25,9 @@ pub const LISTEN_PORT: u16 = 9000;
 /// hostfwd also maps a second port to this guest port; it is refused.
 pub const CLOSED_PORT: u16 = 9001;
 const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
-/// Largest UDP payload that fits NET_FRAME = 256 B (14 + 20 + 8 + 214).
-pub const PAYLOAD_MAX: usize = NET_FRAME_MAX - 14 - 20 - 8;
+/// Largest accepted UDP payload: 214 B (14 + 20 + 8 + 214 = 256 B frame).
+/// Pinned to 214 B (ADR-121 T4); NET_FRAME is 260 B so the 216 B oversized datagram reaches the classifier.
+pub const PAYLOAD_MAX: usize = 256 - 14 - 20 - 8;
 const DEADLINE_MS: u64 = 10_000;
 const END: &[u8] = b"end";
 
@@ -384,8 +385,15 @@ pub fn el0_recv(len: usize, timeout_ms: u64, out: &mut [u8; PAYLOAD_MAX]) -> Rx 
         }
         let mut c = EL0_COUNTS.lock();
         let v = classify(&frame, n);
+        let oversized = v == Verdict::Drop(Drop::Len) && oversized_udp_to_listener(&frame, n);
         let d = tally(v, &mut c);
         drop(c);
+        if oversized && len == PAYLOAD_MAX {
+            // ADR-121 T1: a payload over 214 B is rejected and counted. The
+            // frame reached the guest, so tell the EL0 app (-7) instead of
+            // dropping it silently.
+            return Rx::TooLong;
+        }
         let Some(d) = d else {
             continue;
         };
@@ -403,6 +411,39 @@ pub fn el0_recv(len: usize, timeout_ms: u64, out: &mut [u8; PAYLOAD_MAX]) -> Rx 
 /// EL0 receive counters snapshot (accepted, drop-port).
 pub fn el0_counts() -> Counts {
     *EL0_COUNTS.lock()
+}
+
+/// True if the frame is a well-formed, unfragmented IPv4 UDP datagram to the
+/// listener port whose UDP payload exceeds PAYLOAD_MAX (214 B). Header checks
+/// mirror classify() up to the length test.
+fn oversized_udp_to_listener(frame: &[u8], len: usize) -> bool {
+    if len > frame.len() || len < 14 + 20 + 8 {
+        return false;
+    }
+    let f = &frame[..len];
+    if f[12] != 0x08 || f[13] != 0x00 || f[14] >> 4 != 4 {
+        return false;
+    }
+    let ihl = (f[14] & 0x0f) as usize * 4;
+    if ihl < 20 || 14 + ihl + 8 > len {
+        return false;
+    }
+    let ip_total = be16(f, 16) as usize;
+    if ip_total < ihl + 8 || 14 + ip_total > len {
+        return false;
+    }
+    if virtio::inet_checksum(&f[14..14 + ihl]) != 0 {
+        return false;
+    }
+    if be16(f, 20) & 0x3fff != 0 || f[23] != 17 || f[30..34] != GUEST_IP {
+        return false;
+    }
+    let u = 14 + ihl;
+    let udp_len = be16(f, u + 4) as usize;
+    if udp_len < 8 || udp_len != ip_total - ihl {
+        return false;
+    }
+    be16(f, u + 2) == LISTEN_PORT && udp_len - 8 > PAYLOAD_MAX
 }
 
 /// Check the handle for recv.
@@ -471,7 +512,8 @@ fn udpin_accepts_port_9000_and_drops_other_ports() {
 fn udpin_max_payload_and_empty_payload() {
     let big = [0x5au8; PAYLOAD_MAX];
     let (f, n) = sample_udp(LISTEN_PORT, &big);
-    assert_eq!(n, NET_FRAME_MAX);
+    // A 214 B payload is a 256 B frame (14 + 20 + 8 + 214), whatever the RX buffer size.
+    assert_eq!(n, 14 + 20 + 8 + PAYLOAD_MAX);
     match classify(&f, n) {
         Verdict::Accept(d) => assert_eq!(d.len, PAYLOAD_MAX),
         other => panic!("214 B payload must be accepted, got {:?}", other),

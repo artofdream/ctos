@@ -16,7 +16,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIX = ROOT / "tests" / "fixtures" / "adr121"
-PAYLOAD_MAX = 214  # largest UDP payload that fits NET_FRAME = 256 B
+PAYLOAD_MAX = 214  # largest accepted UDP payload (a 256 B frame); RX buffer NET_FRAME is 260 B since T4
 OUTPUT_MAX = 65_536  # FAT_FILE_MAX and the R4c output quota
 SEQ_MIN, SEQ_MAX = 1, 999  # seq range; at most 999 stored samples
 ID_MAX = 8  # R1

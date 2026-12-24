@@ -111,6 +111,32 @@ def udpin3_client(open_port: int, closed_port: int, out: list[str]) -> None:
     out.append(f"udp-in3-client: sent-open={sent['open']} sent-closed={sent['closed']}{err}")
 
 
+TELIN_CUE = b"tel: ready"
+# ADR-121 T4: pace between the golden script's datagrams (seconds). One RX
+# buffer, so datagrams sent too fast can be lost.
+TELIN_PACE_S = float(os.environ.get("CTOS_TEL_PACE_S", "0.15"))
+
+
+def telin_client(port: int, script: str, out: list) -> None:
+    """ADR-121 T4 host side: send each LF-terminated line of the golden
+    datagram script as one UDP datagram to guest 9000, paced."""
+    sent = 0
+    err = ""
+    try:
+        data = open(script, "rb").read()
+        lines = data.split(b"\n")[:-1] if data.endswith(b"\n") else data.split(b"\n")
+        time.sleep(0.2)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for payload in lines:
+            s.sendto(payload, ("127.0.0.1", port))
+            sent += 1
+            time.sleep(TELIN_PACE_S)
+        s.close()
+    except OSError as e:
+        err = f" err={type(e).__name__}"
+    out.append(f"tel-client: sent={sent} pace_ms={int(round(TELIN_PACE_S * 1000))}{err}")
+
+
 def free_port() -> int:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind(("127.0.0.1", 0))
@@ -368,6 +394,10 @@ def main() -> int:
     udpin_thread: threading.Thread | None = None
     udpin3_out: list[str] = []
     udpin3_thread: threading.Thread | None = None
+    telin_out: list = []
+    telin_thread: threading.Thread | None = None
+    # ADR-121 T4: script to send after the guest cue "tel: ready" (unset = off).
+    telin_script = os.environ.get("CTOS_TEL_SCRIPT", "")
     tcpin_thread: threading.Thread | None = None
     cmd = [
         qemu,
@@ -488,6 +518,13 @@ def main() -> int:
                         daemon=True,
                     )
                     udpin3_thread.start()
+                if telin_script and telin_thread is None and TELIN_CUE in buf:
+                    telin_thread = threading.Thread(
+                        target=telin_client,
+                        args=(udpin_open, telin_script, telin_out),
+                        daemon=True,
+                    )
+                    telin_thread.start()
                 if udpin_thread is None and UDPIN_CUE in buf:
                     udpin_thread = threading.Thread(
                         target=udpin_client,
@@ -587,6 +624,15 @@ def main() -> int:
             sys.stdout.buffer.write((line + "\n").encode())
         if not udpin3_out:
             sys.stdout.buffer.write(b"udp-in3-client: not finished\n")
+        sys.stdout.buffer.flush()
+
+    if telin_thread is not None:
+        # Reached only after QEMU was killed at a stop cue (#226) or exited.
+        telin_thread.join(timeout=5)
+        for line in telin_out:
+            sys.stdout.buffer.write((line + "\n").encode())
+        if not telin_out:
+            sys.stdout.buffer.write(b"tel-client: not finished\n")
         sys.stdout.buffer.flush()
 
     if serror_armed and not serror_injected:

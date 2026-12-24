@@ -187,6 +187,12 @@ pub(crate) fn disarm_app_cpu_budget() {
     }
 }
 
+/// ADR-121 T4: lower-EL CPU ticks charged to the last KIND_APP run.
+#[allow(dead_code)]
+pub(crate) fn app_cpu_ticks_used() -> u64 {
+    APP_CPU_TICKS.load(Ordering::SeqCst)
+}
+
 /// ADR-114 R4b: charge one CNTP timer tick to a standing KIND_APP.
 /// Returns true when the app reaches its tick budget and has been cleared.
 pub(crate) fn app_cpu_tick(elr: u64) -> bool {
