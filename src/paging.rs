@@ -3825,6 +3825,21 @@ pub fn task_ttbr0(s: &TaskSpace, asid: u64) -> u64 {
     s.l1 | (asid << 48)
 }
 
+/// ADR-119 (smp2-probe): walk an explicit task TTBR0 root for va.
+/// Returns Some((pa_page, el0_readable, el0_writable)) if mapped as a valid leaf.
+#[cfg(feature = "smp2-probe")]
+pub fn ttbr_el0_translate(ttbr: u64, va: u64) -> Option<(u64, bool, bool)> {
+    let l1 = ttbr & 0x0000_ffff_ffff_f000;
+    if l1 == 0 { return None; }
+    let _g = lock_tables();
+    walk_leaf(l1, va).map(|d| {
+        let pa = d & 0x0000_ffff_ffff_f000;
+        let el0 = d & DESC_AP_EL0 != 0;
+        let ro = d & DESC_AP_RO != 0;
+        (pa, el0, el0 && !ro)
+    })
+}
+
 /// One EL0-reachable leaf found by [`task_space_walk`].
 #[cfg(feature = "smp2-probe")]
 #[derive(Clone, Copy, Default, Debug)]

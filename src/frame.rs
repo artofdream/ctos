@@ -74,6 +74,16 @@ pub fn bump_next() -> u64 {
     ALLOC.lock().as_ref().map(|a| a.next).unwrap_or(0)
 }
 
+/// Net number of currently allocated 4 KiB frames (bump delta minus recycled
+/// free stack). Used by leak checks across multi-frame task lifecycles.
+#[allow(dead_code)]
+pub fn allocated_frames() -> usize {
+    ALLOC.lock().as_ref().map(|a| {
+        let bumped = ((a.next.saturating_sub(a.start)) / FRAME_SIZE) as usize;
+        bumped.saturating_sub(a.free_len)
+    }).unwrap_or(0)
+}
+
 /// Allocate `n` consecutive bump frames. Skips the free stack — recycled
 /// frames may not be adjacent. Used by the M8 heap to take one run.
 pub fn alloc_contiguous(n: usize) -> Option<u64> {

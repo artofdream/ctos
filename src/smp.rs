@@ -90,6 +90,8 @@ struct Block {
     s5_go: AtomicU64,
     s6_go: AtomicU64,
     s7_go: AtomicU64,
+    #[cfg(feature = "workapp-smp2")]
+    workapp_go: AtomicU64,
 }
 
 static mut BLOCK: Block = Block {
@@ -121,6 +123,8 @@ static mut BLOCK: Block = Block {
     s5_go: AtomicU64::new(0),
     s6_go: AtomicU64::new(0),
     s7_go: AtomicU64::new(0),
+    #[cfg(feature = "workapp-smp2")]
+    workapp_go: AtomicU64::new(0),
 };
 
 /// Secondary's own stack (no guard page; ADR-102 limits).
@@ -799,6 +803,15 @@ extern "C" fn cpu1_kernel_main(block: &'static Block) -> ! {
         };
         if mode7 == 1 {
             cpu1_s7();
+        }
+        #[cfg(feature = "workapp-smp2")]
+        {
+            let mode_wa = loop {
+                let v = block.workapp_go.load(Ordering::SeqCst);
+                if v != 0 { break v; }
+                core::hint::spin_loop();
+            };
+            if mode_wa == 1 { cpu1_workapp_smp2(); }
         }
         // ADR-105: prove the nested BRK lands on this core's own fatal stack.
         // Noreturn on core 1; core 0 waits on CPU1_FATAL_SEEN.
@@ -2397,6 +2410,10 @@ pub fn finish_cpu1_fatal() -> bool {
     let _ = b
         .s7_go
         .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
+    #[cfg(feature = "workapp-smp2")]
+    let _ = b
+        .workapp_go
+        .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
     unsafe { asm!("dsb ish", "sev", options(nostack)) };
     let t2 = crate::timer::cntpct();
     while crate::timer::cntpct().wrapping_sub(t2) < freq * 2 {
@@ -2415,4 +2432,456 @@ pub fn finish_cpu1_fatal() -> bool {
         ));
     }
     fatal_ok
+}
+
+// =========================================================================
+// ADR-119 (workapp-smp2): real /workapp ELF from FAT on shared SMP runq.
+// =========================================================================
+
+#[cfg(feature = "workapp-smp2")]
+const WA_NTASKS: usize = 3;
+#[cfg(feature = "workapp-smp2")]
+const WA_PEER_MAGICS: [u64; 2] = [0x1191_cafe_0001_beef, 0x1192_cafe_0002_beef];
+#[cfg(feature = "workapp-smp2")]
+const WA_WORKOUT_GOLDEN_LEN: usize = 447;
+
+#[cfg(feature = "workapp-smp2")]
+enum WaKind {
+    WorkApp {
+        elf: crate::loader::TaskElf,
+        exit_status: u64,
+    },
+    Peer {
+        space: crate::paging::TaskSpace,
+        data: u64,
+        magic: u64,
+        ok: bool,
+    },
+}
+
+#[cfg(feature = "workapp-smp2")]
+struct WaTask {
+    id: usize,
+    slot: crate::asidgen::Slot,
+    frame: crate::exception::El0Frame,
+    kind: WaKind,
+    last_cpu: u8,
+    cpu_slices: [u64; 2],
+    preempts: u64,
+    migrations: u64,
+}
+
+#[cfg(feature = "workapp-smp2")]
+static mut WA_TASKS: [Option<WaTask>; WA_NTASKS] = [None, None, None];
+#[cfg(feature = "workapp-smp2")]
+static WA_CPU1_READY: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "workapp-smp2")]
+static WA_GO: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "workapp-smp2")]
+static WA_DONE_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "workapp-smp2")]
+static WA_CPU1_DONE: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "workapp-smp2")]
+static WA_CPU_PREEMPTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+// ADR-119 staged placement of /workapp, so the app itself runs on both cores
+// by construction rather than by timing:
+//   0: only cpu0 may pick /workapp (its first slice runs on cpu0);
+//   1: /workapp was preempted on cpu0; only cpu1 may pick it (so the next
+//      slice runs on cpu1 and the app migrates);
+//   2: /workapp has run on cpu1; either core may pick it.
+// Without preemption (workapp-smp2-no-preempt) stage 0 never advances and the
+// app stays on cpu0, so the both-cores check fails closed.
+#[cfg(feature = "workapp-smp2")]
+static WA_APP_STAGE: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "workapp-smp2")]
+static WA_APP_ID: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[cfg(feature = "workapp-smp2")]
+fn make_wa_workapp_task(bytes: &[u8]) -> Option<WaTask> {
+    let elf = crate::loader::load_elf_into_task_space(bytes)?;
+    let id = match crate::runq::spawn() {
+        Some(id) => id,
+        None => {
+            crate::loader::free_task_elf(elf);
+            return None;
+        }
+    };
+    let slot = crate::asidgen::alloc();
+    let irq_enabled = !cfg!(feature = "workapp-smp2-no-preempt");
+    let frame = crate::exception::El0Frame::new(elf.entry, elf.stack_top, irq_enabled);
+    Some(WaTask {
+        id,
+        slot,
+        frame,
+        kind: WaKind::WorkApp { elf, exit_status: u64::MAX },
+        last_cpu: 0,
+        cpu_slices: [0; 2],
+        preempts: 0,
+        migrations: 0,
+    })
+}
+
+#[cfg(feature = "workapp-smp2")]
+fn make_wa_peer_task(peer_idx: usize, magic: u64, duration_ticks: u64) -> Option<WaTask> {
+    let space = crate::paging::task_space_new()?;
+    let text = crate::paging::identity_pa(unsafe { core::ptr::addr_of!(S6_TEXT[peer_idx]) as u64 });
+    let data = crate::paging::identity_pa(unsafe { core::ptr::addr_of!(S6_DATA[peer_idx]) as u64 });
+    let stack = crate::paging::identity_pa(unsafe { core::ptr::addr_of!(S6_STACK[peer_idx]) as u64 });
+    fill_s6_text(text);
+    unsafe {
+        core::ptr::write_bytes(crate::paging::frame_cpu_va(data) as *mut u8, 0, 4096);
+        core::ptr::write_bytes(crate::paging::frame_cpu_va(stack) as *mut u8, 0, 4096);
+    }
+    let leaf = if cfg!(feature = "xo-leak-probe") { crate::paging::TaskLeaf::Rx } else { crate::paging::TaskLeaf::Xo };
+    if !crate::paging::task_space_map(&space, 0, text, leaf)
+        || !crate::paging::task_space_map(&space, 1, data, crate::paging::TaskLeaf::Rw)
+        || !crate::paging::task_space_map(&space, 2, stack, crate::paging::TaskLeaf::Rw)
+    {
+        crate::paging::task_space_free(&space);
+        return None;
+    }
+    let id = match crate::runq::spawn() {
+        Some(id) => id,
+        None => {
+            crate::paging::task_space_free(&space);
+            return None;
+        }
+    };
+    let slot = crate::asidgen::alloc();
+    let irq_enabled = !cfg!(feature = "workapp-smp2-no-preempt");
+    let mut frame = crate::exception::El0Frame::new(
+        crate::paging::TASK_TEXT_VA,
+        crate::paging::TASK_STACK_VA + 4096 - 16,
+        irq_enabled,
+    );
+    frame.x[0] = crate::paging::TASK_DATA_VA;
+    frame.x[1] = magic;
+    frame.x[2] = duration_ticks;
+    frame.x[19] = magic ^ S6_X19_XOR;
+    frame.x[28] = magic.rotate_left(17);
+    Some(WaTask {
+        id,
+        slot,
+        frame,
+        kind: WaKind::Peer { space, data, magic, ok: false },
+        last_cpu: 0,
+        cpu_slices: [0; 2],
+        preempts: 0,
+        migrations: 0,
+    })
+}
+
+#[cfg(feature = "workapp-smp2")]
+fn wa_free_task(t: WaTask) {
+    match t.kind {
+        WaKind::WorkApp { elf, .. } => crate::loader::free_task_elf(elf),
+        WaKind::Peer { space, .. } => crate::paging::task_space_free(&space),
+    }
+}
+
+#[cfg(feature = "workapp-smp2")]
+fn wa_run_slice(t: &mut WaTask) -> S6Slice {
+    let cpu = crate::percpu::id();
+    let cpu_tag = (cpu as u8) + 1;
+    if t.last_cpu != 0 && t.last_cpu != cpu_tag {
+        t.migrations += 1;
+    }
+    t.last_cpu = cpu_tag;
+    t.cpu_slices[cpu.min(1)] += 1;
+
+    let asid = crate::asidgen::switch_to(&mut t.slot);
+    let space = match &t.kind {
+        WaKind::WorkApp { elf, .. } => &elf.space,
+        WaKind::Peer { space, .. } => space,
+    };
+    let ttbr = crate::paging::task_ttbr0(space, asid);
+    crate::el0::install_task(t.frame.elr, t.frame.sp_el0, ttbr);
+    if !crate::el0::is_active() {
+        crate::asidgen::release_cpu();
+        return S6Slice::Exited;
+    }
+    S6_PREEMPTED.store(0, Ordering::SeqCst);
+    S6_PREEMPT_ARMED.store(1, Ordering::SeqCst);
+    unsafe {
+        crate::exception::eret_to_el0_frame_ttbr(&t.frame, ttbr);
+    }
+    S6_PREEMPT_ARMED.store(0, Ordering::SeqCst);
+    let was_preempted = S6_PREEMPTED.swap(0, Ordering::SeqCst) != 0;
+    crate::asidgen::release_cpu();
+    crate::paging::switch_ttbr0_no_tlbi(crate::paging::kernel_ttbr0());
+
+    if was_preempted {
+        t.frame = unsafe { S6_SAVED_FRAME[cpu] };
+        t.preempts += 1;
+        WA_CPU_PREEMPTS[cpu.min(1)].fetch_add(1, Ordering::SeqCst);
+        S6Slice::Preempted
+    } else {
+        let exited = !crate::el0::is_active();
+        match &mut t.kind {
+            WaKind::WorkApp { exit_status, .. } => {
+                *exit_status = if exited { crate::syscall::last_exit_status() } else { u64::MAX };
+            }
+            WaKind::Peer { data, magic, ok, .. } => {
+                let base = crate::paging::frame_cpu_va(*data) as *const u64;
+                let (got_magic, iters, got_x28, corrupt) = unsafe {(
+                    core::ptr::read_volatile(base.add(0)),
+                    core::ptr::read_volatile(base.add(1)),
+                    core::ptr::read_volatile(base.add(2)),
+                    core::ptr::read_volatile(base.add(3)),
+                )};
+                *ok = exited && got_magic == *magic && iters >= 1 && got_x28 == magic.rotate_left(17) && corrupt == 0;
+            }
+        }
+        S6Slice::Exited
+    }
+}
+
+#[cfg(feature = "workapp-smp2")]
+fn wa_worker_loop(freq: u64) {
+    let cpu = crate::percpu::id().min(1);
+    let tasks = unsafe { &mut *core::ptr::addr_of_mut!(WA_TASKS) };
+    let t0 = crate::timer::cntpct();
+    let timeout = freq.saturating_mul(15);
+    while WA_DONE_COUNT.load(Ordering::SeqCst) < WA_NTASKS as u64 {
+        if crate::timer::cntpct().wrapping_sub(t0) > timeout {
+            break;
+        }
+        // Staged placement: hide /workapp from the core that must not run it yet.
+        let stage = WA_APP_STAGE.load(Ordering::SeqCst);
+        let app_id = WA_APP_ID.load(Ordering::SeqCst);
+        let skip = if app_id != u64::MAX && ((stage == 0 && cpu == 1) || (stage == 1 && cpu == 0)) {
+            Some(app_id as usize)
+        } else {
+            None
+        };
+        if let Some(id) = crate::runq::pick_skipping(skip) {
+            let is_app = app_id == id as u64;
+            let outcome = if let Some(t) = tasks
+                .iter_mut()
+                .find(|x| x.as_ref().map(|y| y.id) == Some(id))
+                .and_then(|x| x.as_mut())
+            {
+                wa_run_slice(t)
+            } else {
+                S6Slice::Exited
+            };
+            // Advance the placement stage before the app becomes pickable again.
+            if is_app && matches!(outcome, S6Slice::Preempted) {
+                if stage == 0 && cpu == 0 {
+                    WA_APP_STAGE.store(1, Ordering::SeqCst);
+                } else if stage == 1 && cpu == 1 {
+                    WA_APP_STAGE.store(2, Ordering::SeqCst);
+                }
+            }
+            match outcome {
+                S6Slice::Preempted => {
+                    crate::runq::put(id, false);
+                }
+                S6Slice::Exited => {
+                    crate::runq::put(id, true);
+                    WA_DONE_COUNT.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(feature = "workapp-smp2")]
+fn cpu1_workapp_smp2() {
+    let freq = cntfrq().max(1);
+    crate::timer::init_with_div(500);
+    WA_CPU1_READY.store(1, Ordering::SeqCst);
+    let t0 = crate::timer::cntpct();
+    while WA_GO.load(Ordering::SeqCst) == 0 {
+        if crate::timer::cntpct().wrapping_sub(t0) > freq * 4 {
+            crate::timer::stop();
+            WA_CPU1_DONE.store(1, Ordering::SeqCst);
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    wa_worker_loop(freq);
+    crate::timer::stop();
+    WA_CPU1_DONE.store(1, Ordering::SeqCst);
+}
+
+#[cfg(feature = "workapp-smp2")]
+pub fn observe_workapp_smp2() -> bool {
+    let freq = cntfrq().max(1);
+    crate::runq::reset();
+    WA_CPU1_READY.store(0, Ordering::SeqCst);
+    WA_GO.store(0, Ordering::SeqCst);
+    WA_DONE_COUNT.store(0, Ordering::SeqCst);
+    WA_CPU1_DONE.store(0, Ordering::SeqCst);
+    WA_CPU_PREEMPTS[0].store(0, Ordering::SeqCst);
+    WA_CPU_PREEMPTS[1].store(0, Ordering::SeqCst);
+    WA_APP_STAGE.store(0, Ordering::SeqCst);
+    WA_APP_ID.store(u64::MAX, Ordering::SeqCst);
+
+    if !crate::fat::mounted() {
+        line(format_args!("smp: workapp missed (fat not mounted)"));
+        return false;
+    }
+    let Some(bytes) = crate::workapp::read_slot() else {
+        line(format_args!("smp: workapp missed (read_slot)"));
+        return false;
+    };
+    let elf_len = bytes.len();
+
+    // Snapshot physical frame usage before allocating task spaces and ELF frames.
+    let frames_before = crate::frame::allocated_frames();
+
+    // ~2 ms CNTP ticks on both cores (also enables EL0PCTEN for /workapp).
+    crate::timer::init_with_div(500);
+    let iv = crate::timer::interval_ticks().max(1000);
+    let peer_dur = iv.saturating_mul(4).saturating_add(iv / 2);
+
+    let tasks = unsafe { &mut *core::ptr::addr_of_mut!(WA_TASKS) };
+    tasks[0] = make_wa_workapp_task(&bytes);
+    if let Some(t) = tasks[0].as_ref() {
+        WA_APP_ID.store(t.id as u64, Ordering::SeqCst);
+    }
+    drop(bytes);
+    if tasks[0].is_none() {
+        crate::timer::stop();
+        line(format_args!("smp: workapp missed (load elf)"));
+        return false;
+    }
+    for p in 0..2usize {
+        tasks[1 + p] = make_wa_peer_task(p, WA_PEER_MAGICS[p], peer_dur);
+        if tasks[1 + p].is_none() {
+            crate::timer::stop();
+            for slot in tasks.iter_mut() {
+                if let Some(t) = slot.take() { wa_free_task(t); }
+            }
+            line(format_args!("smp: workapp missed (alloc peer {p})"));
+            return false;
+        }
+    }
+
+    line(format_args!("smp: workapp go cpu0+cpu1 elf={elf_len} tasks={WA_NTASKS}"));
+    let b = unsafe { &*core::ptr::addr_of!(BLOCK) };
+    b.workapp_go.store(1, Ordering::SeqCst);
+    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+
+    let t0 = crate::timer::cntpct();
+    while WA_CPU1_READY.load(Ordering::SeqCst) == 0 {
+        if crate::timer::cntpct().wrapping_sub(t0) > freq * 4 {
+            crate::timer::stop();
+            for slot in tasks.iter_mut() {
+                if let Some(t) = slot.take() { wa_free_task(t); }
+            }
+            line(format_args!("smp: workapp missed (cpu1 not ready)"));
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+
+    let ticks0_before = crate::timer::cpu_tick_count(0);
+    let ticks1_before = crate::timer::cpu_tick_count(1);
+    WA_GO.store(1, Ordering::SeqCst);
+    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+
+    wa_worker_loop(freq);
+    crate::timer::stop();
+
+    let t1 = crate::timer::cntpct();
+    while WA_CPU1_DONE.load(Ordering::SeqCst) == 0 {
+        if crate::timer::cntpct().wrapping_sub(t1) > freq * 4 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    let dt0 = crate::timer::cpu_tick_count(0).saturating_sub(ticks0_before);
+    let dt1 = crate::timer::cpu_tick_count(1).saturating_sub(ticks1_before);
+    let p0 = WA_CPU_PREEMPTS[0].load(Ordering::SeqCst);
+    let p1 = WA_CPU_PREEMPTS[1].load(Ordering::SeqCst);
+    let viol = crate::runq::violations();
+
+    let mut wa_c0 = 0u64;
+    let mut wa_c1 = 0u64;
+    let mut wa_preempts = 0u64;
+    let mut wa_migrations = 0u64;
+    let mut wa_exit = u64::MAX;
+    let mut peer_c0 = 0u64;
+    let mut peer_c1 = 0u64;
+    let mut peer_done = 0u64;
+    let mut peer_migrations = 0u64;
+
+    for slot in tasks.iter_mut() {
+        if let Some(t) = slot.take() {
+            match &t.kind {
+                WaKind::WorkApp { exit_status, .. } => {
+                    wa_c0 = t.cpu_slices[0];
+                    wa_c1 = t.cpu_slices[1];
+                    wa_preempts = t.preempts;
+                    wa_migrations = t.migrations;
+                    wa_exit = *exit_status;
+                }
+                WaKind::Peer { ok, .. } => {
+                    peer_c0 += t.cpu_slices[0];
+                    peer_c1 += t.cpu_slices[1];
+                    peer_migrations += t.migrations;
+                    if *ok { peer_done += 1; }
+                }
+            }
+            wa_free_task(t);
+        }
+    }
+
+    let frames_after = crate::frame::allocated_frames();
+    let frame_leaks = frames_after.saturating_sub(frames_before);
+    let (hm0, hm1) = crate::vfs::handle_masks();
+    let handle_leaks = (hm0.count_ones() + hm1.count_ones()) as u64;
+    let workout_bytes = crate::fat::read_file("/workout", 1024).map(|v| v.len()).unwrap_or(0);
+    let tmp_gone = !crate::fat::has_name("/worktmp");
+    let tot_migrations = wa_migrations + peer_migrations;
+
+    line(format_args!(
+        "smp: workapp run cpu0={wa_c0} cpu1={wa_c1} preempts={wa_preempts} migrations={wa_migrations} exit={wa_exit} peer_cpu0={peer_c0} peer_cpu1={peer_c1} peer_done={peer_done}/2"
+    ));
+    line(format_args!(
+        "smp: workapp check preempt0={p0} preempt1={p1} migrations={tot_migrations} workout={workout_bytes} tmp={} frame_leaks={frame_leaks} handle_leaks={handle_leaks} viol={viol}",
+        if tmp_gone { "gone" } else { "left" }
+    ));
+
+    let ok = wa_exit == 0
+        && (wa_c0 + wa_c1) >= 1
+        && peer_done == 2
+        && (wa_c0 + peer_c0) >= 1
+        && (wa_c1 + peer_c1) >= 1
+        && p0 >= 1
+        && p1 >= 1
+        && tot_migrations >= 1
+        // ADR-119: /workapp itself must have run on both cores and migrated.
+        && wa_c0 >= 1
+        && wa_c1 >= 1
+        && wa_migrations >= 1
+        && workout_bytes == WA_WORKOUT_GOLDEN_LEN
+        && tmp_gone
+        && frame_leaks == 0
+        && handle_leaks == 0
+        && viol == 0;
+
+    if ok && !cfg!(feature = "workapp-smp2-no-preempt") {
+        line(format_args!(
+            "smp: ok cpu0+cpu1 workapp runq=shared io_lock=spin preempt=irq workout=447 leaks=0 viol=0"
+        ));
+        true
+    } else if p0 == 0 && p1 == 0 {
+        line(format_args!(
+            "smp: workapp missed no-preempt preempt0={p0} preempt1={p1} ticks0={dt0} ticks1={dt1}"
+        ));
+        false
+    } else {
+        line(format_args!(
+            "smp: workapp missed app_cpu0={wa_c0} app_cpu1={wa_c1} app_migrations={wa_migrations} stage={}",
+            WA_APP_STAGE.load(Ordering::SeqCst)
+        ));
+        false
+    }
 }
