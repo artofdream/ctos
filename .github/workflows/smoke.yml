@@ -86,7 +86,7 @@ jobs:
     # SGI/IPI reschedule wakeups out of WFI. Plus the -smp 1 negative and the
     # S2–S7 leak / reserve-drop / no-preempt / no-ipi negatives. NOT a required
     # check: ADR-091 rev 4 stays one core until a written sponsor accept.
-    name: QEMU -smp 2 bring-up (opt-in, ADR-100..105 + ADR-116..117; not required)
+    name: QEMU -smp 2 bring-up (opt-in, ADR-100..105 + ADR-116..117 + ADR-119; not required)
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:

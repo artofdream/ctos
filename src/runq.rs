@@ -73,6 +73,36 @@ pub fn pick() -> Option<usize> {
     None
 }
 
+/// ADR-119 (`workapp-smp2`): like [`pick`], but never takes the task whose id
+/// is `skip`. The scan still starts at `next` and advances `next` past the
+/// task it takes, so round-robin order among the other tasks is unchanged.
+/// A skipped task stays runnable and unowned, so the other core can take it.
+#[cfg(feature = "workapp-smp2")]
+pub fn pick_skipping(skip: Option<usize>) -> Option<usize> {
+    let cpu = crate::percpu::id();
+    let mut s = STATE.lock();
+    if s.n == 0 {
+        return None;
+    }
+    for k in 0..MAX_TASKS {
+        let i = (s.next + k) % MAX_TASKS;
+        if skip == Some(i) {
+            continue;
+        }
+        let e = &mut s.entries[i];
+        if e.state == 1 && e.owner == 0 {
+            e.owner = (cpu as u8) + 1;
+            s.next = (i + 1) % MAX_TASKS;
+            drop(s);
+            if let Some(b) = crate::percpu::this() {
+                b.current.store((i as u64) + 1, Ordering::SeqCst);
+            }
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Return a task this core owns. `done` finishes it; otherwise it becomes
 /// runnable again. Owner mismatch increments [`violations`].
 pub fn put(id: usize, done: bool) {

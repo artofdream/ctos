@@ -217,13 +217,17 @@ extern "C" fn kernel_main_high() -> ! {
                 let s5_ok = smp::observe_s5();
                 let s6_ok = s5_ok && smp::observe_s6();
                 let s7_ok = s6_ok && smp::observe_s7();
+                #[cfg(feature = "workapp-smp2")]
+                let wa_ok = s7_ok && smp::observe_workapp_smp2();
+                #[cfg(not(feature = "workapp-smp2"))]
+                let wa_ok = s7_ok;
                 let fatal_ok = smp::finish_cpu1_fatal();
                 #[cfg(feature = "psci-exit")]
                 {
-                    smp_all_ok = s7_ok && fatal_ok;
+                    smp_all_ok = wa_ok && fatal_ok;
                 }
                 #[cfg(not(feature = "psci-exit"))]
-                let _ = (s7_ok, fatal_ok);
+                let _ = (wa_ok, fatal_ok);
             }
         }
         uart::UART.lock().write_string("smp: done\n");

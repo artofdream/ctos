@@ -160,8 +160,10 @@
 - [ADR-116: SMP slice S6 — IRQ-driven preemption across cores and per-core timer ticks (Accepted 2026-12-22; no claim change)](03-adr/ADR-116-smp-s6-irq-preempt.md)
 - [ADR-117: SMP slice S7 — cross-core GICv2 SGI / IPI reschedule wakeups (Accepted 2026-12-23; no claim change)](03-adr/ADR-117-smp-s7-gicv2-sgi-ipi-reschedule.md)
 - [ADR-118: Opt-in PSCI SYSTEM_OFF exit (psci-exit) and Raspberry Pi 5 KVM evidence (Accepted 2026-12-23; no claim change)](03-adr/ADR-118-psci-system-off-exit-and-pi5-kvm-evidence.md)
+- [ADR-119: Record app (/workapp) under the two-core scheduler (Proposed 2026-12-24; no claim change)](03-adr/ADR-119-workapp-smp2.md)
 - [ADR-120: FAT16 orphan-cluster reclaim at mount (Proposed 2026-12-24; no claim change)](03-adr/ADR-120-fat16-orphan-cluster-reclaim-at-mount.md)
 - [ADR-121: Second target app scope, one small telemetry collector (Proposed 2026-12-24; docs only, no claim change)](03-adr/ADR-121-telemetry-collector-scope.md)
+  - [ADR-121 T1 spec: telemetry datagram grammar, golden script, golden /telout (no measurement)](03-adr/ADR-121-t1-telemetry-spec.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap

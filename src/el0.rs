@@ -118,6 +118,12 @@ pub fn is_app() -> bool {
     is_active() && KIND.load(Ordering::SeqCst) == KIND_APP
 }
 
+/// Active per-CPU user TTBR0 (0 when no standing user context is installed).
+#[allow(dead_code)]
+pub(crate) fn active_ttbr0() -> u64 {
+    USER_TTBR.load(Ordering::SeqCst)
+}
+
 /// Drop the standing flag and saved user PC/SP/TTBR0. Handler + teardown.
 pub(crate) fn clear_active() {
     ACTIVE.store(false, Ordering::SeqCst);

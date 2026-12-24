@@ -145,6 +145,21 @@ pub fn init() {
     write_ctl(1);
 }
 
+/// ADR-119 (workapp-smp2): program CNTP with an explicit frequency divisor
+/// (e.g. div = 500 for ~2 ms ticks) and enable its PPI + EL0PCTEN.
+#[cfg(feature = "workapp-smp2")]
+pub fn init_with_div(div: u64) {
+    enable_el0_cntpct();
+    let freq = cntfrq();
+    let d = div.max(1);
+    let iv = if freq == 0 { INTERVAL_MIN } else { freq.saturating_div(d).max(INTERVAL_MIN) };
+    INTERVAL.store(iv, Ordering::Relaxed);
+    gic::enable_ppi(PPI);
+    write_ctl(0);
+    write_tval(iv);
+    write_ctl(1);
+}
+
 pub fn stop() {
     write_ctl(0);
 }
