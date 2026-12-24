@@ -24,6 +24,7 @@
 - Ends on `end` (prints `tel: ok …`) or after 3 receive timeouts in a row, the idle deadline (prints `tel: idle …`).
 - Writes `/telout` with the `/workapp` safe write sequence (ADR-114 R2d): remove stale `/teltmp`, write `/teltmp`, `fs_sync`, `fs_rename` to `/telout`.
 - Stored samples go to the FAT16 scratch file `/telstg` as 16-byte records, because 999 samples do not fit the 3 mapped pages. `/telstg` is not in the T1 path list; it is removed at the start and at the end of a run, and `--check-telout` fails if it is left.
+- **Known limit:** the app rescans `/telstg` for every new sample and for every `seq` from 1 to 999 when it writes the output, so CPU ticks grow with the number of stored samples. Single boots with valid samples only, at 50 ms pacing (TCG, on-prem amd64 host): 30 samples finished with `cpu_ticks=82`; 100 and 250 samples were stopped by the kernel at the 200-tick R4b cap (`el0: app-limit kind=cpu`), with no `/telout` claimed and no frame, handle or binding left. The T1 maximum of 999 samples is therefore **not** met by T4. It needs a cheaper store in a later slice, not a higher cap.
 
 ## Oversized datagram over the wire
 
