@@ -511,7 +511,8 @@ fn udpin_accepts_port_9000_and_drops_other_ports() {
 fn udpin_max_payload_and_empty_payload() {
     let big = [0x5au8; PAYLOAD_MAX];
     let (f, n) = sample_udp(LISTEN_PORT, &big);
-    assert_eq!(n, NET_FRAME_MAX);
+    // A 214 B payload is a 256 B frame (14 + 20 + 8 + 214), whatever the RX buffer size.
+    assert_eq!(n, 14 + 20 + 8 + PAYLOAD_MAX);
     match classify(&f, n) {
         Verdict::Accept(d) => assert_eq!(d.len, PAYLOAD_MAX),
         other => panic!("214 B payload must be accepted, got {:?}", other),
