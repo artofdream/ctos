@@ -2837,7 +2837,368 @@ if python3 "$ROOT/scripts/mkfat16.py" --check-fat "$pc_dir/bad-cycle.img" >/dev/
     echo "qemu-smoke: ADR-114 R3.4 --check-fat failed to catch cluster cycle corruption" >&2
     exit 1
 fi
+cp -f "$pc_log2" "${TMPDIR:-/tmp}/ctos-adr120-r4c-reboot-$$.log"
 rm -rf "$pc_dir"
 echo "qemu-smoke: ADR-114 R4c / R3.4 host-side mid-write power-cut recovery ok (SIGKILL after fs_write#1 512B partial /worktmp, old /workout intact, FAT16 consistent, reboot recovered golden /workout, mirror+cycle negatives caught)"
+
+
+# ADR-120: FAT16 orphan-cluster reclaim at mount.
+or_r4c_log="${TMPDIR:-/tmp}/ctos-adr120-r4c-reboot-$$.log"
+# 1. default boot marker on a clean image: freed=0.
+# 2. host-made image with 4 known orphan clusters (a 2-cluster chain and two
+#    single clusters), plus the same with one orphan recorded in only one FAT
+#    copy (interrupted allocation / interrupted free). Boot, stop at
+#    `fat: mount`, and check on the host: marker counts, --check-fat ok,
+#    exact free-cluster count, every file byte-identical, nothing outside the
+#    two FATs changed, and a second boot writes nothing.
+# 3. the R4c mid-write SIGKILL image leaves 0 orphans; its reboot reports 0.
+# 4. host-side SIGKILL right after /worktmp's dirent is marked deleted and
+#    before its chain is freed (fat-unlink-cut-cue) leaves orphan clusters;
+#    the reboot reclaims them and still reaches the golden /workout.
+# 5. negatives: cross-linked and looping images are refused and unchanged;
+#    the negative build that also frees a reached cluster is caught.
+echo "qemu-smoke: ADR-120 FAT16 orphan-cluster reclaim at mount"
+if ! grep -E -q '^fat: orphan-reclaim ok orphans=0 freed=0 mirror_fixed=0 ticks=[0-9]+[[:space:]]*$' "$log"; then
+    echo "qemu-smoke: ADR-120 default boot missing 'fat: orphan-reclaim ok orphans=0 freed=0 mirror_fixed=0 ticks=<n>'" >&2
+    exit 1
+fi
+or_dir=$(mktemp -d)
+or_apps="--app $app --app2 $app2 --app3 $app3 --app4 $app4 --app5 $app5 --app6 $app6 --app7 $app7 --app8 $app8 --app9 $app9"
+or_fail() {
+    rm -rf "$or_dir"
+    echo "qemu-smoke: ADR-120 $1" >&2
+    exit 1
+}
+# Host helper: free clusters in FAT1, and compare files + non-FAT bytes.
+cat >"$or_dir/orcheck.py" <<'PY'
+import sys
+def ent(img, c, copy=0):
+    off = 512 + copy * 32 * 512 + c * 2
+    return int.from_bytes(img[off:off + 2], "little")
+def free_count(img):
+    return sum(1 for c in range(2, 8192 - 97 + 2) if ent(img, c) == 0)
+def files(img):
+    first = 97
+    res = {}
+    def chain(c):
+        out = []
+        while True:
+            out.append(c)
+            n = ent(img, c)
+            if n >= 0xFFF8 or n < 2 or len(out) > 8192:
+                return out
+            c = n
+    def walk(buf, prefix):
+        for i in range(0, len(buf), 32):
+            e = buf[i:i + 32]
+            if e[0] == 0:
+                break
+            if e[0] == 0xE5:
+                continue
+            a = e[11]
+            if a == 0x0F or a & 0x08:
+                continue
+            nm = e[:11]
+            if nm in (b".          ", b"..         "):
+                continue
+            cl = int.from_bytes(e[26:28], "little")
+            sz = int.from_bytes(e[28:32], "little")
+            name = prefix + nm.decode("ascii", "replace").strip()
+            if a & 0x10:
+                if cl < 2:
+                    continue
+                sub = b"".join(img[(first + c - 2) * 512:(first + c - 1) * 512] for c in chain(cl))
+                res[name + "/"] = b"dir"
+                walk(sub, name + "/")
+            else:
+                res[name] = b"".join(img[(first + c - 2) * 512:(first + c - 1) * 512] for c in chain(cl))[:sz] if sz and cl >= 2 else b""
+    walk(img[65 * 512:65 * 512 + 32 * 512], "/")
+    return res
+cmd = sys.argv[1]
+if cmd == "free":
+    print(free_count(open(sys.argv[2], "rb").read()))
+elif cmd == "compare":
+    a = open(sys.argv[2], "rb").read()
+    b = open(sys.argv[3], "rb").read()
+    fa, fb = files(a), files(b)
+    if fa != fb:
+        bad = sorted(k for k in set(fa) | set(fb) if fa.get(k) != fb.get(k))
+        raise SystemExit(f"adr120: files differ: {bad}")
+    fat_lo, fat_hi = 512, 512 + 64 * 512
+    outside = [i for i in range(len(a)) if a[i] != b[i] and not (fat_lo <= i < fat_hi)]
+    if outside:
+        raise SystemExit(f"adr120: {len(outside)} byte(s) changed outside the FATs, first at {outside[0]}")
+    print(f"adr120: compare ok files={len(fa)} outside_fat_changes=0")
+PY
+python3 "$ROOT/scripts/mkfat16.py" $or_apps --workin "$workin" "$or_dir/base.img" >/dev/null
+or_base_free=$(python3 "$or_dir/orcheck.py" free "$or_dir/base.img")
+# known orphans: 300->301 EOC, 310 EOC, 311 EOC
+or_plant() {
+    python3 -c '
+import sys
+src, dst, mode = sys.argv[1:4]
+img = bytearray(open(src, "rb").read())
+def put(c, v, copies=(0, 1)):
+    for cp in copies:
+        off = 512 + cp * 32 * 512 + c * 2
+        img[off:off + 2] = v.to_bytes(2, "little")
+put(300, 301); put(301, 0xFFFF); put(310, 0xFFFF); put(311, 0xFFFF)
+if mode == "fat1only":
+    put(311, 0, (1,))
+elif mode == "fat2only":
+    put(311, 0, (0,))
+open(dst, "wb").write(img)
+' "$1" "$2" "$3"
+}
+for or_mode in both fat1only fat2only; do
+    or_plant "$or_dir/base.img" "$or_dir/orph-$or_mode.img" "$or_mode"
+    if python3 "$ROOT/scripts/mkfat16.py" --check-fat "$or_dir/orph-$or_mode.img" >/dev/null 2>&1; then
+        or_fail "planted orphan image ($or_mode) passed --check-fat before boot"
+    fi
+    set +e
+    CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/orph-$or_mode.img" CTOS_QEMU_STOP_AT="fat: mount" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+        python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$or_dir/orph-$or_mode.log" 2>&1
+    set -e
+    if ! grep -E -q '^fat: orphan-reclaim ok orphans=4 freed=4 mirror_fixed=0 ticks=[0-9]+[[:space:]]*$' "$or_dir/orph-$or_mode.log"; then
+        grep -a 'orphan-reclaim' "$or_dir/orph-$or_mode.log" >&2 || true
+        or_fail "orphan image ($or_mode) did not report 'orphans=4 freed=4 mirror_fixed=0'"
+    fi
+    if ! python3 "$ROOT/scripts/mkfat16.py" --check-fat "$or_dir/orph-$or_mode.img"; then
+        or_fail "orphan image ($or_mode) fails --check-fat after reclaim"
+    fi
+    or_free=$(python3 "$or_dir/orcheck.py" free "$or_dir/orph-$or_mode.img")
+    if [ "$or_free" -ne "$or_base_free" ]; then
+        or_fail "orphan image ($or_mode) free clusters $or_free != base $or_base_free after reclaim"
+    fi
+    if ! python3 "$or_dir/orcheck.py" compare "$or_dir/base.img" "$or_dir/orph-$or_mode.img"; then
+        or_fail "orphan image ($or_mode) files or non-FAT bytes differ from the base after reclaim"
+    fi
+    # second boot on the reclaimed image: nothing to do, nothing written
+    cp -f "$or_dir/orph-$or_mode.img" "$or_dir/orph-$or_mode.before2"
+    set +e
+    CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/orph-$or_mode.img" CTOS_QEMU_STOP_AT="fat: mount" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+        python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$or_dir/orph-$or_mode.2.log" 2>&1
+    set -e
+    if ! grep -E -q '^fat: orphan-reclaim ok orphans=0 freed=0 mirror_fixed=0 ticks=[0-9]+[[:space:]]*$' "$or_dir/orph-$or_mode.2.log"; then
+        or_fail "second boot on reclaimed image ($or_mode) did not report freed=0"
+    fi
+    if ! cmp -s "$or_dir/orph-$or_mode.before2" "$or_dir/orph-$or_mode.img"; then
+        or_fail "second boot on reclaimed image ($or_mode) wrote to the disk"
+    fi
+done
+# R4c mid-write SIGKILL (between fs_write calls): the cut image has no
+# orphan, so its reboot must report freed=0.
+if ! grep -E -q '^fat: orphan-reclaim ok orphans=0 freed=0 mirror_fixed=0 ticks=[0-9]+[[:space:]]*$' "$or_r4c_log"; then
+    grep -a 'orphan-reclaim' "$or_r4c_log" >&2 || true
+    or_fail "R4c reboot after the mid-write SIGKILL did not report orphan-reclaim freed=0"
+fi
+echo "qemu-smoke: ADR-120 R4c mid-write SIGKILL leaves 0 orphans; reboot reports freed=0"
+
+# Host-side SIGKILL right after /worktmp's dirent is marked deleted and
+# before its chain is freed.
+cargo build --features fat-unlink-cut-cue --target-dir target/fat-unlink-cut-cue
+python3 - "$ROOT" "$workin" "$or_dir/workin2" "$or_dir/workout2" <<'PY'
+import importlib.util, pathlib, sys
+root, src_in, dst_in, dst_out = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("adr114_golden", pathlib.Path(root) / "scripts" / "adr114-golden.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+w1 = pathlib.Path(src_in).read_bytes()
+w2 = w1 + b"\n" + w1
+pathlib.Path(dst_in).write_bytes(w2)
+pathlib.Path(dst_out).write_bytes(mod.process(w2))
+PY
+python3 "$ROOT/scripts/mkfat16.py" $or_apps --workin "$or_dir/workin2" --stale-work "$or_dir/ucut.img" >/dev/null
+or_u_free0=$(python3 "$or_dir/orcheck.py" free "$or_dir/ucut.img")
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/ucut.img" CTOS_QEMU_STOP_AT="fatcut: unlink-dirent-deleted /worktmp" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" target/fat-unlink-cut-cue/aarch64-ctos/debug/ctos >"$or_dir/ucut.log" 2>&1
+or_u_ec=$?
+set -e
+if [ "$or_u_ec" -ne 124 ]; then
+    or_fail "unlink cut expected exit 124 (SIGKILL), got $or_u_ec"
+fi
+if ! grep -E -q '^fatcut: unlink-dirent-deleted /worktmp[[:space:]]*$' "$or_dir/ucut.log"; then
+    or_fail "unlink cut missing 'fatcut: unlink-dirent-deleted /worktmp'"
+fi
+or_u_cut=$(python3 "$ROOT/scripts/mkfat16.py" --check-fat "$or_dir/ucut.img" 2>&1 || true)
+case "$or_u_cut" in
+    *" orphan cluster(s)"*) ;;
+    *) echo "$or_u_cut" >&2; or_fail "unlink cut image did not show orphan clusters" ;;
+esac
+or_u_orphans=$(printf '%s\n' "$or_u_cut" | sed -n 's/^mkfat16: check-fat \([0-9][0-9]*\) orphan cluster(s).*/\1/p')
+or_u_freecut=$(python3 "$or_dir/orcheck.py" free "$or_dir/ucut.img")
+cp -f "$or_dir/ucut.img" "$or_dir/ucut-cut.img"
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/ucut.img" CTOS_QEMU_STOP_AT="workapp: ok" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$or_dir/ureboot.log" 2>&1
+set -e
+if ! grep -E -q "^fat: orphan-reclaim ok orphans=$or_u_orphans freed=$or_u_orphans mirror_fixed=0 ticks=[0-9]+[[:space:]]*$" "$or_dir/ureboot.log"; then
+    grep -a 'orphan-reclaim' "$or_dir/ureboot.log" >&2 || true
+    or_fail "reboot after the unlink cut did not report orphans=$or_u_orphans freed=$or_u_orphans"
+fi
+if ! grep -E -q '^work: ok records=67 rejected=43 ticks=[1-9][0-9]*[[:space:]]*$' "$or_dir/ureboot.log"; then
+    or_fail "reboot after the unlink cut did not reach the golden work: ok"
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-fat "$or_dir/ucut.img"; then
+    or_fail "image after the unlink-cut reboot fails --check-fat"
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-workout "$or_dir/workout2" "$or_dir/ucut.img"; then
+    or_fail "image after the unlink-cut reboot: /workout != golden or /worktmp left"
+fi
+# stop right after the reclaim, before the app runs, and compare with the cut image
+cp -f "$or_dir/ucut-cut.img" "$or_dir/ureclaim.img"
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/ureclaim.img" CTOS_QEMU_STOP_AT="fat: mount" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$or_dir/ureclaim.log" 2>&1
+set -e
+if ! grep -E -q "^fat: orphan-reclaim ok orphans=$or_u_orphans freed=$or_u_orphans mirror_fixed=0 ticks=[0-9]+[[:space:]]*$" "$or_dir/ureclaim.log"; then
+    or_fail "reclaim-only boot on the unlink cut image did not report freed=$or_u_orphans"
+fi
+or_u_freerec=$(python3 "$or_dir/orcheck.py" free "$or_dir/ureclaim.img")
+if [ "$or_u_freerec" -ne $((or_u_freecut + or_u_orphans)) ]; then
+    or_fail "free clusters after reclaim $or_u_freerec != $or_u_freecut + $or_u_orphans"
+fi
+if ! python3 "$or_dir/orcheck.py" compare "$or_dir/ucut-cut.img" "$or_dir/ureclaim.img"; then
+    or_fail "unlink cut image: files or non-FAT bytes changed by the reclaim"
+fi
+echo "qemu-smoke: ADR-120 unlink-cut SIGKILL left $or_u_orphans orphan cluster(s) (free $or_u_freecut); reboot reclaimed them (free $or_u_freerec), files byte-identical, golden /workout recovered"
+
+echo "qemu-smoke: ADR-120 host-made orphan images reclaimed (both copies, FAT1-only, FAT2-only: orphans=4 freed=4, free count $or_base_free restored, files byte-identical, second boot freed=0 and wrote nothing)"
+
+# Cross-linked and looping images: refused, nothing written.
+python3 -c '
+import sys
+src, dst, mode = sys.argv[1:4]
+img = bytearray(open(src, "rb").read())
+def put(c, v):
+    for cp in (0, 1):
+        off = 512 + cp * 32 * 512 + c * 2
+        img[off:off + 2] = v.to_bytes(2, "little")
+root = 65 * 512
+hello = None
+for i in range(512):
+    if img[root + i * 32:root + i * 32 + 8] == b"HELLO   ":
+        hello = root + i * 32
+        break
+assert hello is not None
+put(400, 0xFFFF)  # an orphan that must stay because the volume is inconsistent
+if mode == "cross":
+    img[hello + 26:hello + 28] = (2).to_bytes(2, "little")  # HELLO starts on PROBE cluster 2
+else:
+    put(2, 2)  # PROBE cluster 2 points to itself
+open(dst, "wb").write(img)
+' "$or_dir/base.img" "$or_dir/cross.img" cross
+python3 -c '
+import sys
+src, dst, mode = sys.argv[1:4]
+img = bytearray(open(src, "rb").read())
+def put(c, v):
+    for cp in (0, 1):
+        off = 512 + cp * 32 * 512 + c * 2
+        img[off:off + 2] = v.to_bytes(2, "little")
+put(400, 0xFFFF)
+put(2, 2)
+open(dst, "wb").write(img)
+' "$or_dir/base.img" "$or_dir/loop.img" loop
+for or_bad in cross loop; do
+    cp -f "$or_dir/$or_bad.img" "$or_dir/$or_bad.before"
+    set +e
+    CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/$or_bad.img" CTOS_QEMU_STOP_AT="fat: mount" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+        python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$or_dir/$or_bad.log" 2>&1
+    set -e
+    or_want=crosslink
+    [ "$or_bad" = loop ] && or_want=loop
+    if ! grep -E -q "^fat: orphan-reclaim refused reason=$or_want freed=0[[:space:]]*$" "$or_dir/$or_bad.log"; then
+        grep -a 'orphan-reclaim' "$or_dir/$or_bad.log" >&2 || true
+        or_fail "$or_bad image was not refused with reason=$or_want freed=0"
+    fi
+    if ! cmp -s "$or_dir/$or_bad.before" "$or_dir/$or_bad.img"; then
+        or_fail "$or_bad image was modified although the reclaim refused"
+    fi
+done
+echo "qemu-smoke: ADR-120 cross-linked and looping images refused (freed=0, disk unchanged)"
+
+# Negative build: also frees the first reached cluster; --check-fat must catch it.
+cargo build --features orphan-reclaim-neg-free-reachable --target-dir target/orphan-neg
+cp -f "$or_dir/base.img" "$or_dir/neg.img"
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/neg.img" CTOS_QEMU_STOP_AT="fat: mount" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" target/orphan-neg/aarch64-ctos/debug/ctos >"$or_dir/neg.log" 2>&1
+set -e
+if python3 "$ROOT/scripts/mkfat16.py" --check-fat "$or_dir/neg.img" >/dev/null 2>&1; then
+    or_fail "negative build (frees a reached cluster) was not caught by --check-fat"
+fi
+if cmp -s "$or_dir/base.img" "$or_dir/neg.img"; then
+    or_fail "negative build did not change the image"
+fi
+echo "qemu-smoke: ADR-120 negative build caught (reached cluster freed, --check-fat fails)"
+
+# 6. interrupt the repair itself: host SIGKILL right after the first FAT
+#    sector pair the reclaim wrote (orphan-reclaim-cut-cue) on an image with
+#    8 planted orphans spread over several FAT sectors. The cut image must
+#    still hold some orphans; the next boot finishes the repair and the
+#    image must be byte-identical to an uninterrupted repair of the same
+#    planted image, with every file byte-identical to the base.
+cargo build --features orphan-reclaim-cut-cue --target-dir target/orphan-reclaim-cut-cue
+python3 -c '
+import sys
+src, dst = sys.argv[1:3]
+img = bytearray(open(src, "rb").read())
+def put(c, v):
+    for cp in (0, 1):
+        off = 512 + cp * 32 * 512 + c * 2
+        img[off:off + 2] = v.to_bytes(2, "little")
+put(300, 301); put(301, 0xFFFF); put(310, 0xFFFF); put(311, 0xFFFF)
+for c in (1000, 3000, 5000, 7000):
+    put(c, 0xFFFF)
+open(dst, "wb").write(img)
+' "$or_dir/base.img" "$or_dir/rp-planted.img"
+cp -f "$or_dir/rp-planted.img" "$or_dir/rp-full.img"
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/rp-full.img" CTOS_QEMU_STOP_AT="fat: mount" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$or_dir/rp-full.log" 2>&1
+set -e
+if ! grep -E -q '^fat: orphan-reclaim ok orphans=8 freed=8 mirror_fixed=0 ticks=[0-9]+[[:space:]]*$' "$or_dir/rp-full.log"; then
+    or_fail "uninterrupted repair of the 8-orphan image did not report orphans=8 freed=8"
+fi
+cp -f "$or_dir/rp-planted.img" "$or_dir/rp-cut.img"
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/rp-cut.img" CTOS_QEMU_STOP_AT="fatcut: reclaim-first-sector-written" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" target/orphan-reclaim-cut-cue/aarch64-ctos/debug/ctos >"$or_dir/rp-cut.log" 2>&1
+or_rp_ec=$?
+set -e
+if [ "$or_rp_ec" -ne 124 ]; then
+    or_fail "repair cut expected exit 124 (SIGKILL), got $or_rp_ec"
+fi
+if ! grep -E -q '^fatcut: reclaim-first-sector-written[[:space:]]*$' "$or_dir/rp-cut.log"; then
+    or_fail "repair cut missing 'fatcut: reclaim-first-sector-written'"
+fi
+or_rp_cut=$(python3 "$ROOT/scripts/mkfat16.py" --check-fat "$or_dir/rp-cut.img" 2>&1 || true)
+or_rp_left=$(printf '%s\n' "$or_rp_cut" | sed -n 's/^mkfat16: check-fat \([0-9][0-9]*\) orphan cluster(s).*/\1/p')
+if [ -z "$or_rp_left" ] || [ "$or_rp_left" -eq 0 ] || [ "$or_rp_left" -ge 8 ]; then
+    echo "$or_rp_cut" >&2
+    or_fail "repair cut image should keep some but not all of the 8 orphans"
+fi
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$or_dir/rp-cut.img" CTOS_QEMU_STOP_AT="fat: mount" CTOS_QEMU_TIMEOUT="$INV_LEAK_TIMEOUT_SECS" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$or_dir/rp-rerun.log" 2>&1
+set -e
+if ! grep -E -q "^fat: orphan-reclaim ok orphans=$or_rp_left freed=$or_rp_left mirror_fixed=0 ticks=[0-9]+[[:space:]]*$" "$or_dir/rp-rerun.log"; then
+    grep -a 'orphan-reclaim' "$or_dir/rp-rerun.log" >&2 || true
+    or_fail "boot after the interrupted repair did not report orphans=$or_rp_left freed=$or_rp_left"
+fi
+if ! cmp -s "$or_dir/rp-full.img" "$or_dir/rp-cut.img"; then
+    or_fail "image after the interrupted repair + rerun differs from the uninterrupted repair"
+fi
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-fat "$or_dir/rp-cut.img" >/dev/null; then
+    or_fail "image after the interrupted repair + rerun fails --check-fat"
+fi
+if ! python3 "$or_dir/orcheck.py" compare "$or_dir/base.img" "$or_dir/rp-cut.img" >/dev/null; then
+    or_fail "image after the interrupted repair + rerun: files or non-FAT bytes differ from the base"
+fi
+echo "qemu-smoke: ADR-120 interrupted repair: SIGKILL after the first FAT sector written left $or_rp_left of 8 orphans; next boot freed them; image byte-identical to the uninterrupted repair"
+rm -rf "$or_dir"
+rm -f "$or_r4c_log"
 
 echo "qemu-smoke: ok"

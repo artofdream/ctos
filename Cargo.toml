@@ -121,3 +121,16 @@ xo-leak-probe = []
 # `pan: lost live-syscall …` / `pan: lost after-el0 …` and withhold
 # `pan: ok held …`. Smoke builds it with the other EL0 negatives in one kernel.
 pan-keep-leak-probe = []
+# ADR-120 negative build: the mount-time orphan reclaim also frees the first
+# cluster that a file or directory reaches. The host check must catch it.
+orphan-reclaim-neg-free-reachable = []
+# ADR-120 test only: host-side power-cut cue. When /worktmp is unlinked,
+# stop after its dirent is marked deleted and before its cluster chain is
+# freed, print `fatcut: unlink-dirent-deleted /worktmp` and spin until the
+# host kills QEMU. Default build unchanged.
+fat-unlink-cut-cue = []
+# ADR-120 test only: host-side power-cut cue. Stop the mount-time orphan
+# reclaim right after the first FAT sector pair it wrote, print
+# 'fatcut: reclaim-first-sector-written' and spin until the host kills QEMU.
+# Default build unchanged.
+orphan-reclaim-cut-cue = []

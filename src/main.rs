@@ -16,6 +16,7 @@ mod wvserror;
 mod exception;
 mod fat;
 mod fat32;
+mod fatorphan;
 mod fsdemo;
 mod fatdemo;
 mod yldemo;
