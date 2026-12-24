@@ -1149,6 +1149,15 @@ impl Fat16 {
             .mark_dirent_deleted_checked(&name)
             .map_err(|()| FsError::BadHandle)?;
         let (cluster, _size) = deleted.ok_or(FsError::Missing)?;
+        // ADR-120 test cue: stop right after the dirent was marked deleted
+        // and before its chain is freed (host SIGKILLs QEMU here).
+        #[cfg(feature = "fat-unlink-cut-cue")]
+        if name == *b"WORKTMP    " {
+            crate::uart::write_str_raw("fatcut: unlink-dirent-deleted /worktmp\n");
+            loop {
+                core::hint::spin_loop();
+            }
+        }
         for h in self.handles.iter_mut() {
             if h.used && h.name == name {
                 *h = FatHandle::empty();
@@ -1470,8 +1479,21 @@ pub fn init() {
     let Some(mounted) = mount_from_boot(&boot) else {
         return;
     };
+    let geo = crate::fatorphan::Geo {
+        reserved: mounted.reserved as u32,
+        fats: mounted.fats as u32,
+        fat_sz: mounted.fat_sz as u32,
+        spc: mounted.spc as u32,
+        root_sec: mounted.root_sec,
+        root_secs: (mounted.root_ents as u32 * 32 + mounted.bps as u32 - 1) / mounted.bps as u32,
+        first_data: mounted.first_data,
+        total_sec: mounted.total_sec,
+    };
     *fat = mounted;
     MOUNT_OK.store(true, Ordering::SeqCst);
+    // ADR-120: free FAT16 clusters that no file or directory reaches.
+    drop(fat);
+    crate::fatorphan::reclaim_at_mount(geo);
 }
 
 pub fn mounted() -> bool {
@@ -2584,3 +2606,22 @@ fn fat16_dir_path_grammar() {
     assert!(path_to_83("/fdir/nest").is_none());
 }
 
+
+/// ADR-120 (tests only): geometry of the mounted FAT16 volume.
+#[cfg(test)]
+pub fn test_geo() -> Option<crate::fatorphan::Geo> {
+    let fat = FAT.lock();
+    if !fat.mounted {
+        return None;
+    }
+    Some(crate::fatorphan::Geo {
+        reserved: fat.reserved as u32,
+        fats: fat.fats as u32,
+        fat_sz: fat.fat_sz as u32,
+        spc: fat.spc as u32,
+        root_sec: fat.root_sec,
+        root_secs: (fat.root_ents as u32 * 32 + fat.bps as u32 - 1) / fat.bps as u32,
+        first_data: fat.first_data,
+        total_sec: fat.total_sec,
+    })
+}
