@@ -101,3 +101,15 @@ ctos_fs_rename:
 ctos_fs_sync:
     svc #31
     ret
+
+    .global ctos_net_udp_bind
+    .type ctos_net_udp_bind, %function
+ctos_net_udp_bind:
+    svc #32
+    ret
+
+    .global ctos_net_udp_recv
+    .type ctos_net_udp_recv, %function
+ctos_net_udp_recv:
+    svc #33
+    ret

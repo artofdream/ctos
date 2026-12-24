@@ -52,6 +52,10 @@ pub const SYS_FS_UNLINK: u64 = 29;
 pub const SYS_FS_RENAME: u64 = 30;
 /// Flush one open FAT file to the virtio disk (ADR-114 R2d). See `FS_SYNC_*`.
 pub const SYS_FS_SYNC: u64 = 31;
+/// ADR-121 T3: bind the one inbound UDP port 9000 (receive-only).
+pub const SYS_NET_UDP_BIND: u64 = 32;
+/// ADR-121 T3: receive one UDP payload from the bound port.
+pub const SYS_NET_UDP_RECV: u64 = 33;
 
 /// `fs_mkdir` success.
 pub const FS_MKDIR_OK: u64 = 0;
@@ -106,6 +110,7 @@ const _: () = assert!(SYS_FS_MKDIR == 27);
 const _: () = assert!(SYS_NET_TCP_ECHO == 28);
 const _: () = assert!(SYS_FS_UNLINK == 29);
 const _: () = assert!(SYS_FS_RENAME == 30 && SYS_FS_SYNC == 31);
+const _: () = assert!(SYS_NET_UDP_BIND == 32 && SYS_NET_UDP_RECV == 33);
 const _: () = assert!(SYS_EXIT != SVC_PROBE_RETURN);
 const _: () = assert!(SYS_EXIT != SVC_PROBE_STANDING);
 const _: () = assert!(SYS_EXIT != SVC_PROBE_RESTORE);
@@ -127,6 +132,8 @@ extern "C" {
     pub fn ctos_fs_unlink(ptr: *const u8, len: usize) -> u64;
     pub fn ctos_fs_rename(old: *const u8, old_len: usize, new: *const u8, new_len: usize) -> u64;
     pub fn ctos_fs_sync(fd: u64) -> u64;
+    pub fn ctos_net_udp_bind(port: u64) -> u64;
+    pub fn ctos_net_udp_recv(h: u64, buf: *mut u8, len: usize, timeout_ms: u64) -> u64;
 }
 
 /// End the EL0 trip. Does not return to the caller.
@@ -237,4 +244,48 @@ pub fn fs_rename(old: &[u8], new: &[u8]) -> u64 {
 #[inline]
 pub fn fs_sync(fd: u64) -> u64 {
     unsafe { ctos_fs_sync(fd) }
+}
+
+/// ADR-121 T3: `net_udp_bind` refused: port is not 9000.
+pub const UDP_BIND_BAD_PORT: u64 = u64::MAX;
+/// ADR-121 T3: `net_udp_bind` refused: this app run already has a binding.
+pub const UDP_BIND_ALREADY: u64 = u64::MAX - 1;
+/// ADR-121 T3: `net_udp_recv` refused: handle is not this run's binding.
+pub const UDP_RECV_BAD_HANDLE: u64 = u64::MAX - 2;
+/// ADR-121 T3: `net_udp_recv` refused: `buf`/`len` is not writable EL0 memory.
+pub const UDP_RECV_BAD_PTR: u64 = u64::MAX - 3;
+/// ADR-121 T3: `net_udp_recv` refused: `len` is 0 or above 214.
+pub const UDP_RECV_BAD_LEN: u64 = u64::MAX - 4;
+/// ADR-121 T3: `net_udp_recv` refused: `timeout_ms` is above 1,000.
+pub const UDP_RECV_BAD_TIMEOUT: u64 = u64::MAX - 5;
+/// ADR-121 T3: the datagram's payload is longer than `len`; dropped, not copied.
+pub const UDP_RECV_TOO_LONG: u64 = u64::MAX - 6;
+/// ADR-121 T3: an empty datagram (0-byte payload) arrived; 0 means timeout.
+pub const UDP_RECV_EMPTY: u64 = u64::MAX - 7;
+/// ADR-121 T3: largest `len` for `net_udp_recv`.
+pub const UDP_RECV_LEN_MAX: usize = 214;
+/// ADR-121 T3: largest `timeout_ms` for `net_udp_recv`.
+pub const UDP_RECV_TIMEOUT_MAX_MS: u64 = 1000;
+
+/// `SYS_NET_UDP_BIND`. Returns a handle `>= 1`, or `UDP_BIND_BAD_PORT` /
+/// `UDP_BIND_ALREADY`. Only port 9000, one binding per app run. Receive-only.
+#[inline]
+pub fn net_udp_bind(port: u64) -> u64 {
+    unsafe { ctos_net_udp_bind(port) }
+}
+
+/// `SYS_NET_UDP_RECV`. Returns payload bytes copied (`>= 1`), `0` on timeout,
+/// or a `UDP_RECV_*` error. Copies only the payload, never headers.
+#[inline]
+pub fn net_udp_recv(h: u64, buf: &mut [u8], len: usize, timeout_ms: u64) -> u64 {
+    unsafe { ctos_net_udp_recv(h, buf.as_mut_ptr(), len, timeout_ms) }
+}
+
+/// Raw `SYS_NET_UDP_RECV` for negative tests with a chosen pointer.
+///
+/// # Safety
+/// The kernel validates the range; the caller may pass an invalid pointer.
+#[inline]
+pub unsafe fn net_udp_recv_raw(h: u64, ptr: u64, len: usize, timeout_ms: u64) -> u64 {
+    ctos_net_udp_recv(h, ptr as *mut u8, len, timeout_ms)
 }

@@ -1101,6 +1101,50 @@ for m in "net: udp-in-listen port=9000 closed=9001" \
     fi
 done
 echo "qemu-smoke: inbound UDP (ADR-121 T2) guest + host counts exact; port 9001 negative dropped and counted"
+# ADR-121 T3: receive-only EL0 calls net_udp_bind (SVC 32) and net_udp_recv
+# (SVC 33), proved by the embedded libctos sample. Fail closed: every line is
+# matched exactly, the negatives must carry their named errors, and the
+# binding must be free after exit and after crash.
+if tr -d "\r" < "$log" | grep -q "libctos: udp-in-fail\|udpin-el0: probe missed"; then
+    echo "qemu-smoke: EL0 UDP receive failed: $(tr -d '\r' < "$log" | grep -m1 'libctos: udp-in-fail\|udpin-el0: probe missed') (ADR-121 T3)" >&2
+    exit 1
+fi
+for m in "libctos: udp-in-bind other=-1 h=1 again=-2" \
+         "libctos: udp-in-neg handle=-3 handle0=-3" \
+         "libctos: udp-in-neg2 ptr=-4 len0=-5 len215=-5 timeout1001=-6" \
+         "libctos: udp-in-timeout ret=0" \
+         "libctos: udp-in-ready" \
+         "libctos: udp-in-rx n1=19 n2=26 long=-7 empty=-8 max=214 tail=0" \
+         "libctos: udp-in-p1 seq=1 id=1 value=11" \
+         "libctos: udp-in-p2 seq=2 id=00000002 value=-7" \
+         "libctos: udp-in-ok h=1 bytes=259" \
+         "udpin-el0: run1 ok=true ms=" \
+         "udpin-el0: crash-run returned-ok=false fault=true ms=" \
+         "udpin-el0: crash-run2 fault=true ms=" \
+         "udpin-el0: ok" \
+         "udp-in3-client: sent-open=5 sent-closed=1"; do
+    case "$m" in
+        *"ms=") if ! tr -d "\r" < "$log" | grep -q "^$m[0-9]*\( \|$\)"; then
+            echo "qemu-smoke: missing '$m' (ADR-121 T3 EL0 UDP receive, qemu exit $qemu_ec)" >&2
+            exit 1
+        fi ;;
+        *) if ! tr -d "\r" < "$log" | grep -qx "$m"; then
+            echo "qemu-smoke: missing exact '$m' (ADR-121 T3 EL0 UDP receive, qemu exit $qemu_ec)" >&2
+            exit 1
+        fi ;;
+    esac
+done
+for m in " binding-free-after-exit=true$" " binding-free-after-crash=true$"; do
+    if ! tr -d "\r" < "$log" | grep -q "$m"; then
+        echo "qemu-smoke: missing '$m' (ADR-121 T3 binding release, qemu exit $qemu_ec)" >&2
+        exit 1
+    fi
+done
+if [ "$(tr -d "\r" < "$log" | grep -c -x "libctos: udp-in-crash bind=1")" != 2 ]; then
+    echo "qemu-smoke: crash variant did not bind port 9000 twice (ADR-121 T3)" >&2
+    exit 1
+fi
+echo "qemu-smoke: EL0 UDP receive (ADR-121 T3) sample lines exact; negatives refused; binding freed after exit and crash"
 if grep -q "fat: probe missed" "$log"; then
     echo "qemu-smoke: fat probe missed (FAT16 VFS /probe read did not run)" >&2
     exit 1

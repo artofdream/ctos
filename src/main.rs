@@ -33,6 +33,7 @@ mod worksoak;
 mod fat64k;
 mod tcpin;
 mod udpin;
+mod udpinapp;
 mod frame;
 mod gic;
 mod guard;
@@ -381,6 +382,11 @@ extern "C" fn kernel_main_high() -> ! {
         #[cfg(not(feature = "psci-exit"))]
         if !udpin::observe_probe() {
             uart::write_str_raw("net: udp-in probe missed\n");
+        }
+        // ADR-121 T3: EL0 net_udp_bind / net_udp_recv sample (embedded libctos app).
+        #[cfg(not(feature = "psci-exit"))]
+        if !udpinapp::observe_probe() {
+            uart::write_str_raw("udpin-el0: probe missed\n");
         }
         // Serial proof for qemu-smoke (Track A / A7 / ADR-028 + ADR-050 +
         // ADR-056): FAT16 `/probe` read + write/restore + create `/fwr` +

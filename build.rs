@@ -38,6 +38,8 @@ fn main() {
     let mkdir_dir = manifest_dir.join("user/mkdir-libctos");
     let tcp_dir = manifest_dir.join("user/tcp-libctos");
     let work_dir = manifest_dir.join("user/work-libctos");
+    let udpin_dir = manifest_dir.join("user/udpin-libctos");
+    let udpin_crash_dir = manifest_dir.join("user/udpin-crash-libctos");
     let libctos_dir = manifest_dir.join("libctos");
 
     println!("cargo:rerun-if-changed={}", hello_dir.display());
@@ -49,6 +51,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", mkdir_dir.display());
     println!("cargo:rerun-if-changed={}", tcp_dir.display());
     println!("cargo:rerun-if-changed={}", work_dir.display());
+    println!("cargo:rerun-if-changed={}", udpin_dir.display());
+    println!("cargo:rerun-if-changed={}", udpin_crash_dir.display());
     println!("cargo:rerun-if-changed={}", libctos_dir.display());
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -303,6 +307,31 @@ fn main() {
     )
     .unwrap();
     println!("cargo:rustc-env=CTOS_WORK_LIBCTOS_ELF_LEN={}", work_elf.len());
+
+    // ADR-121 T3: EL0 UDP receive sample and its crash variant, embedded in
+    // the kernel (no FAT slot).
+    for (dir, name, meta) in [
+        (&udpin_dir, "udpin-libctos", "udpin_libctos_meta.rs"),
+        (&udpin_crash_dir, "udpin-crash-libctos", "udpin_crash_libctos_meta.rs"),
+    ] {
+        let elf = build_user_rust(&manifest_dir, dir, &out_dir, name)
+            .unwrap_or_else(|e| panic!("libctos {name} payload: {e}"));
+        let (va, _) = elf64_pt_load(&elf).unwrap_or_else(|e| panic!("{name} ELF: {e}"));
+        if va != EL0_PAGE {
+            panic!("{name} load VA {va:#x} != EL0_PAGE {EL0_PAGE:#x}");
+        }
+        if elf.is_empty() || elf.len() > 64 * 1024 {
+            panic!("{name} ELF {} bytes empty or > 64 KiB", elf.len());
+        }
+        fs::write(out_dir.join(format!("{name}.elf")), &elf).unwrap();
+        let prefix = if name == "udpin-libctos" { "UDPIN" } else { "UDPIN_CRASH" };
+        fs::write(
+            out_dir.join(meta),
+            format!("pub const {prefix}_ELF_LEN: usize = {};
+", elf.len()),
+        )
+        .unwrap();
+    }
 }
 
 fn build_user_rust(

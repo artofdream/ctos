@@ -281,6 +281,136 @@ pub fn observe_probe() -> bool {
     true
 }
 
+
+// ---------------------------------------------------------------------------
+// ADR-121 T3: receive-only EL0 path. Reuses classify() and tally() above.
+
+/// Drop counters shared by the EL0 receive path (T3).
+static EL0_COUNTS: spin::Mutex<Counts> = spin::Mutex::new(Counts {
+    accepted: 0,
+    port: 0,
+    len: 0,
+    csum: 0,
+    frag: 0,
+    other: 0,
+    bytes: 0,
+});
+
+/// Binding of the current app run: 0 = none, otherwise the handle.
+static BOUND: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Handle returned by a successful bind (one binding, so always 1).
+pub const BIND_HANDLE: u64 = 1;
+
+pub const UDP_BIND_BAD_PORT: u64 = u64::MAX;
+pub const UDP_BIND_ALREADY: u64 = u64::MAX - 1;
+pub const UDP_RECV_BAD_HANDLE: u64 = u64::MAX - 2;
+pub const UDP_RECV_BAD_PTR: u64 = u64::MAX - 3;
+pub const UDP_RECV_BAD_LEN: u64 = u64::MAX - 4;
+pub const UDP_RECV_BAD_TIMEOUT: u64 = u64::MAX - 5;
+pub const UDP_RECV_TOO_LONG: u64 = u64::MAX - 6;
+pub const UDP_RECV_EMPTY: u64 = u64::MAX - 7;
+pub const RECV_TIMEOUT_MAX_MS: u64 = 1000;
+
+/// Close the binding. Called at the start of every app run and from
+/// kill_app, so exit, kill and crash all release it.
+pub fn release_binding() {
+    BOUND.store(0, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// net_udp_bind(port).
+pub fn el0_bind(port: u64) -> u64 {
+    use core::sync::atomic::Ordering::SeqCst;
+    if port != LISTEN_PORT as u64 {
+        return UDP_BIND_BAD_PORT;
+    }
+    if BOUND.load(SeqCst) != 0 {
+        return UDP_BIND_ALREADY;
+    }
+    BOUND.store(BIND_HANDLE, SeqCst);
+    // Post the RX buffer now, so datagrams that arrive before the first
+    // recv are kept.
+    virtio::net_raw_rx_arm();
+    BIND_HANDLE
+}
+
+fn cntfrq() -> u64 {
+    let f: u64;
+    unsafe {
+        core::arch::asm!("mrs {f}, cntfrq_el0", f = out(reg) f);
+    }
+    if f == 0 {
+        62_500_000
+    } else {
+        f
+    }
+}
+
+/// Result of one receive attempt.
+pub enum Rx {
+    /// Payload length copied to the caller.
+    Data(usize),
+    Timeout,
+    TooLong,
+    Empty,
+}
+
+/// Wait up to timeout_ms for one accepted datagram on port 9000 and copy
+/// its payload into out[..len]. Uses the T2 classifier.
+pub fn el0_recv(len: usize, timeout_ms: u64, out: &mut [u8; PAYLOAD_MAX]) -> Rx {
+    let mac = virtio::guest_mac();
+    let freq = cntfrq();
+    let start = crate::timer::cntpct();
+    let span = freq.saturating_mul(timeout_ms) / 1000;
+    let deadline = start.saturating_add(span);
+    let mut frame = [0u8; NET_FRAME_MAX];
+    let mut reply = [0u8; NET_FRAME_MAX];
+    loop {
+        let now = crate::timer::cntpct();
+        if now >= deadline {
+            return Rx::Timeout;
+        }
+        let left_ms = ((deadline - now).saturating_mul(1000) / freq).max(1);
+        let Some(n) = virtio::net_raw_rx(&mut frame, left_ms.min(50)) else {
+            continue;
+        };
+        let n = n.min(NET_FRAME_MAX);
+        virtio::net_raw_rx_arm();
+        if let Some(m) = mac {
+            let a = arp_reply(&frame, n, &m, &mut reply);
+            if a != 0 {
+                let _ = virtio::net_raw_tx(&reply[..a]);
+                continue;
+            }
+        }
+        let mut c = EL0_COUNTS.lock();
+        let v = classify(&frame, n);
+        let d = tally(v, &mut c);
+        drop(c);
+        let Some(d) = d else {
+            continue;
+        };
+        if d.len == 0 {
+            return Rx::Empty;
+        }
+        if d.len > len {
+            return Rx::TooLong;
+        }
+        out[..d.len].copy_from_slice(&frame[d.off..d.off + d.len]);
+        return Rx::Data(d.len);
+    }
+}
+
+/// EL0 receive counters snapshot (accepted, drop-port).
+pub fn el0_counts() -> Counts {
+    *EL0_COUNTS.lock()
+}
+
+/// Check the handle for recv.
+pub fn el0_handle_ok(h: u64) -> bool {
+    let b = BOUND.load(core::sync::atomic::Ordering::SeqCst);
+    b != 0 && h == b
+}
+
 #[cfg(test)]
 pub fn sample_udp(dport: u16, payload: &[u8]) -> ([u8; NET_FRAME_MAX], usize) {
     let mut f = [0u8; NET_FRAME_MAX];
