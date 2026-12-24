@@ -1082,6 +1082,25 @@ if ! grep -q "^hostfwd-client: neg=reset pos=ok rx=19 eof=yes" "$log"; then
     exit 1
 fi
 echo "qemu-smoke: inbound TCP (ADR-109) guest + host strings present; closed-port negative reset"
+# ADR-121 T2: inbound UDP on guest port 9000 only, over QEMU user-net
+# hostfwd=udp: on host loopback. The host sends 4 datagrams to 9000 (the last
+# is "end") and 2 to the second forwarded port 9001. Fail closed: the guest
+# counts must match exactly, the negative (9001) must be dropped and counted,
+# and the host must report what it sent.
+if grep -q "net: udp-in-fail\|net: udp-in probe missed" "$log"; then
+    echo "qemu-smoke: inbound UDP failed: $(grep -m1 'net: udp-in-fail\|net: udp-in probe missed' "$log") (ADR-121 T2)" >&2
+    exit 1
+fi
+for m in "net: udp-in-listen port=9000 closed=9001" \
+         "net: udp-in-counts accepted=4 bytes=57 drop-port=2 drop-len=0 drop-csum=0 drop-frag=0 drop-other=0 end=yes" \
+         "net: udp-in-ok port=9000 accepted=4 drop-port=2" \
+         "udp-in-client: sent-open=4 sent-closed=2"; do
+    if ! tr -d "\r" < "$log" | grep -qx "$m"; then
+        echo "qemu-smoke: missing exact '$m' (ADR-121 T2 inbound UDP, qemu exit $qemu_ec)" >&2
+        exit 1
+    fi
+done
+echo "qemu-smoke: inbound UDP (ADR-121 T2) guest + host counts exact; port 9001 negative dropped and counted"
 if grep -q "fat: probe missed" "$log"; then
     echo "qemu-smoke: fat probe missed (FAT16 VFS /probe read did not run)" >&2
     exit 1

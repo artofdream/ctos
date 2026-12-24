@@ -31,6 +31,7 @@ mod worksoak;
 #[cfg(test)]
 mod fat64k;
 mod tcpin;
+mod udpin;
 mod frame;
 mod gic;
 mod guard;
@@ -369,6 +370,16 @@ extern "C" fn kernel_main_high() -> ! {
         // Not a sockets API.
         if !tcpin::observe_probe() {
             uart::write_str_raw("net: tcp-in probe missed\n");
+        }
+        // Serial proof for qemu-smoke (ADR-121 T2): inbound UDP on guest port
+        // 9000 only, through QEMU hostfwd=udp: on host loopback. Datagrams
+        // to the second forwarded port 9001 are dropped and counted.
+        // Kernel path only; no EL0 receive call. Not "has networking".
+        // Not in the opt-in `psci-exit` build (ADR-118): its runner has no UDP
+        // hostfwd, and the ADR-109 probe already waits out its 15 s there.
+        #[cfg(not(feature = "psci-exit"))]
+        if !udpin::observe_probe() {
+            uart::write_str_raw("net: udp-in probe missed\n");
         }
         // Serial proof for qemu-smoke (Track A / A7 / ADR-028 + ADR-050 +
         // ADR-056): FAT16 `/probe` read + write/restore + create `/fwr` +
