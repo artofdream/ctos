@@ -159,7 +159,7 @@
 - [ADR-115: raise FAT16 file size cap to 64 KiB (Accepted 2026-12-19)](03-adr/ADR-115-file-cap-64kib.md)
 - [ADR-116: SMP slice S6 — IRQ-driven preemption across cores and per-core timer ticks (Accepted 2026-12-22; no claim change)](03-adr/ADR-116-smp-s6-irq-preempt.md)
 - [ADR-117: SMP slice S7 — cross-core GICv2 SGI / IPI reschedule wakeups (Accepted 2026-12-23; no claim change)](03-adr/ADR-117-smp-s7-gicv2-sgi-ipi-reschedule.md)
-- [ADR-118: Opt-in PSCI SYSTEM_OFF exit (psci-exit) and Raspberry Pi 5 KVM evidence (Proposed 2026-12-23; no claim change)](03-adr/ADR-118-psci-system-off-exit-and-pi5-kvm-evidence.md)
+- [ADR-118: Opt-in PSCI SYSTEM_OFF exit (psci-exit) and Raspberry Pi 5 KVM evidence (Accepted 2026-12-23; no claim change)](03-adr/ADR-118-psci-system-off-exit-and-pi5-kvm-evidence.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap
