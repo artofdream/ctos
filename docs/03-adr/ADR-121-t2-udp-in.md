@@ -61,3 +61,5 @@ Expected: `accepted=4` (including `end`), `bytes=57`, `drop-port=2`, all other d
 - QEMU `virt` user-net (SLIRP) with `hostfwd=udp:` on host loopback only; not real hardware, not a real network.
 - Frames that SLIRP does not forward (bad checksums, fragments, oversized datagrams) are exercised by `cargo test` on crafted frames, not over the wire.
 - No change to ADR-091 rev 4, ADR-106, ADR-114 or the Track N non-goals. A **virtual SError** keeps the existing fail-closed path.
+
+- **T4 note (2026-12-24, CET):** since ADR-121 T4, the `NET_FRAME` RX buffer is 260 B, not 256 B, so the 216 B oversized datagram of the golden script reaches the classifier and is rejected. Check 1 still uses `NET_FRAME`, and the largest accepted UDP payload is unchanged at 214 B.

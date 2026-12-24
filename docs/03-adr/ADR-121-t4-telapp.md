@@ -32,7 +32,7 @@ The golden script's line 25 is a 216 B payload, a 258 B Ethernet frame. With the
 - `NET_FRAME` grows from 256 B to 260 B, so the descriptor (270 B) holds a 258 B frame. The largest accepted UDP payload stays 214 B: `udpin::PAYLOAD_MAX` is now the constant 214 instead of `NET_FRAME_MAX − 42`.
 - In the EL0 receive path, a well-formed, unfragmented UDP datagram to port 9000 with a payload over 214 B returns `-7` (`UDP_RECV_TOO_LONG`) to the app at once, instead of being dropped silently. Other `drop-len` frames are still skipped. The T2 kernel probe is unchanged.
 
-This changes a shared driver constant that ADR-121 and the T1/T2 pages describe as 256 B. Those pages are not edited here; the sponsor should decide whether they are updated.
+This changes a shared driver constant, also used by the TCP path, that ADR-121 and the T1/T2 pages describe as 256 B. Those pages keep their original text, and each has a dated T4 note at the end saying that `NET_FRAME` is now 260 B and the largest accepted payload stays 214 B.
 
 ## Smoke checks
 

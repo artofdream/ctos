@@ -103,3 +103,5 @@ All slices merged, each probe green on CI, `/telout` byte-exact for the golden s
 - Docs only: this ADR, a SUMMARY line, one ledger row. No code, workflow or check change.
 - The new row starts **Unknown**: the ledger says "Unprobed = **Unknown**", the standing rule starts new rows at **Unknown**, and the ledger does not require **Planned** for unbuilt work.
 - If the sponsor picks another second app, this ADR is superseded, not edited into a claim.
+
+- **T4 note (2026-12-24, CET):** since ADR-121 T4, RX posts one buffer of `NET_FRAME` = 260 B, not 256 B, so the 216 B oversized datagram of the golden script reaches the guest. The largest accepted UDP payload is unchanged at 214 B (the gap table above describes `main` before T4).

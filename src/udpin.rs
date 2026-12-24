@@ -6,7 +6,7 @@
 //! datagrams are dropped and counted (the T2 negative).
 //!
 //! Every untrusted field is bounds-checked against the received length and
-//! the 256 B NET_FRAME limit before it is read: Ethernet type, IPv4 version
+//! the NET_FRAME limit (260 B since ADR-121 T4) before it is read: Ethernet type, IPv4 version
 //! and IHL, IPv4 total length, IPv4 header checksum, fragments, protocol,
 //! destination address, UDP length and UDP checksum (a zero UDP checksum is
 //! accepted, as IPv4 allows). Each drop is counted by reason. Nothing here
@@ -25,7 +25,8 @@ pub const LISTEN_PORT: u16 = 9000;
 /// hostfwd also maps a second port to this guest port; it is refused.
 pub const CLOSED_PORT: u16 = 9001;
 const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
-/// Largest UDP payload that fits NET_FRAME = 256 B (14 + 20 + 8 + 214).
+/// Largest accepted UDP payload: 214 B (14 + 20 + 8 + 214 = 256 B frame).
+/// Pinned to 214 B (ADR-121 T4); NET_FRAME is 260 B so the 216 B oversized datagram reaches the classifier.
 pub const PAYLOAD_MAX: usize = 256 - 14 - 20 - 8;
 const DEADLINE_MS: u64 = 10_000;
 const END: &[u8] = b"end";
