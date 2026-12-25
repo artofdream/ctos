@@ -3571,6 +3571,119 @@ if grep -a -q '^tel: idle ' "$t5_dir/flood-valid.ser"; then
 fi
 echo "qemu-smoke: ADR-121 T5 guest-continues negative control ok (serial cut after the /telapp lines, host lines kept: rejected)"
 echo "qemu-smoke: ADR-121 T5 negatives done in $(( $(date +%s) - t5_start )) s"
+
+# ADR-121 T6: storage and crash negatives for /telapp. Each run starts from
+# the T4 golden image, which holds the previous /telout (248 B).
+# Full disk: a filler file leaves 0, 20 or 60 free clusters; the host then
+# sends 999 valid samples, so the new /telout would be 24,682 B.
+# App crash: a copy of the published /telapp ELF with the instruction right
+# after a write replaced (BRK after the first /telstg append, BRK after the
+# first /teltmp write, or a bad-pointer store after the first /teltmp write).
+# Pass: named failure, previous /telout byte for byte, guest went on.
+# CTOS_TEL_T6_REPEAT=N repeats every T6 run N times (default 1).
+t6_chk="$ROOT/scripts/adr121-t6-check.py"
+t6_fail() {
+    echo "qemu-smoke: ADR-121 T6 $1" >&2
+    rm -rf "$tel_dir"
+    exit 1
+}
+python3 "$ROOT/scripts/mkfat16.py" --check-telout "$tel_golden" "$tel_dir/golden.img" >/dev/null || t6_fail "the T4 golden image has no golden /telout to use as the previous /telout"
+for t6_k in store output output-abort; do
+    python3 "$t6_chk" patch "$t6_k" "$tel_elf" "$tel_dir/t6-$t6_k.elf" >/dev/null || t6_fail "could not patch the /telapp ELF ($t6_k)"
+done
+t6_timeout="${CTOS_TEL_T6_TIMEOUT:-60}"
+t6_boot() {
+    # t6_boot NAME
+    set +e
+    CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$tel_dir/$1.img" CTOS_TEL_SCRIPT="$tel_dir/t6-999.script" CTOS_TEL_PACE_S=0 \
+        CTOS_QEMU_STOP_AT="read,write,same-va" CTOS_QEMU_TIMEOUT="$t6_timeout" \
+        python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$tel_dir/$1.log" 2>&1
+    set -e
+    tr -d '\r' <"$tel_dir/$1.log" >"$tel_dir/$1.ser"
+}
+python3 - "$tel_dir/t6-999.script" <<'PY'
+import sys
+open(sys.argv[1], "wb").write(b"".join(b"seq=%d id=%d value=%d\n" % (i, i, i) for i in range(1, 1000)) + b"end\n")
+PY
+t6_start=$(date +%s)
+t6_reps="${CTOS_TEL_T6_REPEAT:-1}"
+t6_i=1
+while [ "$t6_i" -le "$t6_reps" ]; do
+    for t6_f in 0 20 60; do
+        t6_n="t6-full$t6_f"
+        cp "$tel_dir/golden.img" "$tel_dir/$t6_n.img"
+        python3 "$t6_chk" fill "$tel_dir/$t6_n.img" "$t6_f" >/dev/null || t6_fail "could not fill the image ($t6_f free clusters)"
+        cp "$tel_dir/$t6_n.img" "$tel_dir/$t6_n.prev"
+        t6_boot "$t6_n"
+        if ! t6_out=$(python3 "$t6_chk" full "$tel_dir/$t6_n.ser" "$tel_dir/$t6_n.img" "$tel_dir/$t6_n.prev" 2>&1); then
+            grep -a "^tel\|^el0: app\|^telapp" "$tel_dir/$t6_n.ser" >&2 || true
+            t6_fail "full disk, $t6_f free clusters, repeat $t6_i: $t6_out"
+        fi
+        echo "qemu-smoke: ADR-121 T6 full disk, $t6_f free clusters: ${t6_out#adr121-t6-check: } (repeat $t6_i/$t6_reps)"
+    done
+    for t6_k in store output output-abort; do
+        t6_n="t6-crash-$t6_k"
+        cp "$tel_dir/golden.img" "$tel_dir/$t6_n.img"
+        python3 "$t6_chk" put-telapp "$tel_dir/$t6_n.img" "$tel_dir/t6-$t6_k.elf" >/dev/null || t6_fail "could not put the crash ELF ($t6_k)"
+        cp "$tel_dir/$t6_n.img" "$tel_dir/$t6_n.prev"
+        t6_boot "$t6_n"
+        if ! t6_out=$(python3 "$t6_chk" crash "$tel_dir/$t6_n.ser" "$tel_dir/$t6_n.img" "$tel_dir/$t6_n.prev" 2>&1); then
+            grep -a "^tel\|^el0: app\|^telapp" "$tel_dir/$t6_n.ser" >&2 || true
+            t6_fail "crash $t6_k, repeat $t6_i: $t6_out"
+        fi
+        echo "qemu-smoke: ADR-121 T6 crash $t6_k: ${t6_out#adr121-t6-check: } (repeat $t6_i/$t6_reps)"
+    done
+    t6_i=$((t6_i + 1))
+done
+# Negative controls, on the last repeat:
+# 1. full disk: the 'tel: fail reason=io' line removed must fail.
+grep -a -v '^tel: fail reason=' "$tel_dir/t6-full20.ser" >"$tel_dir/t6-nc1.ser"
+if cmp -s "$tel_dir/t6-full20.ser" "$tel_dir/t6-nc1.ser"; then
+    t6_fail "negative control 1 did not remove the fail line"
+fi
+if python3 "$t6_chk" full "$tel_dir/t6-nc1.ser" "$tel_dir/t6-full20.img" "$tel_dir/t6-full20.prev" >/dev/null 2>&1; then
+    t6_fail "negative control 1 failed: a full-disk run without 'tel: fail' passed"
+fi
+# 2. full disk: previous /telout with one byte changed in the image after the run must fail.
+cp "$tel_dir/t6-full20.img" "$tel_dir/t6-nc2.img"
+python3 - "$tel_dir/t6-nc2.img" <<'PY' || t6_fail "negative control 2 could not change /telout"
+import sys
+p = sys.argv[1]
+d = open(p, "rb").read()
+old = b"seq=2 id=2 value=42\n"
+if d.count(old) != 1:
+    sys.exit(1)
+open(p, "wb").write(d.replace(old, b"seq=2 id=2 value=43\n"))
+PY
+if python3 "$t6_chk" full "$tel_dir/t6-full20.ser" "$tel_dir/t6-nc2.img" "$tel_dir/t6-full20.prev" >/dev/null 2>&1; then
+    t6_fail "negative control 2 failed: a changed previous /telout passed"
+fi
+# 3. crash: the app-fault line removed must fail.
+grep -a -v 'elr=0x80002348' "$tel_dir/t6-crash-output.ser" >"$tel_dir/t6-nc3.ser"
+if cmp -s "$tel_dir/t6-crash-output.ser" "$tel_dir/t6-nc3.ser"; then
+    t6_fail "negative control 3 did not remove the app-fault line"
+fi
+if python3 "$t6_chk" crash "$tel_dir/t6-nc3.ser" "$tel_dir/t6-crash-output.img" "$tel_dir/t6-crash-output.prev" >/dev/null 2>&1; then
+    t6_fail "negative control 3 failed: a crash run without its app-fault line passed"
+fi
+# 4. serial cut right after the /telapp lines, host lines kept, must fail.
+python3 - "$tel_dir" <<'PY' || t6_fail "negative control 4 could not cut the serial logs"
+import sys
+d = sys.argv[1]
+for name in ("t6-full0", "t6-crash-store"):
+    lines = open(f"{d}/{name}.ser", "rb").read().split(b"\n")
+    idx = max(i for i, l in enumerate(lines) if l.startswith(b"telapp: ok") or l.startswith(b"telapp: probe missed"))
+    host = [l for l in lines[idx + 1:] if l.startswith((b"hostfwd-client:", b"udp-in-client:", b"udp-in3-client:", b"tel-client:"))]
+    open(f"{d}/t6-nc4-{name}.ser", "wb").write(b"\n".join(lines[:idx + 1] + host) + b"\n")
+PY
+if python3 "$t6_chk" full "$tel_dir/t6-nc4-t6-full0.ser" "$tel_dir/t6-full0.img" "$tel_dir/t6-full0.prev" >/dev/null 2>&1; then
+    t6_fail "negative control 4 failed: a serial log cut after the /telapp lines passed the full-disk checker"
+fi
+if python3 "$t6_chk" crash "$tel_dir/t6-nc4-t6-crash-store.ser" "$tel_dir/t6-crash-store.img" "$tel_dir/t6-crash-store.prev" >/dev/null 2>&1; then
+    t6_fail "negative control 4 failed: a serial log cut after the /telapp lines passed the crash checker"
+fi
+echo "qemu-smoke: ADR-121 T6 negative controls ok (missing fail line, changed previous /telout, missing app-fault line, serial cut after the /telapp lines: all rejected)"
+echo "qemu-smoke: ADR-121 T6 storage and crash negatives done in $(( $(date +%s) - t6_start )) s"
 rm -rf "$tel_dir"
 
 echo "qemu-smoke: ok"

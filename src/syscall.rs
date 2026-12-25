@@ -585,7 +585,7 @@ pub fn dispatch(ctx: &mut ExceptionContext) -> Option<SvcAction> {
         _ => None,
     };
     let r = dispatch_inner(ctx, nr);
-    #[cfg(feature = "workapp-vserror")]
+    #[cfg(any(feature = "workapp-vserror", feature = "telapp-vserror"))]
     crate::wvserror::after_svc(nr);
     if r.is_some() && nr != SYS_EXIT {
         LAST_SVC_RET.store(ctx.x[0], Ordering::SeqCst);

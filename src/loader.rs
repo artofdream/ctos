@@ -760,7 +760,7 @@ pub(crate) fn run_image_expecting_uart_range(
     let user_sp = stack_va + PAGE;
     el0::install_app(entry, user_sp, paging::user_ttbr0());
     el0::arm_app_cpu_budget(limits.max_cpu_ticks);
-    #[cfg(feature = "workapp-vserror")]
+    #[cfg(any(feature = "workapp-vserror", feature = "telapp-vserror"))]
     crate::wvserror::before_eret();
     syscall::app_run_begin();
     syscall::set_app_handle_limit(limits.max_handles);
@@ -776,7 +776,7 @@ pub(crate) fn run_image_expecting_uart_range(
     if exception::serror_at_el0_return() {
         syscall::kill_app();
     }
-    #[cfg(feature = "workapp-vserror")]
+    #[cfg(any(feature = "workapp-vserror", feature = "telapp-vserror"))]
     crate::wvserror::after_run();
     teardown(&pages, Some((stack_va, stack_pa)));
     if el0::is_active() {

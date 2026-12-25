@@ -138,3 +138,9 @@ jobs:
       # Planted bad states + nostop/parkall/containall policy controls.
       - name: Virtual SError during the record app run (ADR-114 R3c)
         run: ./scripts/workapp-vserror-smoke.sh
+
+      # ADR-121 T6: a virtual SError while the EL0 telemetry collector /telapp
+      # runs, after the /telstg append and after the /teltmp write (containable),
+      # plus one uncontainable park row. Opt-in, not required.
+      - name: Virtual SError during the telemetry collector run (ADR-121 T6)
+        run: ./scripts/telapp-vserror-smoke.sh

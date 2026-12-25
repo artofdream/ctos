@@ -88,6 +88,8 @@ pub fn observe_probe() -> bool {
     let _ = writeln!(w, "telapp: fat bytes={}", bytes.len());
     timer::enable_el0_cntpct();
     // Last line is "tel: ok ..." or "tel: idle ..." with ticks=<n>.
+    #[cfg(feature = "telapp-vserror")]
+    crate::wvserror::arm();
     let ran = loader::run_image_expecting_uart_range(&bytes, 30, 80);
     let cpu = crate::el0::app_cpu_ticks_used();
     let frames_after = crate::frame::allocated_frames();
