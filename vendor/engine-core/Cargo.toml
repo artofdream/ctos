@@ -1,0 +1,9 @@
+[package]
+name = "engine-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Vendored no_std + alloc CPU inference engine core from artofdream/rust-inference-engine@7f0a71e"
+
+[dependencies]

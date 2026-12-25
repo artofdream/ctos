@@ -41,6 +41,7 @@ fn main() {
     let udpin_dir = manifest_dir.join("user/udpin-libctos");
     let udpin_crash_dir = manifest_dir.join("user/udpin-crash-libctos");
     let tel_dir = manifest_dir.join("user/tel-libctos");
+    let infer_dir = manifest_dir.join("user/infer-libctos");
     let libctos_dir = manifest_dir.join("libctos");
 
     println!("cargo:rerun-if-changed={}", hello_dir.display());
@@ -55,6 +56,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", udpin_dir.display());
     println!("cargo:rerun-if-changed={}", udpin_crash_dir.display());
     println!("cargo:rerun-if-changed={}", tel_dir.display());
+    println!("cargo:rerun-if-changed={}", infer_dir.display());
     println!("cargo:rerun-if-changed={}", libctos_dir.display());
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -353,6 +355,32 @@ fn main() {
             "pub const TELAPP_LOAD_VA: u64 = {EL0_PAGE:#x};\n\
              pub const TELAPP_ELF_LEN: usize = {};\n",
             tel_elf.len()
+        ),
+    )
+    .unwrap();
+
+    // Step 4a: EL0 integer digit inference app, published for FAT /inferapp.
+    let infer_elf = build_user_rust(&manifest_dir, &infer_dir, &out_dir, "infer-libctos")
+        .unwrap_or_else(|e| panic!("libctos infer-libctos payload: {e}"));
+    let (infer_va, _) =
+        elf64_pt_load(&infer_elf).unwrap_or_else(|e| panic!("infer-libctos ELF: {e}"));
+    if infer_va != EL0_PAGE {
+        panic!("infer-libctos load VA {infer_va:#x} != EL0_PAGE {EL0_PAGE:#x}");
+    }
+    if infer_elf.is_empty() || infer_elf.len() > 64 * 1024 {
+        panic!(
+            "infer-libctos ELF {} bytes empty or > 64 KiB",
+            infer_elf.len()
+        );
+    }
+    fs::write(out_dir.join("infer-libctos.elf"), &infer_elf).unwrap();
+    fs::write(manifest_dir.join("target/infer-libctos.elf"), &infer_elf).unwrap();
+    fs::write(
+        out_dir.join("infer_libctos_meta.rs"),
+        format!(
+            "pub const INFERAPP_LOAD_VA: u64 = {EL0_PAGE:#x};\n\
+             pub const INFERAPP_ELF_LEN: usize = {};\n",
+            infer_elf.len()
         ),
     )
     .unwrap();

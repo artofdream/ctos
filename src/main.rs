@@ -34,6 +34,7 @@ mod fat64k;
 mod tcpin;
 mod udpin;
 mod udpinapp;
+mod infer;
 mod telapp;
 #[cfg(test)]
 mod telstore_test;
@@ -454,6 +455,10 @@ extern "C" fn kernel_main_high() -> ! {
         // ADR-121 T4: /telapp golden run, only when the FAT image has /telapp.
         if !telapp::observe_probe() {
             uart::write_str_raw("telapp: probe missed\n");
+        }
+        // Step 4a: bare-metal engine-core GGUF Q8_0 probe + EL0 /inferapp slot.
+        if !infer::observe_probe() {
+            uart::write_str_raw("infer: probe missed\n");
         }
         // Serial proof for qemu-smoke (NFR-10 / ADR-013): ASID isolation mile.
         if !asid::observe_probe() {
