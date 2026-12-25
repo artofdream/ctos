@@ -43,6 +43,10 @@ el2-vserror-masked = ["el2-vserror"]
 # setup as el2-vserror. `-nostop` is the local broken-build control: it skips
 # the pending-SError hard stop, so the R3c rows must fail on it.
 workapp-vserror = []
+# ADR-121 T6: ask the EL2 shim for a virtual SError while the EL0
+# telemetry collector /telapp runs (point from FAT /wvseat). Opt-in, test
+# only; same QEMU setup as workapp-vserror. /workapp is not armed.
+telapp-vserror = []
 # ADR-114 R4: opt-in 1,000-run consecutive soak of /workapp in cargo test
 # for on-prem validation (default CI runs 100). Opt-in only; default build unchanged.
 worksoak-1000 = []

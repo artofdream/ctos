@@ -1,6 +1,6 @@
 //! ADR-111 (N2): talk to the EL2 shim (`tools/el2-shim`) for a **virtual
 //! SError** (HCR_EL2.VSE). Opt-in (`el2-vserror`). The shim only changes x0.
-#![cfg(any(feature = "el2-vserror", feature = "workapp-vserror"))]
+#![cfg(any(feature = "el2-vserror", feature = "workapp-vserror", feature = "telapp-vserror"))]
 
 const HVC_SHIM_MAGIC: u64 = 0x5E2E_1D00;
 

@@ -2021,9 +2021,9 @@ fn serror_at_boundary(nr: Option<u64>) -> bool {
     if !serror_pending() {
         return false;
     }
-    #[cfg(feature = "workapp-vserror")]
+    #[cfg(any(feature = "workapp-vserror", feature = "telapp-vserror"))]
     let policy = crate::wvserror::policy();
-    #[cfg(not(feature = "workapp-vserror"))]
+    #[cfg(not(any(feature = "workapp-vserror", feature = "telapp-vserror")))]
     let policy = 0u8;
     // Test-build controls only (workapp-vserror): 1 = ignore it (nostop),
     // 2 = park even if containable, 3 = contain even if not containable.

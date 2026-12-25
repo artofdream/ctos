@@ -12,7 +12,7 @@
 //!   if not containable). The checker must reject all three.
 //! No file = no ask; the run then prints its SVC count. Test-only; the
 //! default build has no shim calls.
-#![cfg(feature = "workapp-vserror")]
+#![cfg(any(feature = "workapp-vserror", feature = "telapp-vserror"))]
 
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};

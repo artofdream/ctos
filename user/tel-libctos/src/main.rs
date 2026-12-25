@@ -291,6 +291,9 @@ pub extern "C" fn main() -> u64 {
             stage[sn..sn + REC].copy_from_slice(&encode(seq, id, v));
             sn += REC;
             if sn == STAGE * REC && !stage_flush(st, &stage, &mut sn) {
+                // ADR-121 T6: a refused append (full disk) must not leave the
+                // scratch handle open after the app exits.
+                let _ = fs_close(st);
                 return fail(b"io");
             }
             mark(&mut bits, seq);
@@ -298,6 +301,7 @@ pub extern "C" fn main() -> u64 {
     }
 
     if !stage_flush(st, &stage, &mut sn) {
+        let _ = fs_close(st);
         return fail(b"io");
     }
     if fs_close(st) != 0 {
