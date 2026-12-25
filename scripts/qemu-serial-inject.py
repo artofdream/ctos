@@ -115,6 +115,10 @@ TELIN_CUE = b"tel: ready"
 # ADR-121 T4: pace between the golden script's datagrams (seconds). One RX
 # buffer, so datagrams sent too fast can be lost.
 TELIN_PACE_S = float(os.environ.get("CTOS_TEL_PACE_S", "0.15"))
+# ADR-121 T5: CTOS_TEL_BURST=1 sends the script with no sleep at all between
+# datagrams (a host burst). CTOS_TEL_PACE_S=0 still calls time.sleep(0) after
+# each datagram, which slows the sender enough that no datagram was dropped.
+TELIN_BURST = os.environ.get("CTOS_TEL_BURST", "0") == "1"
 
 
 def telin_client(port: int, script: str, out: list) -> None:
@@ -130,11 +134,13 @@ def telin_client(port: int, script: str, out: list) -> None:
         for payload in lines:
             s.sendto(payload, ("127.0.0.1", port))
             sent += 1
-            time.sleep(TELIN_PACE_S)
+            if not TELIN_BURST:
+                time.sleep(TELIN_PACE_S)
         s.close()
     except OSError as e:
         err = f" err={type(e).__name__}"
-    out.append(f"tel-client: sent={sent} pace_ms={int(round(TELIN_PACE_S * 1000))}{err}")
+    pace = "burst" if TELIN_BURST else str(int(round(TELIN_PACE_S * 1000)))
+    out.append(f"tel-client: sent={sent} pace_ms={pace}{err}")
 
 
 def free_port() -> int:

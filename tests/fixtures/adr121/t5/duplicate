@@ -1,0 +1,8 @@
+seq=1 id=1 value=10
+seq=2 id=2 value=20
+seq=1 id=1 value=11
+seq=1 id=9 value=99
+seq=2 id=2 value=20
+seq=3 id=3 value=30
+seq=3 id=3 value=31
+end
