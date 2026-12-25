@@ -3659,7 +3659,7 @@ if python3 "$t6_chk" full "$tel_dir/t6-full20.ser" "$tel_dir/t6-nc2.img" "$tel_d
     t6_fail "negative control 2 failed: a changed previous /telout passed"
 fi
 # 3. crash: the app-fault line removed must fail.
-grep -a -v 'elr=0x80002348' "$tel_dir/t6-crash-output.ser" >"$tel_dir/t6-nc3.ser"
+awk '/^tel: ready$/ {r=1} !(r && /^el0: app-fault /)' "$tel_dir/t6-crash-output.ser" >"$tel_dir/t6-nc3.ser"
 if cmp -s "$tel_dir/t6-crash-output.ser" "$tel_dir/t6-nc3.ser"; then
     t6_fail "negative control 3 did not remove the app-fault line"
 fi

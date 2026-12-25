@@ -49,13 +49,15 @@ Not produced. The R4c per-app output-byte quota is 65,536 B, counted over all `f
 
 ## App crash
 
-The slot loads `/telapp` only if its length equals the published ELF length, so a separate crash app cannot be placed in the slot. Instead `patch` replaces the instruction right after a write in a copy of the published `/telapp` ELF, keeping its length, and checks the original bytes first:
+The slot loads `/telapp` only if its length equals the published ELF length, so a separate crash app cannot be placed in the slot. Instead `patch` replaces the instruction right after a write in a copy of the published `/telapp` ELF, keeping its length. It finds that instruction by pattern (the `bl` to the `fs_write` stub followed by the compare of that call site):
 
 | Case | Patch | Fault recorded |
 | --- | --- | --- |
-| `store` | BRK #0 right after the `fs_write` in `stage_flush` (first append to `/telstg`, 8 records) | `el0: app-fault esr=0xf2000000 elr=0x80002154 far=0x80008000` |
+| `store` | BRK #0 right after the `fs_write` in `stage_flush` (first append to `/telstg`, 8 records) | `el0: app-fault esr=0xf2000000 elr=0x8000214c far=0x80008000` |
 | `output` | BRK #0 right after the `fs_write` in `Out::flush` (first 256 B written to `/teltmp`) | `el0: app-fault esr=0xf2000000 elr=0x80002348 far=0x80008000` |
 | `output-abort` | `mov x8, #0x5678; str xzr, [x8]` at the same point (data abort on a store) | `el0: app-fault esr=0x92000045 elr=0x8000234c far=0x5678` |
+
+The `elr` values are from the committed tree built on cts-i9. The layout of the published `/telapp` ELF differed between the development clone and this tree (the `store` BRK was at `0x80002154` in the development clone), so `patch` finds the crash points by instruction pattern, not by fixed address, and the checker accepts any recorded `elr`.
 
 These are deliberate crashes of a patched copy of `/telapp`, not spontaneous crashes. A crashed app prints no `tel: fail` line; the named record is the kernel `el0: app-fault esr=... elr=... far=...` line, and the run line shows `killed=true`. 5 repeats each: all 15 crash runs recorded the fault above, kept the previous `/telout` byte for byte, released handles and the binding, and the guest went on. Left on the image: `store` leaves `/telstg` (128 B); `output` and `output-abort` leave `/telstg` (15,984 B) and a partial `/teltmp` (256 B, no trailer). `/telout` is never the partial file, because the partial output stays in `/teltmp` until the rename.
 

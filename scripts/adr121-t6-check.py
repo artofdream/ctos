@@ -44,19 +44,57 @@ RUN = re.compile(r"^telapp: run ok=(\w+) pages=3 cpu_ticks=(\d+) frames_before=(
 FAIL = re.compile(r"tel: fail reason=(?:svc: uart n=\d+\r?\n)?([a-z]+?)(?=svc: |\r?\n)")
 FAULT = re.compile(r"^el0: app-fault esr=(0x[0-9a-f]+) elr=(0x[0-9a-f]+) far=(0x[0-9a-f]+)$", re.M)
 
-# Crash points patched into the published /telapp ELF (same length, so the
-# slot accepts it). Text is loaded at 0x80002000 from file offset 0x2000.
+# Crash points in the published /telapp ELF: the instruction right after a
+# `bl` to the fs_write stub. The layout of the ELF depends on the build
+# environment, so the points are found by pattern, not by fixed address.
+#   store:  bl fs_write ; cmp x0, x19 ; str xzr, [x20]   (stage_flush, /telstg)
+#   output: bl fs_write ; cmp x0, x20 ; b.eq            (Out::flush, /teltmp)
 TEXT_VA, TEXT_OFF = 0x80002000, 0x2000
 BRK0 = bytes.fromhex("000020d4")
-PATCH = {
-    # instruction right after the fs_write in stage_flush (append to /telstg)
-    "store": (0x80002154, bytes.fromhex("1f0013eb"), BRK0),
-    # instruction right after the fs_write in Out::flush (write to /teltmp)
-    "output": (0x80002348, bytes.fromhex("1f0014eb"), BRK0),
+PATTERNS = {
+    "store": ([0xEB13001F, 0xF900029F], BRK0),
+    "output": ([0xEB14001F, 0x54000060], BRK0),
     # same point: mov x8, #0x5678 ; str xzr, [x8] (data abort, write)
-    "output-abort": (0x80002348, bytes.fromhex("1f0014eb") + bytes.fromhex("60000054"),
-                     bytes.fromhex("08cf8ad2") + bytes.fromhex("1f0100f9")),
+    "output-abort": ([0xEB14001F, 0x54000060], bytes.fromhex("08cf8ad2") + bytes.fromhex("1f0100f9")),
 }
+
+
+def _text_range(d):
+    import struct
+    e_shoff = struct.unpack_from("<Q", d, 0x28)[0]
+    es = struct.unpack_from("<H", d, 0x3A)[0]
+    n = struct.unpack_from("<H", d, 0x3C)[0]
+    for i in range(n):
+        o = e_shoff + i * es
+        addr, off, size = struct.unpack_from("<QQQ", d, o + 16)
+        if addr == TEXT_VA:
+            return off, size
+    raise Fail("no .text at 0x80002000")
+
+
+def find_point(d, kind):
+    """File offset of the instruction after the fs_write bl for KIND."""
+    import struct
+    words, _ = PATTERNS[kind]
+    off, size = _text_range(d)
+    w = list(struct.unpack_from("<%dI" % (size // 4), d, off))
+    # fs_write stub: svc #0x16 ; ret
+    stubs = [i for i in range(len(w) - 1) if w[i] == 0xD40002C1 and w[i + 1] == 0xD65F03C0]
+    need(len(stubs) == 1, f"expected one fs_write stub, found {len(stubs)}")
+    hits = []
+    for i in range(len(w) - 3):
+        ins = w[i]
+        if ins >> 26 != 0x25:
+            continue
+        imm = ins & 0x3FFFFFF
+        if imm & 0x2000000:
+            imm -= 0x4000000
+        if i + imm != stubs[0]:
+            continue
+        if w[i + 1:i + 3] == words:
+            hits.append(off + 4 * (i + 1))
+    need(len(hits) == 1, f"expected one {kind} crash point, found {len(hits)}")
+    return hits[0]
 
 
 class Fail(Exception):
@@ -69,11 +107,11 @@ def need(cond, msg):
 
 
 def patch(kind, src, dst):
-    va, old, new = PATCH[kind]
     d = bytearray(pathlib.Path(src).read_bytes())
-    off = TEXT_OFF + va - TEXT_VA
-    need(bytes(d[off:off + len(old)]) == old, f"unexpected bytes at {va:#x} in {src}")
-    d[off:off + len(new)] = new
+    fo = find_point(d, kind)
+    new = PATTERNS[kind][1]
+    d[fo:fo + len(new)] = new
+    va = TEXT_VA + fo - _text_range(d)[0]
     pathlib.Path(dst).write_bytes(bytes(d))
     print(f"adr121-t6-check: patch {kind} ok va={va:#x} bytes={len(d)}")
 
@@ -302,7 +340,7 @@ def main():
             put_telapp(a[1], a[2])
             return 0
         if len(a) == 4 and a[0] == "patch":
-            need(a[1] in PATCH, f"unknown patch {a[1]}")
+            need(a[1] in PATTERNS, f"unknown patch {a[1]}")
             patch(a[1], a[2], a[3])
             return 0
         need(len(a) == 4, __doc__)
