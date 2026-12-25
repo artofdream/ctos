@@ -15,7 +15,7 @@
 //! /telstg, because 999 samples do not fit the 3 mapped pages of the R4b
 //! cap. The scratch file is removed at the start and at the end of a run.
 //! A presence bitmap indexed by seq decides duplicates without rescanning
-//! /telstg, and the output reads /telstg once per bucket of 152 seqs
+//! /telstg, and the output reads /telstg once per bucket of 144 seqs
 //! (store.rs), so the work grows linearly with the sample count.
 //! No heap. Not POSIX. Not "has networking", not "has sockets". A virtual
 //! SError keeps the existing kernel fail-closed path.

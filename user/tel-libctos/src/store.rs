@@ -13,7 +13,7 @@ pub(crate) const REC: usize = 16;
 /// Presence bitmap: one bit per seq, index seq (bit 0 unused).
 pub(crate) const BITS: usize = (SEQ_MAX + 1 + 7) / 8;
 /// Consecutive seqs collected per output pass.
-pub(crate) const BUCKET: usize = 152;
+pub(crate) const BUCKET: usize = 144;
 
 pub(crate) fn seen(bits: &[u8; BITS], seq: usize) -> bool {
     bits[seq >> 3] & (1 << (seq & 7)) != 0
