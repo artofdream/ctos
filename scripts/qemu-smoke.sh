@@ -3411,6 +3411,166 @@ PY
     fi
     echo "qemu-smoke: ADR-121 sample store $tel_n-sample run ok (/telout == T1 oracle $(wc -c < "$tel_dir/scale$tel_n.expected" | tr -d ' ') bytes, trailer ok=$tel_n rejected=0 dup=0 lost=0; pages=3 cpu_ticks=$tel_scale_ticks; pace 0 ms)"
 done
+
+# ADR-121 T5: negatives for /telapp. Four class scripts (malformed, oversized,
+# duplicate, lost) sent at pace 0, each checked for its exact named counts and
+# /telout == T1 oracle; then a host burst of 20,000 valid datagrams and a burst
+# of 20,000 invalid datagrams, checked by invariants because dropped datagrams
+# make the exact counts nondeterministic. Each checker has negative controls.
+# CTOS_TEL_T5_REPEAT=N repeats the two burst checks N times (default 1).
+t5_dir="$tel_dir"
+t5_fix="$ROOT/tests/fixtures/adr121/t5"
+t5_chk="$ROOT/scripts/adr121-t5-check.py"
+t5_fail() {
+    echo "qemu-smoke: ADR-121 T5 $1" >&2
+    rm -rf "$t5_dir"
+    exit 1
+}
+t5_boot() {
+    # t5_boot NAME SCRIPT PACE BURST
+    cp "$tel_dir/fresh.img" "$t5_dir/$1.img"
+    set +e
+    CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$t5_dir/$1.img" CTOS_TEL_SCRIPT="$2" CTOS_TEL_PACE_S="$3" CTOS_TEL_BURST="$4" \
+        CTOS_QEMU_STOP_AT="read,write,same-va" CTOS_QEMU_TIMEOUT="$TIMEOUT_SECS" \
+        python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$t5_dir/$1.log" 2>&1
+    set -e
+    tr -d '\r' <"$t5_dir/$1.log" >"$t5_dir/$1.ser"
+}
+# The two burst scripts are generated, not committed (byte-identical to the
+# scripts measured during development; see the T5 page for the sha256).
+for t5_k in valid invalid; do
+    python3 "$t5_chk" gen-flood "$t5_k" "$t5_dir/flood-$t5_k.script" || t5_fail "could not generate the $t5_k burst script"
+done
+t5_start=$(date +%s)
+for t5_c in malformed oversized duplicate lost; do
+    t5_boot "$t5_c" "$t5_fix/$t5_c" 0 0
+    if ! t5_out=$(python3 "$t5_chk" class "$t5_dir/$t5_c.ser" "$t5_dir/$t5_c.img" "$t5_fix/$t5_c" 2>&1); then
+        grep -a "^tel\|^el0: app" "$t5_dir/$t5_c.ser" >&2 || true
+        t5_fail "$t5_c: $t5_out"
+    fi
+    echo "qemu-smoke: ADR-121 T5 $t5_c ok (${t5_out#adr121-t5-check: class ok: }; pace 0 ms)"
+done
+# Negative controls for the class checker, on the malformed run:
+# 1. serial counts changed (rejected=20 -> rejected=19) must fail.
+sed -E 's/^tel: ok ok=6 rejected=20 /tel: ok ok=6 rejected=19 /' "$t5_dir/malformed.ser" >"$t5_dir/nc1.ser"
+if cmp -s "$t5_dir/malformed.ser" "$t5_dir/nc1.ser"; then
+    t5_fail "negative control 1 did not change the serial counts"
+fi
+if python3 "$t5_chk" class "$t5_dir/nc1.ser" "$t5_dir/malformed.img" "$t5_fix/malformed" >/dev/null 2>&1; then
+    t5_fail "negative control 1 failed: changed serial counts passed the class checker"
+fi
+# 2. /telout with one stored line changed must fail.
+cp "$t5_dir/malformed.img" "$t5_dir/nc2.img"
+python3 - "$t5_dir/nc2.img" <<'PY' || t5_fail "negative control 2 could not change /telout"
+import sys
+p = sys.argv[1]
+d = open(p, "rb").read()
+old = b"seq=3 id=3 value=3\n"
+if d.count(old) != 1:
+    sys.exit(1)
+open(p, "wb").write(d.replace(old, b"seq=3 id=3 value=4\n"))
+PY
+if python3 "$t5_chk" class "$t5_dir/malformed.ser" "$t5_dir/nc2.img" "$t5_fix/malformed" >/dev/null 2>&1; then
+    t5_fail "negative control 2 failed: a changed /telout passed the class checker"
+fi
+# 3. a run line that kept a handle must fail.
+sed -E 's/^(telapp: run ok=true pages=3 cpu_ticks=[0-9]+ frames_before=[0-9]+ frames_after=[0-9]+ open_handles=)0/\11/' "$t5_dir/malformed.ser" >"$t5_dir/nc3.ser"
+if cmp -s "$t5_dir/malformed.ser" "$t5_dir/nc3.ser"; then
+    t5_fail "negative control 3 did not change the run line"
+fi
+if python3 "$t5_chk" class "$t5_dir/nc3.ser" "$t5_dir/malformed.img" "$t5_fix/malformed" >/dev/null 2>&1; then
+    t5_fail "negative control 3 failed: a leaked handle passed the class checker"
+fi
+echo "qemu-smoke: ADR-121 T5 class negative controls ok (changed serial counts, changed /telout, leaked handle: all rejected)"
+
+t5_reps="${CTOS_TEL_T5_REPEAT:-1}"
+for t5_k in valid invalid; do
+    t5_i=1
+    while [ "$t5_i" -le "$t5_reps" ]; do
+        t5_boot "flood-$t5_k" "$t5_dir/flood-$t5_k.script" 0 1
+        if ! t5_out=$(python3 "$t5_chk" flood "$t5_k" "$t5_dir/flood-$t5_k.ser" "$t5_dir/flood-$t5_k.img" "$t5_dir/flood-$t5_k.script" 2>&1); then
+            grep -a "^tel\|^el0: app" "$t5_dir/flood-$t5_k.ser" >&2 || true
+            t5_fail "flood-$t5_k repeat $t5_i: $t5_out"
+        fi
+        echo "qemu-smoke: ADR-121 T5 ${t5_out#adr121-t5-check: } (repeat $t5_i/$t5_reps)"
+        t5_i=$((t5_i + 1))
+    done
+done
+# Negative controls for the burst checker, on the valid burst (finished runs only):
+if grep -a -q '^tel: idle ' "$t5_dir/flood-valid.ser"; then
+    # 4. a stored line that was never sent must fail.
+    cp "$t5_dir/flood-valid.img" "$t5_dir/nc4.img"
+    python3 - "$t5_dir/nc4.img" <<'PY' || t5_fail "negative control 4 could not change /telout"
+import sys
+p = sys.argv[1]
+d = open(p, "rb").read()
+old = b"seq=5 id=5 value=4\n"  # sent lines for seq=5 carry value 4 + 999k
+if d.count(old) != 1:
+    sys.exit(1)
+open(p, "wb").write(d.replace(old, b"seq=5 id=5 value=5\n"))
+PY
+    if python3 "$t5_chk" flood valid "$t5_dir/flood-valid.ser" "$t5_dir/nc4.img" "$t5_dir/flood-valid.script" >/dev/null 2>&1; then
+        t5_fail "negative control 4 failed: a stored line that was never sent passed the burst checker"
+    fi
+    # 5. a stored invalid line must fail.
+    cp "$t5_dir/flood-valid.img" "$t5_dir/nc5.img"
+    python3 - "$t5_dir/nc5.img" <<'PY' || t5_fail "negative control 5 could not change /telout"
+import sys
+p = sys.argv[1]
+d = open(p, "rb").read()
+old = b"seq=5 id=5 value=4\n"
+if d.count(old) != 1:
+    sys.exit(1)
+open(p, "wb").write(d.replace(old, b"seq=5 id=5 value=x\n"))
+PY
+    if python3 "$t5_chk" flood valid "$t5_dir/flood-valid.ser" "$t5_dir/nc5.img" "$t5_dir/flood-valid.script" >/dev/null 2>&1; then
+        t5_fail "negative control 5 failed: a stored invalid line passed the burst checker"
+    fi
+    # 6. serial counts that differ from the trailer must fail.
+    sed -E 's/^tel: idle ok=999 rejected=0 /tel: idle ok=999 rejected=1 /' "$t5_dir/flood-valid.ser" >"$t5_dir/nc6.ser"
+    if cmp -s "$t5_dir/flood-valid.ser" "$t5_dir/nc6.ser"; then
+        t5_fail "negative control 6 did not change the serial counts"
+    fi
+    if python3 "$t5_chk" flood valid "$t5_dir/nc6.ser" "$t5_dir/flood-valid.img" "$t5_dir/flood-valid.script" >/dev/null 2>&1; then
+        t5_fail "negative control 6 failed: serial counts differing from the trailer passed the burst checker"
+    fi
+    echo "qemu-smoke: ADR-121 T5 burst negative controls ok (never-sent line, invalid line, serial counts differing from trailer: all rejected)"
+else
+    echo "qemu-smoke: ADR-121 T5 burst negative controls skipped (valid burst ended at the 200-tick cap)"
+fi
+# 7. invalid burst: a stored sample must fail (finished runs only).
+if grep -a -q '^tel: idle ' "$t5_dir/flood-invalid.ser"; then
+    sed -E 's/^tel: idle ok=0 /tel: idle ok=1 /' "$t5_dir/flood-invalid.ser" >"$t5_dir/nc7.ser"
+    if cmp -s "$t5_dir/flood-invalid.ser" "$t5_dir/nc7.ser"; then
+        t5_fail "negative control 7 did not change the serial counts"
+    fi
+    if python3 "$t5_chk" flood invalid "$t5_dir/nc7.ser" "$t5_dir/flood-invalid.img" "$t5_dir/flood-invalid.script" >/dev/null 2>&1; then
+        t5_fail "negative control 7 failed: ok=1 on the invalid burst passed the burst checker"
+    fi
+    echo "qemu-smoke: ADR-121 T5 invalid-burst negative control ok (ok=1 rejected)"
+fi
+# 8. a serial log cut right after the /telapp lines, with the runner's host
+# lines kept, must fail both checkers: the guest lines after /telapp are missing.
+python3 - "$t5_dir" <<'PY' || t5_fail "negative control 8 could not cut the serial logs"
+import sys
+d = sys.argv[1]
+for name in ("malformed", "flood-valid"):
+    lines = open(f"{d}/{name}.ser", "rb").read().split(b"\n")
+    idx = max(i for i, l in enumerate(lines) if l.startswith(b"telapp: ok") or l.startswith(b"telapp: probe missed"))
+    host = [l for l in lines[idx + 1:] if l.startswith((b"hostfwd-client:", b"udp-in-client:", b"udp-in3-client:", b"tel-client:"))]
+    open(f"{d}/nc8-{name}.ser", "wb").write(b"\n".join(lines[:idx + 1] + host) + b"\n")
+PY
+grep -a -q '^hostfwd-client:' "$t5_dir/nc8-malformed.ser" || t5_fail "negative control 8 lost the host lines"
+if python3 "$t5_chk" class "$t5_dir/nc8-malformed.ser" "$t5_dir/malformed.img" "$t5_fix/malformed" >/dev/null 2>&1; then
+    t5_fail "negative control 8 failed: a serial log cut after the /telapp lines passed the class checker"
+fi
+if grep -a -q '^tel: idle ' "$t5_dir/flood-valid.ser"; then
+    if python3 "$t5_chk" flood valid "$t5_dir/nc8-flood-valid.ser" "$t5_dir/flood-valid.img" "$t5_dir/flood-valid.script" >/dev/null 2>&1; then
+        t5_fail "negative control 8 failed: a serial log cut after the /telapp lines passed the burst checker"
+    fi
+fi
+echo "qemu-smoke: ADR-121 T5 guest-continues negative control ok (serial cut after the /telapp lines, host lines kept: rejected)"
+echo "qemu-smoke: ADR-121 T5 negatives done in $(( $(date +%s) - t5_start )) s"
 rm -rf "$tel_dir"
 
 echo "qemu-smoke: ok"

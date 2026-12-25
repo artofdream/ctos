@@ -167,6 +167,7 @@
   - [ADR-121 T2: kernel inbound UDP on guest port 9000 over QEMU hostfwd (Proposed)](03-adr/ADR-121-t2-udp-in.md)
   - [ADR-121 T3: EL0 net_udp_bind / net_udp_recv on guest port 9000 (Proposed)](03-adr/ADR-121-t3-el0-udp-recv.md)
   - [ADR-121 T4: /telapp golden run (Proposed)](03-adr/ADR-121-t4-telapp.md)
+  - [ADR-121 T5: negatives for /telapp, malformed, oversized, duplicate, lost, flood (Proposed)](03-adr/ADR-121-t5-negatives.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap
