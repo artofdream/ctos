@@ -3361,6 +3361,56 @@ if ! python3 "$ROOT/scripts/mkfat16.py" --check-telout "$tel_golden" "$tel_dir/n
 fi
 tel_idle_ticks=$(sed -n -E 's/^telapp: run ok=true pages=3 cpu_ticks=([0-9]+) .*/\1/p' "$tel_nser" | head -1)
 echo "qemu-smoke: ADR-121 T4 idle deadline ok (script without end: $(wc -l < "$tel_dir/noend" | tr -d ' ') datagrams, named result 'tel: idle', /telout == golden; cpu_ticks=$tel_idle_ticks)"
+# ADR-121 sample store: 100 valid samples in seq order, sent with no pacing
+# (pace 0), /telout compared with the T1 oracle (scripts/adr121-golden.py).
+# CTOS_TEL_SCALE_999=1 adds the same check with the T1 maximum of 999 samples
+# (on-prem opt-in; not run in CI).
+tel_scale_counts="100"
+if [ "${CTOS_TEL_SCALE_999:-0}" = 1 ]; then
+    tel_scale_counts="100 999"
+fi
+for tel_n in $tel_scale_counts; do
+    python3 - "$tel_dir/scale$tel_n" "$tel_n" "$ROOT/scripts/adr121-golden.py" <<'PY'
+import importlib.util, sys
+base, n, oracle = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+script = b"".join(b"seq=%d id=%d value=%d\n" % (i, i, i) for i in range(1, n + 1)) + b"end\n"
+open(base + ".script", "wb").write(script)
+spec = importlib.util.spec_from_file_location("adr121_golden", oracle)
+g = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+open(base + ".expected", "wb").write(g.process(script))
+PY
+    cp "$tel_dir/fresh.img" "$tel_dir/scale$tel_n.img"
+    set +e
+    CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$tel_dir/scale$tel_n.img" CTOS_TEL_SCRIPT="$tel_dir/scale$tel_n.script" CTOS_TEL_PACE_S=0 \
+        CTOS_QEMU_STOP_AT="telapp: ok||telapp: probe missed" CTOS_QEMU_TIMEOUT="$TIMEOUT_SECS" \
+        python3 "$ROOT/scripts/qemu-serial-inject.py" "$elf" >"$tel_dir/scale$tel_n.log" 2>&1
+    set -e
+    tr -d '\r' <"$tel_dir/scale$tel_n.log" >"$tel_dir/scale$tel_n.ser"
+    tel_sser="$tel_dir/scale$tel_n.ser"
+    if grep -a -q "telapp: probe missed\|^tel: fail" "$tel_sser"; then
+        grep -a "^tel\|app-limit" "$tel_sser" >&2 || true
+        tel_fail "$tel_n-sample run failed (ADR-121 sample store)"
+    fi
+    for re in '^tel: ready$' \
+              "^tel: ok ok=$tel_n rejected=0 dup=0 lost=0 ticks=[1-9][0-9]*$" \
+              '^telapp: run ok=true pages=3 cpu_ticks=[0-9]+ frames_before=([0-9]+) frames_after=\1 open_handles=0 binding_free=true killed=false$' \
+              '^telapp: ok$' \
+              "^tel-client: sent=$((tel_n + 1)) pace_ms=0$"; do
+        if ! grep -a -E -q "$re" "$tel_sser"; then
+            grep -a "^tel" "$tel_sser" >&2 || true
+            tel_fail "$tel_n-sample run missing /$re/ (ADR-121 sample store)"
+        fi
+    done
+    tel_scale_ticks=$(sed -n -E 's/^telapp: run ok=true pages=3 cpu_ticks=([0-9]+) .*/\1/p' "$tel_sser" | head -1)
+    if [ -z "$tel_scale_ticks" ] || [ "$tel_scale_ticks" -gt 200 ]; then
+        tel_fail "$tel_n-sample run cpu_ticks=$tel_scale_ticks is not within the R4b cap of 200"
+    fi
+    if ! python3 "$ROOT/scripts/mkfat16.py" --check-telout "$tel_dir/scale$tel_n.expected" "$tel_dir/scale$tel_n.img"; then
+        tel_fail "$tel_n-sample run /telout differs from the T1 oracle (ADR-121 sample store)"
+    fi
+    echo "qemu-smoke: ADR-121 sample store $tel_n-sample run ok (/telout == T1 oracle $(wc -c < "$tel_dir/scale$tel_n.expected" | tr -d ' ') bytes, trailer ok=$tel_n rejected=0 dup=0 lost=0; pages=3 cpu_ticks=$tel_scale_ticks; pace 0 ms)"
+done
 rm -rf "$tel_dir"
 
 echo "qemu-smoke: ok"
