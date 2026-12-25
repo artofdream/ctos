@@ -50,6 +50,10 @@ telapp-vserror = []
 # ADR-114 R4: opt-in 1,000-run consecutive soak of /workapp in cargo test
 # for on-prem validation (default CI runs 100). Opt-in only; default build unchanged.
 worksoak-1000 = []
+# ADR-121 T7: opt-in consecutive soak of /telapp under unchanged R4b/R4c
+# caps (100 runs in CI; 1,000 runs opt-in on-prem). Default build unchanged.
+telsoak-100 = []
+telsoak-1000 = []
 # ADR-114 R4c / R3.4: opt-in host-side mid-write power-cut cue for
 # /workapp. After the first fs_write of /workapp completes on the
 # writethrough disk, emits workcut: mid-write writes=1 bytes=<n> and

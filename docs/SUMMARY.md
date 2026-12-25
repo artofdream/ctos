@@ -169,6 +169,7 @@
   - [ADR-121 T4: /telapp golden run (Proposed)](03-adr/ADR-121-t4-telapp.md)
   - [ADR-121 T5: negatives for /telapp, malformed, oversized, duplicate, lost, flood (Proposed)](03-adr/ADR-121-t5-negatives.md)
   - [ADR-121 T6: storage and crash negatives for /telapp, full disk, app crash, virtual SError (Proposed)](03-adr/ADR-121-t6-storage-crash.md)
+  - [ADR-121 T7: soak and limits for /telapp under R4b/R4c caps (Proposed)](03-adr/ADR-121-t7-soak-limits.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap

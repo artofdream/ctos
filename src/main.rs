@@ -35,6 +35,8 @@ mod tcpin;
 mod udpin;
 mod udpinapp;
 mod telapp;
+#[cfg(any(test, feature = "telsoak-100", feature = "telsoak-1000"))]
+mod telsoak;
 #[cfg(test)]
 mod telstore_test;
 mod frame;
