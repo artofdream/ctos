@@ -14,6 +14,9 @@
 //! Stored samples are appended as 16-byte records to the FAT16 scratch file
 //! /telstg, because 999 samples do not fit the 3 mapped pages of the R4b
 //! cap. The scratch file is removed at the start and at the end of a run.
+//! A presence bitmap indexed by seq decides duplicates without rescanning
+//! /telstg, and the output reads /telstg once per bucket of 152 seqs
+//! (store.rs), so the work grows linearly with the sample count.
 //! No heap. Not POSIX. Not "has networking", not "has sockets". A virtual
 //! SError keeps the existing kernel fail-closed path.
 
@@ -29,6 +32,9 @@ use libctos::{
 
 global_asm!(include_str!("../../../libctos/src/crt0.S"));
 
+mod store;
+use store::{encode, mark, place, rec_seq, seen, BITS, BUCKET, REC, SEQ_MAX};
+
 const TMP_PATH: &[u8] = b"/teltmp";
 const OUT_PATH: &[u8] = b"/telout";
 const STORE_PATH: &[u8] = b"/telstg";
@@ -38,10 +44,8 @@ const PAYLOAD_MAX: usize = 214;
 const RECV_TIMEOUT_MS: u64 = 1000;
 /// Idle deadline: this many receive timeouts in a row end the run.
 const IDLE_TIMEOUTS: u32 = 3;
-const SEQ_MAX: usize = 999;
-/// Store record: seq u16 LE, id_len, id[8], value i32 LE, one pad byte.
-const REC: usize = 16;
 const IO_MAX: usize = 512;
+const OUT_BUF: usize = 256;
 
 fn cntpct() -> u64 {
     let t: u64;
@@ -49,35 +53,6 @@ fn cntpct() -> u64 {
         core::arch::asm!("mrs {t}, cntpct_el0", t = out(reg) t);
     }
     t
-}
-
-struct Buf {
-    b: [u8; 96],
-    n: usize,
-}
-
-impl Buf {
-    fn s(&mut self, x: &[u8]) {
-        for &c in x {
-            if self.n < self.b.len() {
-                self.b[self.n] = c;
-                self.n += 1;
-            }
-        }
-    }
-    fn d(&mut self, mut v: u64) {
-        let mut t = [0u8; 20];
-        let mut i = t.len();
-        loop {
-            i -= 1;
-            t[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        self.s(&t[i..]);
-    }
 }
 
 fn all_digits(b: &[u8], max: usize) -> bool {
@@ -160,79 +135,38 @@ fn unlink_ok(p: &[u8]) -> bool {
     u == FS_UNLINK_OK || u == FS_UNLINK_MISSING
 }
 
-fn rec_seq(r: &[u8; REC]) -> usize {
-    u16::from_le_bytes([r[0], r[1]]) as usize
-}
+/// Batched append buffer: STAGE records per SYS_FS_WRITE instead of one
+/// write per sample.
+const STAGE: usize = 8;
 
-/// Store one new sample: scan /telstg for its seq (duplicate -> Ok(true)),
-/// else append the record at the end. Ok(false) = stored.
-fn store_sample(seq: usize, id: &[u8], v: i32) -> Result<bool, ()> {
-    let fd = fs_open(STORE_PATH);
-    if fd == 0 || fd == u64::MAX {
-        return Err(());
+fn stage_flush(fd: u64, stage: &[u8; STAGE * REC], sn: &mut usize) -> bool {
+    if *sn == 0 {
+        return true;
     }
-    let mut buf = [0u8; IO_MAX];
-    let mut pend = [0u8; REC];
-    let mut pn = 0usize;
-    let mut dup = false;
-    loop {
-        let n = fs_read(fd, &mut buf);
-        if n == u64::MAX {
-            let _ = fs_close(fd);
-            return Err(());
-        }
-        if n == 0 {
-            break;
-        }
-        for &b in &buf[..n as usize] {
-            pend[pn] = b;
-            pn += 1;
-            if pn == REC {
-                pn = 0;
-                if rec_seq(&pend) == seq {
-                    dup = true;
-                }
-            }
-        }
-    }
-    if pn != 0 {
-        let _ = fs_close(fd);
-        return Err(());
-    }
-    if dup {
-        let _ = fs_close(fd);
-        return Ok(true);
-    }
-    // The read stopped at end of file, so this write appends.
-    let mut rec = [0u8; REC];
-    rec[0..2].copy_from_slice(&(seq as u16).to_le_bytes());
-    rec[2] = id.len() as u8;
-    rec[3..3 + id.len()].copy_from_slice(id);
-    rec[11..15].copy_from_slice(&v.to_le_bytes());
-    let w = fs_write(fd, &rec);
-    let c = fs_close(fd);
-    if w != REC as u64 || c != 0 {
-        return Err(());
-    }
-    Ok(false)
+    let ok = fs_write(fd, &stage[..*sn]) == *sn as u64;
+    *sn = 0;
+    ok
 }
 
 /// Buffered writer for /teltmp.
 struct Out {
     fd: u64,
-    buf: [u8; IO_MAX],
+    buf: [u8; OUT_BUF],
     len: usize,
     bad: bool,
 }
 
 impl Out {
     fn put(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            if self.len == IO_MAX {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if self.len == OUT_BUF {
                 self.flush();
             }
-            self.buf[self.len] = b;
-            self.len += 1;
+            let n = core::cmp::min(OUT_BUF - self.len, bytes.len() - i);
+            self.buf[self.len..self.len + n].copy_from_slice(&bytes[i..i + n]);
+            self.len += n;
+            i += n;
         }
     }
     fn flush(&mut self) {
@@ -244,10 +178,18 @@ impl Out {
         }
         self.len = 0;
     }
-    fn d(&mut self, v: u64) {
-        let mut t = Buf { b: [0; 96], n: 0 };
-        t.d(v);
-        self.put(&t.b[..t.n]);
+    fn d(&mut self, mut v: u64) {
+        let mut t = [0u8; 20];
+        let mut i = t.len();
+        loop {
+            i -= 1;
+            t[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        self.put(&t[i..]);
     }
 }
 
@@ -258,54 +200,33 @@ fn fail(reason: &[u8]) -> u64 {
     1
 }
 
-/// One pass over /telstg: emit the record whose seq is wanted, if any.
-/// Returns 1 if found, 0 if not, 2 on I/O error.
-fn emit_seq(want: usize, out: &mut Out) -> u8 {
-    let fd = fs_open(STORE_PATH);
-    if fd == 0 || fd == u64::MAX {
-        return 2;
-    }
-    let mut buf = [0u8; IO_MAX];
-    let mut pend = [0u8; REC];
-    let mut pn = 0usize;
-    let mut found = 0u8;
-    loop {
-        let n = fs_read(fd, &mut buf);
-        if n == u64::MAX {
-            found = 2;
-            break;
-        }
-        if n == 0 {
-            break;
-        }
-        for &b in &buf[..n as usize] {
-            pend[pn] = b;
-            pn += 1;
-            if pn == REC {
-                pn = 0;
-                if rec_seq(&pend) == want && found == 0 {
-                    found = 1;
-                    let idl = (pend[2] as usize).min(8);
-                    out.put(b"seq=");
-                    out.d(want as u64);
-                    out.put(b" id=");
-                    out.put(&pend[3..3 + idl]);
-                    out.put(b" value=");
-                    let v = i32::from_le_bytes([pend[11], pend[12], pend[13], pend[14]]);
-                    if v < 0 {
-                        out.put(b"-");
-                    }
-                    out.d((v as i64).unsigned_abs());
-                    out.put(b"\n");
-                }
-            }
+/// Split complete records out of the pending bytes and place those in the
+/// bucket lo..lo+BUCKET into the table.
+fn take_records(pend: &mut [u8; REC], pn: &mut usize, chunk: &[u8], table: &mut [u8; BUCKET * REC], lo: usize) {
+    for &b in chunk {
+        pend[*pn] = b;
+        *pn += 1;
+        if *pn == REC {
+            *pn = 0;
+            place(table, lo, pend);
         }
     }
-    let _ = fs_close(fd);
-    if pn != 0 && found != 2 {
-        return 2;
+}
+
+/// Write one stored record as a "seq=.. id=.. value=..\n" line.
+fn emit_rec(r: &[u8], out: &mut Out) {
+    let idl = (r[2] as usize).min(8);
+    out.put(b"seq=");
+    out.d(rec_seq(r) as u64);
+    out.put(b" id=");
+    out.put(&r[3..3 + idl]);
+    out.put(b" value=");
+    let v = i32::from_le_bytes([r[11], r[12], r[13], r[14]]);
+    if v < 0 {
+        out.put(b"-");
     }
-    found
+    out.d((v as i64).unsigned_abs());
+    out.put(b"\n");
 }
 
 #[no_mangle]
@@ -321,13 +242,15 @@ pub extern "C" fn main() -> u64 {
     if !unlink_ok(STORE_PATH) || !unlink_ok(TMP_PATH) {
         return fail(b"io");
     }
+    // The log stays open for the whole receive phase, so each append lands
+    // at the end without reopening.
     let st = fs_create(STORE_PATH);
-    if st == 0 {
+    if st == 0 || st == u64::MAX {
         return fail(b"io");
     }
-    if fs_close(st) != 0 {
-        return fail(b"io");
-    }
+    let mut bits = [0u8; BITS];
+    let mut stage = [0u8; STAGE * REC];
+    let mut sn = 0usize;
 
     let _ = uart_write(b"tel: ready\n");
 
@@ -362,13 +285,24 @@ pub extern "C" fn main() -> u64 {
             rejected += 1;
             continue;
         };
-        match store_sample(seq, id, v) {
-            Ok(true) => dup += 1,
-            Ok(false) => {}
-            Err(()) => return fail(b"io"),
+        if seen(&bits, seq) {
+            dup += 1;
+        } else {
+            stage[sn..sn + REC].copy_from_slice(&encode(seq, id, v));
+            sn += REC;
+            if sn == STAGE * REC && !stage_flush(st, &stage, &mut sn) {
+                return fail(b"io");
+            }
+            mark(&mut bits, seq);
         }
     }
 
+    if !stage_flush(st, &stage, &mut sn) {
+        return fail(b"io");
+    }
+    if fs_close(st) != 0 {
+        return fail(b"io");
+    }
     if !unlink_ok(TMP_PATH) {
         return fail(b"io");
     }
@@ -376,21 +310,54 @@ pub extern "C" fn main() -> u64 {
     if fout == 0 {
         return fail(b"io");
     }
-    let mut out = Out { fd: fout, buf: [0; IO_MAX], len: 0, bad: false };
+    let mut out = Out { fd: fout, buf: [0; OUT_BUF], len: 0, bad: false };
     let mut ok_n = 0u64;
     let mut highest = 0usize;
-    for seq in 1..=SEQ_MAX {
-        match emit_seq(seq, &mut out) {
-            1 => {
-                ok_n += 1;
-                highest = seq;
-            }
-            2 => {
+    // One pass over the log per bucket of BUCKET seqs; each pass places the
+    // bucket's records in seq order in the table, then emits them.
+    let mut table = [0u8; BUCKET * REC];
+    let mut lo = 1usize;
+    while lo <= SEQ_MAX {
+        let fd = fs_open(STORE_PATH);
+        if fd == 0 || fd == u64::MAX {
+            out.bad = true;
+            break;
+        }
+        table = [0u8; BUCKET * REC];
+        let mut buf = [0u8; IO_MAX];
+        let mut pend = [0u8; REC];
+        let mut pn = 0usize;
+        loop {
+            let n = fs_read(fd, &mut buf);
+            if n == u64::MAX {
                 out.bad = true;
                 break;
             }
-            _ => {}
+            if n == 0 {
+                break;
+            }
+            take_records(&mut pend, &mut pn, &buf[..n as usize], &mut table, lo);
         }
+        let _ = fs_close(fd);
+        if pn != 0 {
+            out.bad = true;
+        }
+        if out.bad {
+            break;
+        }
+        for k in 0..BUCKET {
+            let seq = lo + k;
+            if seq > SEQ_MAX {
+                break;
+            }
+            let r = &table[k * REC..k * REC + REC];
+            if rec_seq(r) == seq {
+                emit_rec(r, &mut out);
+                ok_n += 1;
+                highest = seq;
+            }
+        }
+        lo += BUCKET;
     }
     let lost = if ok_n == 0 { 0 } else { highest as u64 - ok_n };
     out.put(b"ok=");
@@ -417,19 +384,19 @@ pub extern "C" fn main() -> u64 {
     }
     let _ = fs_unlink(STORE_PATH);
     let ticks = cntpct().wrapping_sub(t0);
-    let mut m = Buf { b: [0; 96], n: 0 };
-    m.s(if idle { b"tel: idle ok=" } else { b"tel: ok ok=" });
+    let mut m = Out { fd: u64::MAX, buf: [0; OUT_BUF], len: 0, bad: false };
+    m.put(if idle { b"tel: idle ok=" } else { b"tel: ok ok=" });
     m.d(ok_n);
-    m.s(b" rejected=");
+    m.put(b" rejected=");
     m.d(rejected);
-    m.s(b" dup=");
+    m.put(b" dup=");
     m.d(dup);
-    m.s(b" lost=");
+    m.put(b" lost=");
     m.d(lost);
-    m.s(b" ticks=");
+    m.put(b" ticks=");
     m.d(ticks);
-    m.s(b"\n");
-    let _ = uart_write(&m.b[..m.n]);
+    m.put(b"\n");
+    let _ = uart_write(&m.buf[..m.len]);
     0
 }
 

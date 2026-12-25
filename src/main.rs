@@ -35,6 +35,8 @@ mod tcpin;
 mod udpin;
 mod udpinapp;
 mod telapp;
+#[cfg(test)]
+mod telstore_test;
 mod frame;
 mod gic;
 mod guard;
