@@ -24,7 +24,27 @@
 - Ends on `end` (prints `tel: ok …`) or after 3 receive timeouts in a row, the idle deadline (prints `tel: idle …`).
 - Writes `/telout` with the `/workapp` safe write sequence (ADR-114 R2d): remove stale `/teltmp`, write `/teltmp`, `fs_sync`, `fs_rename` to `/telout`.
 - Stored samples go to the FAT16 scratch file `/telstg` as 16-byte records, because 999 samples do not fit the 3 mapped pages. `/telstg` is not in the T1 path list; it is removed at the start and at the end of a run, and `--check-telout` fails if it is left.
-- **Known limit:** the app rescans `/telstg` for every new sample and for every `seq` from 1 to 999 when it writes the output, so CPU ticks grow with the number of stored samples. Single boots with valid samples only, at 50 ms pacing (TCG, on-prem amd64 host): 30 samples finished with `cpu_ticks=82`; 100 and 250 samples were stopped by the kernel at the 200-tick R4b cap (`el0: app-limit kind=cpu`), with no `/telout`, no frame, handle or binding left, and scratch files still on the disk: `/telstg` in both, plus a partial `/teltmp` with 100 samples (the app removes both at the start of its next run; that rerun is not tested here). The T1 maximum of 999 samples is therefore **not** met by T4. It needs a cheaper store in a later slice, not a higher cap.
+- **Known limit:** the app rescans `/telstg` for every new sample and for every `seq` from 1 to 999 when it writes the output, so CPU ticks grow with the number of stored samples. Single boots with valid samples only, at 50 ms pacing (TCG, on-prem amd64 host): 30 samples finished with `cpu_ticks=82`; 100 and 250 samples were stopped by the kernel at the 200-tick R4b cap (`el0: app-limit kind=cpu`), with no `/telout`, no frame, handle or binding left, and scratch files still on the disk: `/telstg` in both, plus a partial `/teltmp` with 100 samples (the app removes both at the start of its next run; that rerun is not tested here). The T1 maximum of 999 samples is therefore **not** met by T4. It needs a cheaper store in a later slice, not a higher cap. (See the sample-store note below.)
+
+## Sample-store note (2026-12-25, CET)
+
+A later slice replaces the rescanning store above. `/telstg` still holds 16-byte records appended in arrival order, but a presence bitmap indexed by `seq` decides duplicates without rescanning, appends are written 8 records (128 B) per `fs_write`, and the output reads `/telstg` once per bucket of 152 consecutive `seq` values (7 passes for `seq` 1 to 999), placing each bucket's records in `seq` order in a table on the stack. The T1 grammar, counting rules, idle deadline and publication (`/teltmp`, `fs_sync`, `fs_rename`) are unchanged. No kernel change; the R4b/R4c caps are unchanged.
+
+Measured on cts-i9, QEMU `virt` TCG, one core, single boots unless a repeat count is given. "pace" is the host sender spacing (`CTOS_TEL_PACE_S`). Every finished run had `/telout` byte-equal to the T1 oracle `scripts/adr121-golden.py`, and no `/telstg` or `/teltmp` left.
+
+| Samples | pace 0 | pace 1 ms | pace 50 ms |
+| --- | --- | --- | --- |
+| 30 | `cpu_ticks=3` | not run | `cpu_ticks=33` |
+| 100 | `cpu_ticks=8` | not run | `cpu_ticks=107` and `108` |
+| 150 | not run | not run | `cpu_ticks=161` |
+| 250 | `cpu_ticks=21` | not run | stopped at the 200-tick cap during receive |
+| 999 | 10 repeats, `cpu_ticks` 100 to 113 | 5 repeats, `cpu_ticks` 155 to 165 | stopped at the 200-tick cap during receive |
+
+At pace 0, 999 samples also finished out of order (a permutation, `cpu_ticks=109`; reverse order, `cpu_ticks=99`), with duplicates and gaps (1,218 datagrams, 900 stored, `rejected=18 dup=300 lost=99`, `cpu_ticks=105`), and with the longest lines (`id=00000001`, `value=-2147483648`, `/telout` 37,885 B, `cpu_ticks=131`). At pace 1 ms the same out-of-order, reverse and duplicate-and-gap runs finished with `cpu_ticks` 166, 158 and 180.
+
+999 samples did not finish at pace 2 ms or slower: at 2 ms all 999 were stored and the app was stopped while writing `/teltmp`; at 5 ms and slower it was stopped during receive. The stop is at the return from `net_udp_recv` when the sender paces slower than about one timer tick, so the charged ticks grow with the number of received datagrams and with the sender spacing, not only with the app's own work. At pace 50 ms, 200 and 250 samples were stopped during receive, around stored sample 192. So the T1 maximum of 999 samples is met within the unchanged caps only when the sender paces at about 1 ms or faster, as measured here. It is **not** met at the 50 ms and 150 ms pacing used by the earlier T4 measurement and by the smoke default. No sender or UDP drop was seen in the runs that finished: each stored every sample sent.
+
+The code page uses 3,824 B of 4,096 B (272 B spare); the header + `.rodata` page uses 428 B; the third page is the stack. `pages=3` in every run above.
 
 ## Oversized datagram over the wire
 

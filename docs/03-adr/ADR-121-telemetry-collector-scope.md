@@ -105,3 +105,5 @@ All slices merged, each probe green on CI, `/telout` byte-exact for the golden s
 - If the sponsor picks another second app, this ADR is superseded, not edited into a claim.
 
 - **T4 note (2026-12-24, CET):** since ADR-121 T4, RX posts one buffer of `NET_FRAME` = 260 B, not 256 B, so the 216 B oversized datagram of the golden script reaches the guest. The largest accepted UDP payload is unchanged at 214 B (the gap table above describes `main` before T4).
+
+- **Sample-store note (2026-12-25, CET):** a later slice replaces the rescanning `/telstg` store of T4 with a presence bitmap, batched appends and bucketed output reads (see the T4 page). On cts-i9, QEMU `virt` TCG, one core, 999 samples finished with `/telout` equal to the T1 oracle within the unchanged R4b/R4c caps when the host sender paced at 0 or 1 ms (worst `cpu_ticks` 113 of 10 repeats at pace 0, 165 of 5 at 1 ms). At 2 ms and slower, 999 samples were stopped at the 200-tick cap; at 50 ms, 200 and 250 samples were stopped during receive. So 999 samples are met only with fast sender pacing, as measured, and not at 50 ms or 150 ms pacing. ADR-121 stays Proposed.
