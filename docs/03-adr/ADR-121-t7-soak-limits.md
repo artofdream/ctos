@@ -1,6 +1,6 @@
 # ADR-121 T7 — Soak and limits for `/telapp` under R4b/R4c caps
 
-- Status: **Proposed.** Seventh and final slice of [ADR-121](ADR-121-telemetry-collector-scope.md), after [T6](ADR-121-t6-storage-crash.md).
+- Status: **Accepted** (2026-12-26 CET). Merged via [#232](https://github.com/artofdream/ctos/pull/232) (`86330233`, reviewed head `77cc5df3`); green `main` CI on `86330233`: [smoke 51903549653](https://github.com/artofdream/ctos/actions/runs/51903549653), [archify-honesty 51903549589](https://github.com/artofdream/ctos/actions/runs/51903549589), [pages 51903549623](https://github.com/artofdream/ctos/actions/runs/51903549623). Seventh and final slice of [ADR-121](ADR-121-telemetry-collector-scope.md), after [T6](ADR-121-t6-storage-crash.md).
 - Date: 2026-12-25 (CET)
 - Base: `f4e1e944` (`main`, merge of #231, T6).
 - Machine: cts-i9, on-prem amd64 host, throwaway clone, QEMU `virt` TCG, one core, `hostfwd=udp:` on host loopback. No cloud, no CloudAgent.
@@ -43,4 +43,4 @@ Both runs passed `scripts/adr121-t7-check.py`, `mkfat16.py --check-telout` (248 
 - **Script boundary:** the soak sends the committed T1 golden script up through `end` (29 datagrams per run). The two post-`end` datagrams in `tests/fixtures/adr121/telscript` are already tested in single-shot T4; omitting them in the back-to-back soak avoids trailing datagrams bleeding into the next iteration's armed RX buffer.
 - **No performance target:** `ticks=` and `cpu_ticks=` are measured and logged as a baseline only, on QEMU `virt` TCG (one core), not real hardware.
 - **Scope:** QEMU `virt` user-net (`hostfwd=udp:` on host loopback) only. Not real hardware, not "has networking", not "has sockets", not a UDP product. A **virtual SError** keeps the existing fail-closed path ([T6](ADR-121-t6-storage-crash.md)).
-- **Status:** ADR-121 stays **Proposed** and the new T7 honesty-ledger row stays **Unknown** until merged and `main` CI is green.
+- **Status:** T7 merged in [#232](https://github.com/artofdream/ctos/pull/232) (`86330233`) and `main` CI on `86330233` is green, so ADR-121 is **Accepted** and the T7 honesty-ledger row is **Verified** (recorded 2026-12-26 CET). The 1,000-run soak is opt-in on-prem and is not run by CI.

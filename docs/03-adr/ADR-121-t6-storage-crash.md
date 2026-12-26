@@ -1,6 +1,6 @@
 # ADR-121 T6 — Storage and crash negatives: full disk, app crash, virtual SError
 
-- Status: **Proposed.** Sixth slice of [ADR-121](ADR-121-telemetry-collector-scope.md), after [T5](ADR-121-t5-negatives.md).
+- Status: **Accepted** (2026-12-26 CET). Merged via [#231](https://github.com/artofdream/ctos/pull/231) (`f4e1e944`, reviewed head `a4cd2bdc`); green `main` CI on `f4e1e944`: [smoke 51854784784](https://github.com/artofdream/ctos/actions/runs/51854784784), [archify-honesty 51854784760](https://github.com/artofdream/ctos/actions/runs/51854784760), [pages 51854784757](https://github.com/artofdream/ctos/actions/runs/51854784757). Also green `main` CI on `86330233`: [smoke 51903549653](https://github.com/artofdream/ctos/actions/runs/51903549653), [archify-honesty 51903549589](https://github.com/artofdream/ctos/actions/runs/51903549589), [pages 51903549623](https://github.com/artofdream/ctos/actions/runs/51903549623). Sixth slice of [ADR-121](ADR-121-telemetry-collector-scope.md), after [T5](ADR-121-t5-negatives.md).
 - Date: 2026-12-25 (CET)
 - Base: `bfac4be0` (`main`, merge of #230, T5).
 - Machine: cts-i9, on-prem amd64 host, throwaway clone, QEMU `virt` TCG, one core. No cloud, no CloudAgent.
@@ -89,4 +89,4 @@ Virtual SError script: one byte of the previous `/telout` changed; the contained
 - Crash cases use patched copies of the `/telapp` ELF.
 - The virtual SError is taken at the EL0 boundary after the SVC that did the write, not inside the write.
 - Scratch files (`/telstg`, `/teltmp`) can stay after a crash or a store-phase full disk. They are removed at the start of the next run and are never `/telout`.
-- Not "has networking", not "has sockets". No EL0 isolation claim. ADR-121 stays Proposed.
+- Not "has networking", not "has sockets". No EL0 isolation claim. When T6 landed, ADR-121 stayed Proposed.
