@@ -68,6 +68,10 @@ MKDEMO_NAME = b"MKDEMO  " + b"   "
 TCPDEMO_NAME = b"TCPDEMO " + b"   "
 WORKAPP_NAME = b"WORKAPP " + b"   "
 TELAPP_NAME = b"TELAPP  " + b"   "
+INFERAPP_NAME = b"INFERAPP" + b"   "
+INFERIN_NAME = b"INFERIN " + b"   "
+INFEROUT_NAME = b"INFEROUT" + b"   "
+INFERTMP_NAME = b"INFERTMP" + b"   "
 TELOUT_NAME = b"TELOUT  " + b"   "
 TELTMP_NAME = b"TELTMP  " + b"   "
 TELSTG_NAME = b"TELSTG  " + b"   "
@@ -251,7 +255,7 @@ def _put_data(img: bytearray, start_cluster: int, data: bytes) -> None:
     img[data_off : data_off + len(data)] = data
 
 
-def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None, telapp: bytes | None = None) -> bytearray:
+def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None, telapp: bytes | None = None, inferapp: bytes | None = None, inferin: bytes | None = None) -> bytearray:
     clusters = cluster_count()
     if clusters < 4085 or clusters >= 65525:
         raise SystemExit(f"mkfat16: cluster count {clusters} is not FAT16")
@@ -488,6 +492,36 @@ def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = Non
         next_cluster = last + 1
         dir_index += 1
 
+    if inferapp is not None:
+        if not inferapp:
+            raise SystemExit("mkfat16: --inferapp is empty")
+        if len(inferapp) > APP_MAX:
+            raise SystemExit(f"mkfat16: inferapp {len(inferapp)} bytes is > {APP_MAX}")
+        if inferapp[0:4] != b"\x7fELF":
+            raise SystemExit("mkfat16: --inferapp is not an ELF")
+        nclus = clusters_for(len(inferapp))
+        last = next_cluster + nclus - 1
+        if last >= cluster_count() + 2:
+            raise SystemExit(f"mkfat16: inferapp needs {nclus} clusters; volume too small")
+        _write_chain(fat, next_cluster, nclus)
+        _put_dirent(img, root, dir_index, INFERAPP_NAME, next_cluster, len(inferapp))
+        _put_data(img, next_cluster, inferapp)
+        next_cluster = last + 1
+        dir_index += 1
+
+    if inferin is not None:
+        if not inferin or len(inferin) > WORKIN_MAX:
+            raise SystemExit(f"mkfat16: inferin {len(inferin)} bytes not in 1..={WORKIN_MAX}")
+        nclus = clusters_for(len(inferin))
+        last = next_cluster + nclus - 1
+        if last >= cluster_count() + 2:
+            raise SystemExit(f"mkfat16: inferin needs {nclus} clusters; volume too small")
+        _write_chain(fat, next_cluster, nclus)
+        _put_dirent(img, root, dir_index, INFERIN_NAME, next_cluster, len(inferin))
+        _put_data(img, next_cluster, inferin)
+        next_cluster = last + 1
+        dir_index += 1
+
     if wvse_at is not None:
         # ADR-114 R3c (opt-in `workapp-vserror` builds only): the virtual
         # SError point for the record app run, as decimal text.
@@ -598,6 +632,32 @@ def workout_complete(data: bytes) -> bool:
         if not num.isdigit() or (len(num) > 1 and num[:1] == b"0"):
             return False
     return int(ok_s) == len(lines) - 1
+
+
+def check_inferout(path: str, golden_path: str) -> None:
+    """Host-visible Step 4a check: guest /inferout == golden byte for byte, /infertmp gone."""
+    with open(path, "rb") as f:
+        img = f.read()
+    if len(img) != TOTAL_SEC * BYTES_PER_SEC:
+        raise SystemExit(f"mkfat16: bad size {len(img)}")
+    with open(golden_path, "rb") as f:
+        golden = f.read()
+    root = (first_data_sector() - (ROOT_ENTS * 32) // BYTES_PER_SEC) * BYTES_PER_SEC
+    if _find_dirent(img, root, INFERTMP_NAME) is not None:
+        raise SystemExit("mkfat16: INFERTMP still present")
+    ent = _find_dirent(img, root, INFEROUT_NAME)
+    if ent is None:
+        raise SystemExit("mkfat16: INFEROUT dirent missing (EL0 infer app did not write /inferout)")
+    size = int.from_bytes(ent[28:32], "little")
+    cluster = int.from_bytes(ent[26:28], "little")
+    if size == 0 or size > WORKIN_MAX:
+        raise SystemExit(f"mkfat16: INFEROUT size {size} not in 1..={WORKIN_MAX}")
+    data = _read_chain(img, cluster, size)
+    if data != golden:
+        diff = next((i for i in range(min(len(data), len(golden))) if data[i] != golden[i]), min(len(data), len(golden)))
+        raise SystemExit(f"mkfat16: INFEROUT != {golden_path} (bytes {len(data)} vs {len(golden)}, first diff at {diff})")
+    trailer = data[:-1].rsplit(b"\n", 1)[-1].decode("ascii")
+    print(f"mkfat16: check-inferout ok file=/inferout bytes={size} trailer={trailer!r} golden={golden_path}")
 
 
 def check_workout(path: str, golden_path: str) -> None:
@@ -1120,6 +1180,21 @@ def main() -> int:
         help="verify guest FAT write mile left /fwr=fat-nw and restored /probe (ADR-050)",
     )
     p.add_argument(
+        "--inferapp",
+        metavar="ELF",
+        help="Step 4a EL0 integer digit inference app ELF as FAT /inferapp (opt-in)",
+    )
+    p.add_argument(
+        "--inferin",
+        metavar="FILE",
+        help="Step 4a CTIN v1 model+samples input as FAT /inferin (opt-in)",
+    )
+    p.add_argument(
+        "--check-inferout",
+        metavar="GOLDEN",
+        help="after a guest run: FAT /inferout equals GOLDEN byte for byte, /infertmp gone",
+    )
+    p.add_argument(
         "--telapp",
         metavar="ELF",
         help="ADR-121 T4 telemetry collector ELF as FAT /telapp (opt-in; absent = image as before)",
@@ -1146,6 +1221,9 @@ def main() -> int:
         return 0
     if args.check_fat:
         check_fat(args.image)
+        return 0
+    if args.check_inferout:
+        check_inferout(args.image, args.check_inferout)
         return 0
     if args.check_telout:
         check_telout(args.image, args.check_telout)
@@ -1280,7 +1358,19 @@ def main() -> int:
             raise SystemExit(f"mkfat16: telapp ELF not found: {args.telapp}")
         with open(args.telapp, "rb") as f:
             telapp_bytes = f.read()
-    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None, telapp_bytes)
+    inferapp_bytes = None
+    if args.inferapp:
+        if not os.path.isfile(args.inferapp):
+            raise SystemExit(f"mkfat16: inferapp ELF not found: {args.inferapp}")
+        with open(args.inferapp, "rb") as f:
+            inferapp_bytes = f.read()
+    inferin_bytes = None
+    if args.inferin:
+        if not os.path.isfile(args.inferin):
+            raise SystemExit(f"mkfat16: inferin not found: {args.inferin}")
+        with open(args.inferin, "rb") as f:
+            inferin_bytes = f.read()
+    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None, telapp_bytes, inferapp_bytes, inferin_bytes)
     with open(args.image, "wb") as f:
         f.write(img)
     extra = ""
@@ -1306,6 +1396,10 @@ def main() -> int:
         extra += f" file=/workin bytes={len(workin_bytes)}"
     if telapp_bytes is not None:
         extra += f" file=/telapp bytes={len(telapp_bytes)}"
+    if inferapp_bytes is not None:
+        extra += f" file=/inferapp bytes={len(inferapp_bytes)}"
+    if inferin_bytes is not None:
+        extra += f" file=/inferin bytes={len(inferin_bytes)}"
     print(
         f"mkfat16: wrote {args.image} bytes={len(img)} "
         f"file=/probe payload={PROBE_BYTES.decode()}{extra} "

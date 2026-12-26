@@ -6,8 +6,13 @@ version = 4
 name = "ctos"
 version = "0.1.0"
 dependencies = [
+ "engine-core",
  "spin",
 ]
+
+[[package]]
+name = "engine-core"
+version = "0.1.0"
 
 [[package]]
 name = "spin"

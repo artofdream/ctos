@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 spin = "0.5.2"
+engine-core = { path = "vendor/engine-core" }
 
 [features]
 default = []

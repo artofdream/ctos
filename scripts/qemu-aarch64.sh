@@ -57,6 +57,8 @@ APP8="${CTOS_APP8_ELF:-$ROOT/target/tcp-libctos.elf}"
 # ADR-114 R2b: record app ELF (FAT /workapp) + R1 golden input (FAT /workin).
 APP9="${CTOS_APP9_ELF:-$ROOT/target/work-libctos.elf}"
 WORKIN="${CTOS_WORKIN:-$ROOT/tests/fixtures/adr114/workin}"
+INFERAPP="${CTOS_INFERAPP_ELF:-$ROOT/target/infer-libctos.elf}"
+INFERIN="${CTOS_INFERIN:-$ROOT/tests/fixtures/step4a/inferin}"
 if [ ! -f "$APP" ]; then
     echo "qemu-aarch64: missing app ELF $APP (A9 / ADR-030; cargo build publishes it)" >&2
     exit 1
@@ -97,7 +99,12 @@ if [ ! -f "$WORKIN" ]; then
     echo "qemu-aarch64: missing golden input $WORKIN (ADR-114 R1)" >&2
     exit 1
 fi
-if ! python3 "$ROOT/scripts/mkfat16.py" --app "$APP" --app2 "$APP2" --app3 "$APP3" --app4 "$APP4" --app5 "$APP5" --app6 "$APP6" --app7 "$APP7" --app8 "$APP8" --app9 "$APP9" --workin "$WORKIN" "$IMG" >/dev/null; then
+INFER_ARGS=""
+if [ -f "$INFERAPP" ] && [ -f "$INFERIN" ]; then
+    INFER_ARGS="--inferapp $INFERAPP --inferin $INFERIN"
+fi
+# shellcheck disable=SC2086
+if ! python3 "$ROOT/scripts/mkfat16.py" --app "$APP" --app2 "$APP2" --app3 "$APP3" --app4 "$APP4" --app5 "$APP5" --app6 "$APP6" --app7 "$APP7" --app8 "$APP8" --app9 "$APP9" --workin "$WORKIN" $INFER_ARGS "$IMG" >/dev/null; then
     echo "qemu-aarch64: failed to write FAT16 image $IMG" >&2
     exit 1
 fi
