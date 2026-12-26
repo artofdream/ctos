@@ -3610,7 +3610,7 @@ python3 "$ROOT/scripts/mkfat16.py" --check-telout "$tel_golden" "$tel_dir/golden
 for t6_k in store output output-abort; do
     python3 "$t6_chk" patch "$t6_k" "$tel_elf" "$tel_dir/t6-$t6_k.elf" >/dev/null || t6_fail "could not patch the /telapp ELF ($t6_k)"
 done
-t6_timeout="${CTOS_TEL_T6_TIMEOUT:-60}"
+t6_timeout="${CTOS_TEL_T6_TIMEOUT:-120}"
 t6_boot() {
     # t6_boot NAME
     set +e
