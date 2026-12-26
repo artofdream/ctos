@@ -794,15 +794,33 @@ impl Fat16 {
         if max < 2 {
             return None;
         }
-        // Cluster IDs are 2..2+max-1.
-        for c in 2..(2 + max as u16) {
-            match self.fat_entry(c) {
-                Some(0) => return Some(c),
-                Some(_) => continue,
-                None => return None,
+        // Cluster IDs are 2..2+max-1. Same range as `2..(2 + max as u16)`.
+        let end = 2u32 + (max as u16) as u32;
+        let entries = self.bps as usize / 2;
+        let mut buf = [0u8; SECTOR];
+        let mut sec_idx = 0u32;
+        // Read each FAT sector once and scan its 16-bit entries from the buffer.
+        loop {
+            // Same sector as fat_entry(): reserved + (cluster * 2) / bps.
+            let sec = self.reserved as u32 + sec_idx;
+            if !self.read_sector(sec, &mut buf) {
+                return None;
             }
+            for i in 0..entries {
+                let c = sec_idx * entries as u32 + i as u32;
+                if c < 2 {
+                    continue;
+                }
+                if c >= end {
+                    return None;
+                }
+                let off = i * 2;
+                if u16::from_le_bytes([buf[off], buf[off + 1]]) == 0 {
+                    return Some(c as u16);
+                }
+            }
+            sec_idx += 1;
         }
-        None
     }
 
     fn read_at(&self, start: u16, size: u32, off: u32, out: &mut [u8]) -> Result<usize, FsError> {
