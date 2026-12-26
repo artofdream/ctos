@@ -1057,3 +1057,179 @@ fn el0_store_to_kernel_and_ro_page_faults() {
     assert!(el0_write_faults(), "EL0 store must permission-fault on kernel data and an EL0-RO page");
     assert!(!is_active());
 }
+
+#[cfg(test)]
+core::arch::global_asm!(
+    r#"
+    .section .rodata
+    .balign 4
+    .global __el0_neon_probe_start
+    __el0_neon_probe_start:
+        // Verify EL0 sees zeroed FP/SIMD state on entry (no kernel or prior-EL0 leak).
+        mov x2, xzr
+        umov x3, v0.d[0]
+        orr x2, x2, x3
+        umov x3, v0.d[1]
+        orr x2, x2, x3
+        umov x3, v1.d[0]
+        orr x2, x2, x3
+        umov x3, v8.d[0]
+        orr x2, x2, x3
+        umov x3, v8.d[1]
+        orr x2, x2, x3
+        umov x3, v15.d[0]
+        orr x2, x2, x3
+        umov x3, v31.d[0]
+        orr x2, x2, x3
+        umov x3, v31.d[1]
+        orr x2, x2, x3
+        mrs x3, fpcr
+        orr x2, x2, x3
+        mrs x3, fpsr
+        orr x2, x2, x3
+        cbnz x2, 1f
+
+        // Execute NEON in EL0: v2 = v0 + v1 = 0x4466, plus v8 = 0x5566, v31 = 0x7788.
+        movz x4, #0x1122
+        dup v0.2d, x4
+        movz x5, #0x3344
+        dup v1.2d, x5
+        movz x6, #0x5566
+        dup v8.2d, x6
+        movz x7, #0x7788
+        dup v31.2d, x7
+        add v2.2d, v0.2d, v1.2d
+
+        // Standing syscall (SYS_YIELD = 18, immediate ABI): kernel saves/restores q0..q31, fpcr, fpsr.
+        svc #18
+
+        // Verify EL0 NEON state survived the syscall intact.
+        umov x9, v2.d[0]
+        movz x10, #0x4466
+        cmp x9, x10
+        b.ne 2f
+        umov x9, v8.d[1]
+        movz x10, #0x5566
+        cmp x9, x10
+        b.ne 3f
+        umov x9, v31.d[0]
+        movz x10, #0x7788
+        cmp x9, x10
+        b.ne 4f
+
+        // Leave non-zero poison in v0/v8/v31 and exit with status 0 (SYS_EXIT = 16).
+        mov x0, #0
+        svc #16
+    1:
+        mov x0, #10
+        svc #16
+    2:
+        mov x0, #20
+        svc #16
+    3:
+        mov x0, #30
+        svc #16
+    4:
+        mov x0, #40
+        svc #16
+    .global __el0_neon_probe_end
+    __el0_neon_probe_end:
+    "#
+);
+
+#[cfg(test)]
+#[test_case]
+fn fp_neon_el0_preserved_across_svc_and_isolated() {
+    unsafe extern "C" {
+        static __el0_neon_probe_start: u32;
+        static __el0_neon_probe_end: u32;
+    }
+    assert!(paging::user_map_ready());
+    let frames_before = frame::allocated_frames();
+    let ok = with_el0_page(|ptr, va| {
+        let start = core::ptr::addr_of!(__el0_neon_probe_start);
+        let end = core::ptr::addr_of!(__el0_neon_probe_end);
+        let nwords = unsafe { end.offset_from(start) as usize };
+        assert!(nwords > 0 && nwords * 4 <= 2048);
+        crate::pan::with_user_access(|| {
+            for i in 0..nwords {
+                unsafe {
+                    let w = core::ptr::read(start.add(i));
+                    core::ptr::write_volatile(ptr.add(i), w);
+                }
+            }
+        });
+        for i in (0..nwords).step_by(16) {
+            sync_icache(unsafe { ptr.add(i) });
+        }
+        sync_icache(unsafe { ptr.add(nwords - 1) });
+
+        let user_sp = va + 4096;
+
+        // Run 1: poison EL1 v0/v8/v15/v31 before ERET; EL0 must see all zeros,
+        // execute NEON across SYS_YIELD, and exit 0 while EL1's callee-saved v8 survives.
+        crate::syscall::reset_probe_flags();
+        install_app(va, user_sp, paging::user_ttbr0());
+        let el1_v8_after: u64;
+        unsafe {
+            core::arch::asm!(
+                "movz x9, #0xbeef",
+                "dup v0.2d, x9",
+                "movz x10, #0xcafe",
+                "dup v8.2d, x10",
+                "movz x11, #0xdead",
+                "dup v15.2d, x11",
+                "movz x12, #0xf00d",
+                "dup v31.2d, x12",
+                out("x9") _,
+                out("x10") _,
+                out("x11") _,
+                out("x12") _,
+                out("v0") _,
+                out("v8") _,
+                out("v15") _,
+                out("v31") _,
+            );
+            exception::eret_to_el0_masked(black_box(va), 0, user_sp);
+            core::arch::asm!(
+                "umov {v}, v8.d[0]",
+                v = out(reg) el1_v8_after,
+            );
+        }
+        if is_active() {
+            clear_active();
+            return false;
+        }
+        assert!(crate::syscall::exit_seen(), "Run 1 must SYS_EXIT");
+        assert_eq!(
+            crate::syscall::last_exit_status(),
+            0,
+            "Run 1 NEON check failed (10=entry leak, 20/30/40=svc clobber)"
+        );
+        assert_eq!(
+            el1_v8_after, 0xcafe,
+            "EL1 callee-saved v8 must survive EL0 NEON run"
+        );
+
+        // Run 2: immediately after Run 1 left poison in v0/v8/v31, Run 2 must
+        // see all zeros on entry (proving zero cross-app EL0->EL0 FP/SIMD leak).
+        crate::syscall::reset_probe_flags();
+        install_app(va, user_sp, paging::user_ttbr0());
+        unsafe {
+            exception::eret_to_el0_masked(black_box(va), 0, user_sp);
+        }
+        if is_active() {
+            clear_active();
+            return false;
+        }
+        assert!(crate::syscall::exit_seen(), "Run 2 must SYS_EXIT");
+        assert_eq!(
+            crate::syscall::last_exit_status(),
+            0,
+            "Run 2 saw non-zero FP/SIMD state from Run 1 (cross-app leak!)"
+        );
+        true
+    });
+    assert!(ok);
+    assert_eq!(frames_before, frame::allocated_frames());
+}

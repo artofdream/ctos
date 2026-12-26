@@ -139,3 +139,9 @@ fat-unlink-cut-cue = []
 # 'fatcut: reclaim-first-sector-written' and spin until the host kills QEMU.
 # Default build unchanged.
 orphan-reclaim-cut-cue = []
+
+# Step 4b (ADR-123): optimize vendored engine-core in dev/test builds so
+# AArch64 NEON intrinsics inline into real vector instructions and QEMU TCG
+# cargo test finishes inside the smoke test timeout (raised to 360 s for Step 4b).
+[profile.dev.package.engine-core]
+opt-level = 2

@@ -22,6 +22,9 @@ pub const PATH_MAX: usize = 16;
 pub const MEMFS_FILE_MAX: usize = 1024;
 /// Per-file cap for FAT16 (streamed in 512-byte sectors; ADR-115).
 pub const FAT_FILE_MAX: usize = 65_536;
+/// Step 4b (ADR-123): bounded read-only model file cap on FAT16 (512 KiB).
+/// Writable/general FAT16 paths keep `FAT_FILE_MAX` (64 KiB, ADR-115).
+pub const FAT_RO_MODEL_MAX: usize = 512 * 1024;
 /// Legacy alias for the memfs per-file cap (`MEMFS_FILE_MAX`).
 #[allow(dead_code)]
 pub const FILE_MAX: usize = MEMFS_FILE_MAX;

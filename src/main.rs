@@ -78,6 +78,13 @@ global_asm!(
     .section .text.boot, "ax"
     .global _start
     _start:
+        // Step 4b (ADR-123): enable EL1/EL0 FP/SIMD (CPACR_EL1.FPEN = 0b11)
+        // before any Rust code executes.
+        mrs x0, cpacr_el1
+        orr x0, x0, #(3 << 20)
+        msr cpacr_el1, x0
+        isb
+
         ldr x0, =__stack_top
         mov sp, x0
 
