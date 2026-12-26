@@ -18,7 +18,7 @@ pub const VIRT_RAM_BASE: u64 = 0x4000_0000;
 pub const VIRT_RAM_SIZE: u64 = 128 * 1024 * 1024;
 
 /// Recycle this many freed frames. Overflow leaks — honest for M7.
-const FREE_STACK: usize = 16;
+const FREE_STACK: usize = 512;
 
 unsafe extern "C" {
     static __kernel_end: u8;

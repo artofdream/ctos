@@ -61,6 +61,9 @@ pub(crate) const DEFAULT_APP_MAX_HANDLES: u32 = syscall::DEFAULT_APP_MAX_HANDLES
 pub(crate) const DEFAULT_APP_MAX_CPU_TICKS: u64 = 200;
 /// Step 4b (ADR-123): bounded EL0 CPU tick budget for inference apps (10x default).
 pub(crate) const INFER_APP_MAX_CPU_TICKS: u64 = 2_000;
+/// Step 4b follow-up (ADR-124): bounded EL0 LM page & CPU caps.
+pub(crate) const LM_APP_MAX_PAGES: usize = 352;
+pub(crate) const LM_APP_MAX_CPU_TICKS: u64 = INFER_APP_MAX_CPU_TICKS;
 pub(crate) const DEFAULT_APP_MAX_OUTPUT_BYTES: u64 = syscall::DEFAULT_APP_MAX_OUTPUT_BYTES;
 
 /// ADR-114 R4b / R4c: explicit per-app resource limits enforced by the loader
@@ -75,6 +78,8 @@ pub(crate) struct AppLimits {
     pub max_cpu_ticks: u64,
     /// Max cumulative bytes written across all SYS_FS_WRITE calls (FAT16 + memfs).
     pub max_output_bytes: u64,
+    /// ADR-124 opt-in: allow mapping into the bounded EL0 LM slots (lm-ro/text/rw/model).
+    pub allow_lm_slots: bool,
 }
 
 impl AppLimits {
@@ -84,6 +89,7 @@ impl AppLimits {
             max_handles: DEFAULT_APP_MAX_HANDLES,
             max_cpu_ticks: DEFAULT_APP_MAX_CPU_TICKS,
             max_output_bytes: DEFAULT_APP_MAX_OUTPUT_BYTES,
+            allow_lm_slots: false,
         }
     }
 
@@ -95,6 +101,19 @@ impl AppLimits {
             max_handles: DEFAULT_APP_MAX_HANDLES,
             max_cpu_ticks: INFER_APP_MAX_CPU_TICKS,
             max_output_bytes: DEFAULT_APP_MAX_OUTPUT_BYTES,
+            allow_lm_slots: false,
+        }
+    }
+
+    /// Step 4b follow-up (ADR-124): bounded opt-in limits for the EL0 tiny LM
+    /// (/lmapp + read-only GGUF model mapped at LM_MODEL_VA).
+    pub(crate) const fn lm_limits() -> Self {
+        Self {
+            max_pages: LM_APP_MAX_PAGES,
+            max_handles: DEFAULT_APP_MAX_HANDLES,
+            max_cpu_ticks: LM_APP_MAX_CPU_TICKS,
+            max_output_bytes: DEFAULT_APP_MAX_OUTPUT_BYTES,
+            allow_lm_slots: true,
         }
     }
 }
@@ -860,6 +879,246 @@ pub(crate) fn run_image_status_with_limits(elf: &[u8], limits: AppLimits) -> Opt
         syscall::kill_app();
     }
     teardown(&pages, Some((stack_va, stack_pa)));
+    if el0::is_active() {
+        el0::clear_active();
+        return None;
+    }
+    if !syscall::exit_seen() || syscall::app_killed() {
+        return None;
+    }
+    Some(syscall::last_exit_status())
+}
+
+
+/// Step 4b follow-up (ADR-124): bounded EL0 LM page-slot validator.
+/// Permits RO only in lm-ro, XO text only in lm-text, and RW only in lm-rw
+/// below the 16 KiB user stack. Never permits W+X or standard 3-page slots.
+fn lm_page_slot_ok(va: u64, perm: Perm) -> bool {
+    let stack_lo = paging::LM_STACK_TOP - (paging::LM_STACK_PAGES as u64) * PAGE;
+    match perm {
+        Perm::Ro => va >= paging::LM_RO_VA && va < paging::LM_RO_END,
+        Perm::Exec => va >= paging::LM_TEXT_VA && va < paging::LM_TEXT_END,
+        Perm::Rw => va >= paging::LM_RW_VA && va < stack_lo,
+    }
+}
+
+fn teardown_vec(pages: &[MappedPage]) {
+    for m in pages {
+        let _ = paging::unmap_page(m.va);
+        frame::free(m.pa);
+    }
+}
+
+fn plan_lm_pages(img: &Image) -> Result<Vec<(u64, Perm)>, ParseError> {
+    let mut plan: Vec<(u64, Perm)> = Vec::new();
+    for i in 0..img.nseg {
+        let seg = img.segs[i];
+        let perm = perm_of(seg.flags)?;
+        let start = seg.vaddr & !0xfff;
+        let end = (seg.vaddr + seg.memsz + PAGE - 1) & !0xfff;
+        let mut va = start;
+        while va < end {
+            if let Some(slot) = plan.iter_mut().find(|(pva, _)| *pva == va) {
+                slot.1 = combine_perm(slot.1, perm)?;
+            } else {
+                plan.push((va, perm));
+            }
+            va += PAGE;
+        }
+    }
+    for &(va, perm) in &plan {
+        if !lm_page_slot_ok(va, perm) {
+            return Err(ParseError::OffSlot);
+        }
+    }
+    Ok(plan)
+}
+
+fn load_lm_image(
+    elf: &[u8],
+    img: &Image,
+    model_bytes: &[u8],
+    limits: AppLimits,
+) -> Result<(u64, Vec<MappedPage>), ()> {
+    APP_PAGE_LIMIT_NEED.store(0, Ordering::SeqCst);
+    APP_PAGE_LIMIT_MAX.store(0, Ordering::SeqCst);
+    if !limits.allow_lm_slots {
+        return Err(());
+    }
+    if model_bytes.is_empty() || model_bytes.len() > crate::vfs::FAT_RO_MODEL_MAX {
+        return Err(());
+    }
+    let Ok(plan) = plan_lm_pages(img) else {
+        return Err(());
+    };
+    let model_pages = (model_bytes.len() + PAGE as usize - 1) / PAGE as usize;
+    let total_frames = plan.len() + paging::LM_STACK_PAGES + model_pages;
+    if limits.max_pages > 0 && total_frames > limits.max_pages {
+        APP_PAGE_LIMIT_NEED.store(total_frames, Ordering::SeqCst);
+        APP_PAGE_LIMIT_MAX.store(limits.max_pages, Ordering::SeqCst);
+        let mut u = uart::raw();
+        let _ = writeln!(
+            u,
+            "el0: app-limit kind=pages need={} max={}",
+            total_frames, limits.max_pages
+        );
+        return Err(());
+    }
+
+    let mut pages: Vec<MappedPage> = Vec::with_capacity(total_frames);
+
+    // 1. Allocate & map ELF PT_LOAD pages (lm-ro, lm-text XO, lm-rw).
+    for (page_va, perm) in plan {
+        let Some(pa) = frame::alloc() else {
+            teardown_vec(&pages);
+            return Err(());
+        };
+        unsafe {
+            core::ptr::write_bytes(paging::frame_cpu_va(pa) as *mut u8, 0, PAGE as usize);
+        }
+        if !map_perm(page_va, pa, perm) {
+            frame::free(pa);
+            teardown_vec(&pages);
+            return Err(());
+        }
+        pages.push(MappedPage {
+            va: page_va,
+            pa,
+            perm,
+        });
+    }
+
+    // Copy segment bytes into mapped frames (page-by-page for speed).
+    for i in 0..img.nseg {
+        let seg = img.segs[i];
+        let mut off = 0u64;
+        while off < seg.filesz {
+            let dest = seg.vaddr + off;
+            let page_va = dest & !0xfff;
+            let in_page = (dest & 0xfff) as usize;
+            let take = core::cmp::min((seg.filesz - off) as usize, PAGE as usize - in_page);
+            let Some(m) = pages.iter().find(|p| p.va == page_va) else {
+                teardown_vec(&pages);
+                return Err(());
+            };
+            let src_start = (seg.offset + off) as usize;
+            let dst = paging::frame_cpu_va(m.pa) as *mut u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    elf.as_ptr().add(src_start),
+                    dst.add(in_page),
+                    take,
+                );
+            }
+            off += take as u64;
+        }
+    }
+
+    let entry_page = img.entry & !0xfff;
+    let Some(entry_m) = pages.iter().find(|p| p.va == entry_page) else {
+        teardown_vec(&pages);
+        return Err(());
+    };
+    if entry_m.perm != Perm::Exec {
+        teardown_vec(&pages);
+        return Err(());
+    }
+    for m in &pages {
+        if m.perm == Perm::Exec {
+            sync_range(paging::frame_cpu_va(m.pa) as *const u8, PAGE as usize);
+            crate::pan::with_user_access(|| sync_range(m.va as *const u8, PAGE as usize));
+        }
+    }
+
+    // 2. Allocate & map 16 KiB EL0 user stack at top of lm-rw (EL0-RW + NX).
+    let stack_lo = paging::LM_STACK_TOP - (paging::LM_STACK_PAGES as u64) * PAGE;
+    for s in 0..paging::LM_STACK_PAGES {
+        let va = stack_lo + (s as u64) * PAGE;
+        let Some(pa) = frame::alloc() else {
+            teardown_vec(&pages);
+            return Err(());
+        };
+        unsafe {
+            core::ptr::write_bytes(paging::frame_cpu_va(pa) as *mut u8, 0, PAGE as usize);
+        }
+        if !paging::map_el0_rw(va, pa) {
+            frame::free(pa);
+            teardown_vec(&pages);
+            return Err(());
+        }
+        pages.push(MappedPage {
+            va,
+            pa,
+            perm: Perm::Rw,
+        });
+    }
+
+    // 3. Allocate & map read-only GGUF model pages at lm-model (EL0-RO + NX).
+    for p in 0..model_pages {
+        let va = paging::LM_MODEL_VA + (p as u64) * PAGE;
+        if va >= paging::LM_MODEL_END {
+            teardown_vec(&pages);
+            return Err(());
+        }
+        let Some(pa) = frame::alloc() else {
+            teardown_vec(&pages);
+            return Err(());
+        };
+        let dst = paging::frame_cpu_va(pa) as *mut u8;
+        unsafe {
+            core::ptr::write_bytes(dst, 0, PAGE as usize);
+        }
+        let start = p * PAGE as usize;
+        let take = core::cmp::min(PAGE as usize, model_bytes.len() - start);
+        unsafe {
+            core::ptr::copy_nonoverlapping(model_bytes.as_ptr().add(start), dst, take);
+        }
+        if !paging::map_el0_ro(va, pa) {
+            frame::free(pa);
+            teardown_vec(&pages);
+            return Err(());
+        }
+        pages.push(MappedPage {
+            va,
+            pa,
+            perm: Perm::Ro,
+        });
+    }
+
+    Ok((img.entry, pages))
+}
+
+/// Step 4b follow-up (ADR-124): run the opt-in EL0 tiny LM binary with a
+/// kernel-mapped read-only GGUF model at LM_MODEL_VA (model_len in x0).
+/// Returns Some(exit_status) on clean SYS_EXIT, or None on load/fault/kill.
+pub(crate) fn run_lm_image_status(
+    elf: &[u8],
+    model_bytes: &[u8],
+    limits: AppLimits,
+) -> Option<u64> {
+    if el0::is_active() || !paging::user_map_ready() {
+        return None;
+    }
+    let img = parse_elf64(elf).ok()?;
+    syscall::reset_probe_flags();
+    syscall::clear_last_uart_bytes();
+    let (entry, pages) = load_lm_image(elf, &img, model_bytes, limits).ok()?;
+    let user_sp = paging::LM_STACK_TOP;
+    el0::install_app(entry, user_sp, paging::user_ttbr0());
+    el0::arm_app_cpu_budget(limits.max_cpu_ticks);
+    syscall::app_run_begin();
+    syscall::set_app_handle_limit(limits.max_handles);
+    syscall::set_app_output_limit(limits.max_output_bytes);
+    timer::arm_app_tick();
+    unsafe {
+        exception::eret_to_el0(black_box(entry), model_bytes.len() as u64, user_sp);
+    }
+    timer::stop();
+    el0::disarm_app_cpu_budget();
+    if exception::serror_at_el0_return() {
+        syscall::kill_app();
+    }
+    teardown_vec(&pages);
     if el0::is_active() {
         el0::clear_active();
         return None;

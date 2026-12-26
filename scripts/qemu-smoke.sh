@@ -675,11 +675,12 @@ echo "qemu-smoke: A2/A3 do not include_bytes! hello-libctos (slot.rs probe-only 
 img="${CTOS_BLK_IMAGE:-$ROOT/target/fat16.img}"
 # ADR-114 R2d: the smoke image starts with a stale /worktmp and a stale complete /workout.
 inferapp="${CTOS_INFERAPP_ELF:-$ROOT/target/infer-libctos.elf}"
+lmapp="${CTOS_LMAPP_ELF:-$ROOT/target/lm-libctos.elf}"
 inferin="${CTOS_INFERIN:-$ROOT/tests/fixtures/step4a/inferin}"
 inferout_golden="$ROOT/tests/fixtures/step4a/inferout"
 modelq4="${CTOS_MODELQ4:-$ROOT/tests/fixtures/step4b/tiny_lm_q4_0.gguf}"
 modelq8="${CTOS_MODELQ8:-$ROOT/tests/fixtures/step4b/tiny_lm_q8_0.gguf}"
-python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --inferapp "$inferapp" --inferin "$inferin" --modelq4 "$modelq4" --modelq8 "$modelq8" --stale-work "$img"
+python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --inferapp "$inferapp" --inferin "$inferin" --modelq4 "$modelq4" --modelq8 "$modelq8" --lmapp "$lmapp" --stale-work "$img"
 python3 "$ROOT/scripts/mkfat16.py" --check --require-app --require-app2 --require-app3 --require-app4 --require-app5 --require-app6 --require-app7 --require-app8 --require-app9 "$img"
 export CTOS_BLK_IMAGE="$img"
 export CTOS_APP_ELF="$app"
@@ -1636,6 +1637,19 @@ for need in "infer4b: fp fpen=1 simd=simd-neon" "infer4b: ok model=/modelq4 byte
     fi
 done
 echo "qemu-smoke: Step 4b FP/NEON + FAT16 RO model (/modelq4, 111520 B) simd-neon parity ok"
+
+# Step 4b follow-up (ADR-124): EL0 tiny LM (/lmapp + /modelq4) simd-neon parity.
+if grep -E -q "lmapp: fail|lm: fail" "$log"; then
+    echo "qemu-smoke: saw EL0 tiny LM failure marker on serial (qemu exit $qemu_ec)" >&2
+    exit 1
+fi
+for need in "libctos: lm-hi" "lm: ok t=224,224,221,221,221,221 l=0x" " b=143264" "lmapp: ok model=/modelq4 bytes=111520 backend=simd-neon tokens=224,224,221,221,221,221 " " budget=143264 " " parity=exact"; do
+    if ! grep -F -q "$need" "$log"; then
+        echo "qemu-smoke: missing $need on serial (ADR-124 EL0 tiny LM, qemu exit $qemu_ec)" >&2
+        exit 1
+    fi
+done
+echo "qemu-smoke: ADR-124 EL0 tiny LM (/lmapp + /modelq4, 111520 B) simd-neon parity ok"
 # Fail-closed negatives: the compare must catch a one-byte corruption and a
 # missing trailer (incomplete output), or it proves nothing.
 work_bad=$(mktemp)
@@ -2014,7 +2028,7 @@ for re in '^el0-reach: live k=[1-9][0-9]* u=[1-9][0-9]* a=[0-9]+ h=0 pages=[1-9]
           '^el0-reach: neg ttbr1 caught va=0xffffff8000100000 roots=h why=ttbr1[[:space:]]*$' \
           '^el0-reach: neg el0-wx caught va=0x80002000 roots=k,u why=el0-wx[[:space:]]*$' \
           '^el0-reach: neg clean[[:space:]]*$' \
-          '^el0-reach: ok allow=app-hdr\[0x80000000,0x80001000\),app-text\[0x80002000,0x80003000\),crt-stack-pan\[0x80003000,0x80004000\),user-stack\[0x80007000,0x80008000\),store-ro\[0x80009000,0x8000a000\)[[:space:]]*$' \
+          '^el0-reach: ok allow=app-hdr\[0x80000000,0x80001000\),app-text\[0x80002000,0x80003000\),crt-stack-pan\[0x80003000,0x80004000\),user-stack\[0x80007000,0x80008000\),store-ro\[0x80009000,0x8000a000\),lm-ro\[0x80010000,0x80020000\),lm-text\[0x80020000,0x80050000\),lm-rw\[0x80050000,0x800f0000\),lm-model\[0x800f0000,0x80170000\)[[:space:]]*$' \
           '^el0: write-fault kernel va=(0xffffff80[0-9a-f]+) esr=0x9200004[def] far=\1 ec=0x24 wnr=1 dfsc=perm-l[123][[:space:]]*$' \
           '^el0: write-fault user-ro va=0x80009000 esr=0x9200004[def] far=0x80009000 ec=0x24 wnr=1 dfsc=perm-l[123][[:space:]]*$' \
           '^el0: write-ok kernel,user-ro[[:space:]]*$'; do

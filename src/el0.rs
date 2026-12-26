@@ -1233,3 +1233,190 @@ fn fp_neon_el0_preserved_across_svc_and_isolated() {
     assert!(ok);
     assert_eq!(frames_before, frame::allocated_frames());
 }
+
+
+#[cfg(test)]
+core::arch::global_asm!(
+    r#"
+    .section .rodata
+    .balign 4
+    .global __el0_neon_irq_probe_start
+    __el0_neon_irq_probe_start:
+        // 1. Verify zeroed FP/SIMD state on entry (q0, q7, q8, q15, q16, q31, fpcr, fpsr).
+        mov x2, xzr
+        umov x3, v0.d[0]
+        orr x2, x2, x3
+        umov x3, v7.d[1]
+        orr x2, x2, x3
+        umov x3, v8.d[0]
+        orr x2, x2, x3
+        umov x3, v15.d[1]
+        orr x2, x2, x3
+        umov x3, v16.d[0]
+        orr x2, x2, x3
+        umov x3, v31.d[1]
+        orr x2, x2, x3
+        mrs x3, fpcr
+        orr x2, x2, x3
+        mrs x3, fpsr
+        orr x2, x2, x3
+        cbnz x2, 1f
+
+        // 2. Load distinct 128-bit sentinel patterns across q0..q31 plus non-zero FPCR & FPSR.
+        movz x4, #0x1001
+        dup v0.2d, x4
+        movz x4, #0x1002
+        dup v1.2d, x4
+        movz x4, #0x1007
+        dup v7.2d, x4
+        movz x4, #0x1008
+        dup v8.2d, x4
+        movz x4, #0x100f
+        dup v15.2d, x4
+        movz x4, #0x1010
+        dup v16.2d, x4
+        movz x4, #0x1017
+        dup v23.2d, x4
+        movz x4, #0x101f
+        dup v31.2d, x4
+        // FPCR: RMode = 0b01 (RP, bit 22 = 0x0040_0000).
+        movz x4, #0x0040, lsl #16
+        msr fpcr, x4
+        // FPSR: IOC | IXC = 0x11.
+        movz x4, #0x0011
+        msr fpsr, x4
+
+        // 3. Trap via SYS_YIELD (EL1 actively clobbers v0..v7, v16..v31, fpcr, fpsr).
+        svc #18
+
+        // 4. Spin long enough for >= 2 CNTP timer IRQs (~25 ms) while IRQs are enabled;
+        //    EL1 IRQ handler also actively clobbers v0..v7, v16..v31, fpcr, fpsr.
+        mrs x5, cntfrq_el0
+        lsr x5, x5, #5          // ~31 ms (cntfrq / 32)
+        mrs x6, cntpct_el0
+        add x6, x6, x5
+    5:
+        mrs x7, cntpct_el0
+        cmp x7, x6
+        b.lo 5b
+
+        // 5. Verify EVERY sentinel survived both SYS_YIELD and timer IRQs intact.
+        umov x9, v0.d[0]
+        movz x10, #0x1001
+        cmp x9, x10
+        b.ne 2f
+        umov x9, v1.d[1]
+        movz x10, #0x1002
+        cmp x9, x10
+        b.ne 2f
+        umov x9, v7.d[0]
+        movz x10, #0x1007
+        cmp x9, x10
+        b.ne 2f
+        umov x9, v8.d[1]
+        movz x10, #0x1008
+        cmp x9, x10
+        b.ne 2f
+        umov x9, v15.d[0]
+        movz x10, #0x100f
+        cmp x9, x10
+        b.ne 2f
+        umov x9, v16.d[1]
+        movz x10, #0x1010
+        cmp x9, x10
+        b.ne 2f
+        umov x9, v23.d[0]
+        movz x10, #0x1017
+        cmp x9, x10
+        b.ne 2f
+        umov x9, v31.d[1]
+        movz x10, #0x101f
+        cmp x9, x10
+        b.ne 2f
+        mrs x9, fpcr
+        movz x10, #0x0040, lsl #16
+        cmp x9, x10
+        b.ne 3f
+        mrs x9, fpsr
+        movz x10, #0x0011
+        cmp x9, x10
+        b.ne 4f
+
+        mov x0, #0
+        svc #16
+    1:
+        mov x0, #10
+        svc #16
+    2:
+        mov x0, #20
+        svc #16
+    3:
+        mov x0, #30
+        svc #16
+    4:
+        mov x0, #40
+        svc #16
+    .global __el0_neon_irq_probe_end
+    __el0_neon_irq_probe_end:
+    "#
+);
+
+#[cfg(test)]
+#[test_case]
+fn fp_neon_el0_preserved_across_timer_irq_and_svc() {
+    unsafe extern "C" {
+        static __el0_neon_irq_probe_start: u32;
+        static __el0_neon_irq_probe_end: u32;
+    }
+    assert!(paging::user_map_ready());
+    crate::timer::enable_el0_cntpct();
+    let frames_before = frame::allocated_frames();
+    let ok = with_el0_page(|ptr, va| {
+        let start = core::ptr::addr_of!(__el0_neon_irq_probe_start);
+        let end = core::ptr::addr_of!(__el0_neon_irq_probe_end);
+        let nwords = unsafe { end.offset_from(start) as usize };
+        assert!(nwords > 0 && nwords * 4 <= 2048);
+        crate::pan::with_user_access(|| {
+            for i in 0..nwords {
+                unsafe {
+                    let w = core::ptr::read(start.add(i));
+                    core::ptr::write_volatile(ptr.add(i), w);
+                }
+            }
+        });
+        for i in (0..nwords).step_by(16) {
+            sync_icache(unsafe { ptr.add(i) });
+        }
+        sync_icache(unsafe { ptr.add(nwords - 1) });
+
+        let user_sp = va + 4096;
+        crate::syscall::reset_probe_flags();
+        install_app(va, user_sp, paging::user_ttbr0());
+        arm_app_cpu_budget(200);
+        exception::set_test_clobber_el1_fp(true);
+        crate::timer::arm_app_tick();
+        unsafe {
+            exception::eret_to_el0(black_box(va), 0, user_sp);
+        }
+        crate::timer::stop();
+        exception::set_test_clobber_el1_fp(false);
+        disarm_app_cpu_budget();
+        if is_active() {
+            clear_active();
+            return false;
+        }
+        let ticks = app_cpu_ticks_used();
+        let clobbers = exception::test_clobber_el1_fp_count();
+        assert!(crate::syscall::exit_seen(), "must SYS_EXIT cleanly");
+        assert_eq!(
+            crate::syscall::last_exit_status(),
+            0,
+            "EL0 FP/NEON/FPCR/FPSR corrupted across SVC/timer IRQ (10=entry, 20=vec, 30=fpcr, 40=fpsr)"
+        );
+        assert!(ticks >= 2, "expected >= 2 timer IRQs during EL0 spin, got {}", ticks);
+        assert!(clobbers >= 3, "expected >= 3 EL1 FP clobbers (1 SVC + >=2 IRQs), got {}", clobbers);
+        true
+    });
+    assert!(ok);
+    assert_eq!(frames_before, frame::allocated_frames());
+}

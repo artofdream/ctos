@@ -303,6 +303,14 @@ def prepare_fat16(root: str) -> str:
             if os.path.isfile(os.environ.get("CTOS_MODELQ8") or os.path.join(root, "tests", "fixtures", "step4b", "tiny_lm_q8_0.gguf"))
             else []
         )
+        + (
+            [
+                "--lmapp",
+                os.environ.get("CTOS_LMAPP_ELF") or os.path.join(root, "target", "lm-libctos.elf"),
+            ]
+            if os.path.isfile(os.environ.get("CTOS_LMAPP_ELF") or os.path.join(root, "target", "lm-libctos.elf"))
+            else []
+        )
         + shlex.split(os.environ.get("CTOS_MKFAT16_EXTRA", "")),
         stdout=subprocess.DEVNULL,
     )

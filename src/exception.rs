@@ -1192,6 +1192,51 @@ pub fn el0_returns() -> u64 {
 
 /// Step 4b (ADR-123): true when CPACR_EL1.FPEN (bits 21:20) == 0b11,
 /// enabling hardware FP/NEON in both EL1 and EL0 without trapping.
+#[cfg(test)]
+static TEST_CLOBBER_EL1_FP: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static TEST_CLOBBER_EL1_FP_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub fn set_test_clobber_el1_fp(enable: bool) {
+    TEST_CLOBBER_EL1_FP.store(enable, Ordering::SeqCst);
+    if enable {
+        TEST_CLOBBER_EL1_FP_COUNT.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub fn test_clobber_el1_fp_count() -> u64 {
+    TEST_CLOBBER_EL1_FP_COUNT.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub fn maybe_clobber_el1_fp() {
+    if !TEST_CLOBBER_EL1_FP.load(Ordering::Relaxed) {
+        return;
+    }
+    TEST_CLOBBER_EL1_FP_COUNT.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        core::arch::asm!(
+            "movz x9, #0xbad1",
+            "dup v0.2d, x9", "dup v1.2d, x9", "dup v2.2d, x9", "dup v3.2d, x9",
+            "dup v4.2d, x9", "dup v5.2d, x9", "dup v6.2d, x9", "dup v7.2d, x9",
+            "dup v16.2d, x9", "dup v17.2d, x9", "dup v18.2d, x9", "dup v19.2d, x9",
+            "dup v20.2d, x9", "dup v21.2d, x9", "dup v22.2d, x9", "dup v23.2d, x9",
+            "dup v24.2d, x9", "dup v25.2d, x9", "dup v26.2d, x9", "dup v27.2d, x9",
+            "dup v28.2d, x9", "dup v29.2d, x9", "dup v30.2d, x9", "dup v31.2d, x9",
+            "msr fpcr, xzr", "msr fpsr, xzr",
+            out("x9") _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+            out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+            out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+        );
+    }
+}
+
 pub fn fpen_enabled() -> bool {
     let v: u64;
     unsafe {
@@ -2044,6 +2089,8 @@ pub extern "C" fn handle_irq_lower_el(ctx: &mut ExceptionContext) {
             return_from_el0(ctx);
             return;
         }
+        #[cfg(test)]
+        maybe_clobber_el1_fp();
         stay_at_el0(ctx);
         return;
     }
