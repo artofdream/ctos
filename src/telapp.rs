@@ -8,11 +8,15 @@
 //! fail-closed path. Not "has networking", not "has sockets".
 
 use alloc::vec::Vec;
+#[cfg(not(any(feature = "telsoak-100", feature = "telsoak-1000")))]
 use core::fmt::Write;
 
 use crate::fat;
+#[cfg(not(any(feature = "telsoak-100", feature = "telsoak-1000")))]
 use crate::loader;
+#[cfg(not(any(feature = "telsoak-100", feature = "telsoak-1000")))]
 use crate::timer;
+#[cfg(not(any(feature = "telsoak-100", feature = "telsoak-1000")))]
 use crate::uart;
 
 include!(concat!(env!("OUT_DIR"), "/tel_libctos_meta.rs"));
@@ -31,7 +35,7 @@ pub(crate) fn read_slot() -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn binding_is_free() -> bool {
+pub(crate) fn binding_is_free() -> bool {
     let r = crate::udpin::el0_bind(9000);
     crate::udpin::release_binding();
     r == crate::udpin::BIND_HANDLE
@@ -39,7 +43,7 @@ fn binding_is_free() -> bool {
 
 /// Number of PT_LOAD pages in the ELF (the loader maps one frame per page),
 /// or None if it cannot be read.
-fn pt_load_pages(elf: &[u8]) -> Option<usize> {
+pub(crate) fn pt_load_pages(elf: &[u8]) -> Option<usize> {
     let rd16 = |o: usize| -> Option<u64> { Some(u16::from_le_bytes(elf.get(o..o + 2)?.try_into().ok()?) as u64) };
     let rd32 = |o: usize| -> Option<u64> { Some(u32::from_le_bytes(elf.get(o..o + 4)?.try_into().ok()?) as u64) };
     let rd64 = |o: usize| -> Option<u64> { Some(u64::from_le_bytes(elf.get(o..o + 8)?.try_into().ok()?)) };
@@ -72,6 +76,12 @@ fn pt_load_pages(elf: &[u8]) -> Option<usize> {
 
 /// Runs /telapp if the slot exists. Absent slot: nothing to do (true).
 pub fn observe_probe() -> bool {
+    #[cfg(any(feature = "telsoak-100", feature = "telsoak-1000"))]
+    {
+        crate::telsoak::observe_probe()
+    }
+    #[cfg(not(any(feature = "telsoak-100", feature = "telsoak-1000")))]
+    {
     if !crate::paging::mmu_enabled() || !crate::paging::user_map_ready() || !fat::mounted() {
         return true;
     }
@@ -108,4 +118,5 @@ pub fn observe_probe() -> bool {
         uart::write_str_raw("telapp: probe missed\n");
     }
     ok
+    }
 }

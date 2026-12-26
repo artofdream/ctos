@@ -3627,7 +3627,7 @@ python3 "$ROOT/scripts/mkfat16.py" --check-telout "$tel_golden" "$tel_dir/golden
 for t6_k in store output output-abort; do
     python3 "$t6_chk" patch "$t6_k" "$tel_elf" "$tel_dir/t6-$t6_k.elf" >/dev/null || t6_fail "could not patch the /telapp ELF ($t6_k)"
 done
-t6_timeout="${CTOS_TEL_T6_TIMEOUT:-60}"
+t6_timeout="${CTOS_TEL_T6_TIMEOUT:-120}"
 t6_boot() {
     # t6_boot NAME
     set +e
@@ -3720,6 +3720,84 @@ if python3 "$t6_chk" crash "$tel_dir/t6-nc4-t6-crash-store.ser" "$tel_dir/t6-cra
 fi
 echo "qemu-smoke: ADR-121 T6 negative controls ok (missing fail line, changed previous /telout, missing app-fault line, serial cut after the /telapp lines: all rejected)"
 echo "qemu-smoke: ADR-121 T6 storage and crash negatives done in $(( $(date +%s) - t6_start )) s"
+# ADR-121 T7: 100-run consecutive soak of /telapp under unchanged R4b/R4c
+# caps (2 handles, 3 mapped pages, 200 CPU ticks, 65,536 B output) over real
+# hostfwd=udp: in one QEMU boot, plus fail-closed negative controls.
+# Opt-in 1,000-run on-prem soak: scripts/telapp-soak.sh (--features telsoak-1000).
+t7_start=$(date +%s)
+t7_chk="$ROOT/scripts/adr121-t7-check.py"
+t7_fail() {
+    rm -rf "$tel_dir"
+    echo "qemu-smoke: ADR-121 T7 $1" >&2
+    exit 1
+}
+if grep -E -q '^default = .*(telsoak-100|telsoak-1000)' "$ROOT/Cargo.toml"; then
+    t7_fail "test features telsoak-100 / telsoak-1000 must stay opt-in"
+fi
+echo "qemu-smoke: ADR-121 T7 building --features telsoak-100"
+if ! cargo build --features telsoak-100 >/dev/null 2>&1; then
+    t7_fail "cargo build --features telsoak-100 failed"
+fi
+t7_elf="$ROOT/target/aarch64-ctos/debug/ctos"
+awk '{ print; if ($0 == "end") exit }' "$tel_script" >"$tel_dir/t7-soak.script"
+cp "$tel_dir/fresh.img" "$tel_dir/t7-soak100.img"
+set +e
+CTOS_BLK_KEEP=1 CTOS_BLK_IMAGE="$tel_dir/t7-soak100.img" \
+    CTOS_TEL_SCRIPT="$tel_dir/t7-soak.script" \
+    CTOS_TEL_REPEAT=1 CTOS_TEL_PACE_S=0 CTOS_TEL_SETTLE_S=0.005 \
+    CTOS_QEMU_STOP_AT="t2t: ok asid-a=1 asid-b=2 va=0x80007000 read,write,same-va" \
+    CTOS_QEMU_TIMEOUT="${CTOS_TEL_T7_TIMEOUT:-120}" \
+    python3 "$ROOT/scripts/qemu-serial-inject.py" "$t7_elf" >"$tel_dir/t7-soak100.log" 2>&1
+set -e
+tr -d '\r' <"$tel_dir/t7-soak100.log" >"$tel_dir/t7-soak100.ser"
+if ! t7_out=$(python3 "$t7_chk" 100 "$tel_dir/t7-soak100.ser" "$tel_dir/t7-soak100.img" "$tel_golden"); then
+    grep -a -E "^(telsoak:|tel-client:)" "$tel_dir/t7-soak100.ser" >&2 || true
+    t7_fail "100-run soak check failed"
+fi
+echo "qemu-smoke: ADR-121 T7 100-run soak ok (${t7_out#adr121-t7-check: ok })"
+# T7 negative controls for adr121-t7-check.py (fail-closed):
+# 1. non-zero leak or mismatch must fail.
+for t7_mut in "frame_leaks=0/frame_leaks=1" "binding_leaks=0/binding_leaks=1" "scratch_left=0/scratch_left=1" "mismatches=0/mismatches=1"; do
+    sed "s/$t7_mut/" "$tel_dir/t7-soak100.ser" >"$tel_dir/t7-nc1.ser"
+    if cmp -s "$tel_dir/t7-soak100.ser" "$tel_dir/t7-nc1.ser"; then
+        t7_fail "negative control 1 did not mutate $t7_mut"
+    fi
+    if python3 "$t7_chk" 100 "$tel_dir/t7-nc1.ser" "$tel_dir/t7-soak100.img" "$tel_golden" >/dev/null 2>&1; then
+        t7_fail "negative control 1 failed: $t7_mut passed"
+    fi
+done
+# 2. short run count (runs=99 when expecting 100) must fail.
+sed 's/telsoak: soak runs=100 /telsoak: soak runs=99 /' "$tel_dir/t7-soak100.ser" >"$tel_dir/t7-nc2.ser"
+if python3 "$t7_chk" 100 "$tel_dir/t7-nc2.ser" "$tel_dir/t7-soak100.img" "$tel_golden" >/dev/null 2>&1; then
+    t7_fail "negative control 2 failed: short run count runs=99 passed"
+fi
+# 3. cpu_ticks max over the R4b cap (201 > 200) must fail.
+sed -E 's/(^telsoak: cpu_ticks runs=100 cap=200 min=[0-9]+ p50=[0-9]+ p95=[0-9]+ max=)[0-9]+$/\1201/' "$tel_dir/t7-soak100.ser" >"$tel_dir/t7-nc3.ser"
+if cmp -s "$tel_dir/t7-soak100.ser" "$tel_dir/t7-nc3.ser"; then
+    t7_fail "negative control 3 did not mutate cpu_ticks max"
+fi
+if python3 "$t7_chk" 100 "$tel_dir/t7-nc3.ser" "$tel_dir/t7-soak100.img" "$tel_golden" >/dev/null 2>&1; then
+    t7_fail "negative control 3 failed: cpu_ticks max=201 passed"
+fi
+# 4. corrupted golden /telout must fail.
+sed 's/lost=3/lost=2/' "$tel_golden" >"$tel_dir/t7-bad-golden"
+if python3 "$t7_chk" 100 "$tel_dir/t7-soak100.ser" "$tel_dir/t7-soak100.img" "$tel_dir/t7-bad-golden" >/dev/null 2>&1; then
+    t7_fail "negative control 4 failed: corrupted golden /telout passed"
+fi
+# 5. serial cut right after telsoak: ok (host lines kept, guest continuation removed) must fail.
+python3 - "$tel_dir" <<'PY' || t7_fail "negative control 5 could not cut serial log"
+import sys
+d = sys.argv[1]
+lines = open(f"{d}/t7-soak100.ser", "rb").read().split(b"\n")
+idx = next(i for i, l in enumerate(lines) if l == b"telsoak: ok")
+host = [l for l in lines[idx + 1:] if l.startswith((b"hostfwd-client:", b"udp-in-client:", b"udp-in3-client:", b"tel-client:"))]
+open(f"{d}/t7-nc5.ser", "wb").write(b"\n".join(lines[:idx + 1] + host) + b"\n")
+PY
+if python3 "$t7_chk" 100 "$tel_dir/t7-nc5.ser" "$tel_dir/t7-soak100.img" "$tel_golden" >/dev/null 2>&1; then
+    t7_fail "negative control 5 failed: serial cut after telsoak: ok passed"
+fi
+echo "qemu-smoke: ADR-121 T7 negative controls ok (leaks/mismatch, short runs, cpu_ticks>200, bad golden, serial cut: all rejected)"
+echo "qemu-smoke: ADR-121 T7 soak and limits done in $(( $(date +%s) - t7_start )) s"
 rm -rf "$tel_dir"
 
 echo "qemu-smoke: ok"

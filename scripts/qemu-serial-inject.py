@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shlex
 import select
 import socket
@@ -119,6 +120,42 @@ TELIN_PACE_S = float(os.environ.get("CTOS_TEL_PACE_S", "0.15"))
 # datagrams (a host burst). CTOS_TEL_PACE_S=0 still calls time.sleep(0) after
 # each datagram, which slows the sender enough that no datagram was dropped.
 TELIN_BURST = os.environ.get("CTOS_TEL_BURST", "0") == "1"
+# ADR-121 T7: CTOS_TEL_REPEAT=1 sends the script once per "tel: ready" cue
+# in a single QEMU boot (for 100-run CI and 1,000-run on-prem soaks).
+TELIN_REPEAT = os.environ.get("CTOS_TEL_REPEAT", "0") == "1"
+TELIN_SETTLE_S = float(
+    os.environ.get("CTOS_TEL_SETTLE_S", "0.005" if TELIN_REPEAT else "0.2")
+)
+
+
+def telin_repeat_worker(port: int, script: str, q: "queue.Queue[bool | None]", out: list) -> None:
+    """ADR-121 T7 host side: send the script once for each queued 'tel: ready' cue."""
+    runs = 0
+    sent = 0
+    err = ""
+    try:
+        data = open(script, "rb").read()
+        lines = data.split(b"\n")[:-1] if data.endswith(b"\n") else data.split(b"\n")
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                if TELIN_SETTLE_S > 0:
+                    time.sleep(TELIN_SETTLE_S)
+                for payload in lines:
+                    s.sendto(payload, ("127.0.0.1", port))
+                    sent += 1
+                    if not TELIN_BURST:
+                        time.sleep(TELIN_PACE_S)
+                runs += 1
+        finally:
+            s.close()
+    except OSError as e:
+        err = f" err={type(e).__name__}"
+    pace = "burst" if TELIN_BURST else str(int(round(TELIN_PACE_S * 1000)))
+    out.append(f"tel-client: runs={runs} sent={sent} pace_ms={pace}{err}")
 
 
 def telin_client(port: int, script: str, out: list) -> None:
@@ -429,6 +466,8 @@ def main() -> int:
     udpin3_thread: threading.Thread | None = None
     telin_out: list = []
     telin_thread: threading.Thread | None = None
+    telin_queue: "queue.Queue[bool | None] | None" = None
+    telin_pos = 0
     # ADR-121 T4: script to send after the guest cue "tel: ready" (unset = off).
     telin_script = os.environ.get("CTOS_TEL_SCRIPT", "")
     tcpin_thread: threading.Thread | None = None
@@ -551,7 +590,22 @@ def main() -> int:
                         daemon=True,
                     )
                     udpin3_thread.start()
-                if telin_script and telin_thread is None and TELIN_CUE in buf:
+                if telin_script and TELIN_REPEAT:
+                    while True:
+                        idx = buf.find(TELIN_CUE, telin_pos)
+                        if idx < 0:
+                            break
+                        telin_pos = idx + len(TELIN_CUE)
+                        if telin_queue is None:
+                            telin_queue = queue.Queue()
+                            telin_thread = threading.Thread(
+                                target=telin_repeat_worker,
+                                args=(udpin_open, telin_script, telin_queue, telin_out),
+                                daemon=True,
+                            )
+                            telin_thread.start()
+                        telin_queue.put(True)
+                elif telin_script and telin_thread is None and TELIN_CUE in buf:
                     telin_thread = threading.Thread(
                         target=telin_client,
                         args=(udpin_open, telin_script, telin_out),
@@ -659,6 +713,8 @@ def main() -> int:
             sys.stdout.buffer.write(b"udp-in3-client: not finished\n")
         sys.stdout.buffer.flush()
 
+    if telin_queue is not None:
+        telin_queue.put(None)
     if telin_thread is not None:
         # Reached only after QEMU was killed at a stop cue (#226) or exited.
         telin_thread.join(timeout=5)
