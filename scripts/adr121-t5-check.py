@@ -135,39 +135,28 @@ def check_class(ser_path, img_path, script_path):
     return f"tel: ok {got}; /telout == T1 oracle {len(want)} bytes; cpu_ticks={ticks}"
 
 
-def check_flood(kind, ser_path, img_path, script_path):
-    raw = pathlib.Path(ser_path).read_bytes()
-    ser = raw.replace(b"\r", b"").decode("latin1")
-    script = pathlib.Path(script_path).read_bytes()
-    sent_lines = oracle.script_datagrams(script)
-    sent = len(sent_lines)
-    ms = SENT.search(ser)
-    need(ms is not None and int(ms.group(1)) == sent, f"host sender line missing or sent != {sent}")
-    need(ms.group(2) == "burst", "sender was not in burst mode")
-    kernel_went_on(ser)
-    need(b"tel: fail" not in raw, "/telapp printed tel: fail")
-    files = read_tel_files(img_path)
-    capped = re.search(r"^el0: app-limit kind=cpu ticks=200 max=200", ser, re.M) is not None
-    if capped:
-        # Killed at the unchanged 200-tick cap: clean kill, nothing published.
-        need(re.search(r"^telapp: run ok=false pages=3 cpu_ticks=200 frames_before=(\d+) frames_after=\1"
-                       r" open_handles=0 binding_free=true killed=true$", ser, re.M) is not None,
-             "capped run did not release frames, handles and binding")
-        need(files["out"] is None, "capped run left a /telout")
-        need(COUNTS.search(ser) is None, "capped run printed a result line")
-        return f"flood {kind}: sent={sent} ended at the 200-tick cap, clean kill, no /telout"
-    ticks = clean_run(ser)
-    m = COUNTS.search(ser)
-    need(m is not None, "no named result line")
-    end, ok, rej, dup, lost = m.group(1), *map(int, m.groups()[1:5])
-    need(end == "idle", f"burst without end ended with 'tel: {end}'")
-    need(files["stg"] is None and files["tmp"] is None, "scratch file left after a finished run")
-    data = files["out"]
-    need(data is not None and mkfat.telout_complete(data), "/telout missing or incomplete")
+def check_flood_telout(kind, data, sent_lines, sent, serial=None, committed=False):
+    """Invariants on a burst /telout: complete under the T1 trailer rule, valid
+    UTF-8, trailer equal to the serial counts (finished run) or self-consistent
+    (committed before a kill at the cap), ok equal to the stored lines, every
+    stored line valid, canonical and sent, seqs strictly ascending, lost and
+    dup consistent, and for a valid burst rejected == 0."""
+    need(mkfat.telout_complete(data), "/telout missing or incomplete" if not committed
+         else "committed /telout empty, truncated or incomplete")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fail("/telout is not valid UTF-8")
     lines = data.splitlines()
     body, trailer = lines[:-1], lines[-1].decode()
-    need(trailer == f"ok={ok} rejected={rej} dup={dup} lost={lost}",
-         f"trailer '{trailer}' differs from the serial result")
+    tm = re.fullmatch(r"ok=(\d+) rejected=(\d+) dup=(\d+) lost=(\d+)", trailer)
+    need(tm is not None, f"trailer '{trailer}' malformed")
+    ok, rej, dup, lost = map(int, tm.groups())
+    if serial is not None:
+        need(trailer == "ok=%d rejected=%d dup=%d lost=%d" % tuple(serial),
+             f"trailer '{trailer}' differs from the serial result")
+    if committed:
+        need(ok >= 1, "committed /telout holds no sample (ok=0)")
     need(len(body) == ok, f"{len(body)} stored lines but ok={ok}")
     sentset = set(sent_lines)
     seqs = []
@@ -189,6 +178,50 @@ def check_flood(kind, ser_path, img_path, script_path):
         need(rej == received, "invalid flood counts inconsistent")
     else:
         raise Fail(f"unknown flood kind {kind}")
+    return ok, rej, dup, lost
+
+
+def check_flood(kind, ser_path, img_path, script_path):
+    raw = pathlib.Path(ser_path).read_bytes()
+    ser = raw.replace(b"\r", b"").decode("latin1")
+    script = pathlib.Path(script_path).read_bytes()
+    sent_lines = oracle.script_datagrams(script)
+    sent = len(sent_lines)
+    ms = SENT.search(ser)
+    need(ms is not None and int(ms.group(1)) == sent, f"host sender line missing or sent != {sent}")
+    need(ms.group(2) == "burst", "sender was not in burst mode")
+    kernel_went_on(ser)
+    need(b"tel: fail" not in raw, "/telapp printed tel: fail")
+    files = read_tel_files(img_path)
+    capped = re.search(r"^el0: app-limit kind=cpu ticks=200 max=200", ser, re.M) is not None
+    if capped:
+        # Killed at the unchanged 200-tick cap: clean kill, nothing published.
+        need(re.search(r"^telapp: run ok=false pages=3 cpu_ticks=200 frames_before=(\d+) frames_after=\1"
+                       r" open_handles=0 binding_free=true killed=true$", ser, re.M) is not None,
+             "capped run did not release frames, handles and binding")
+        need(COUNTS.search(ser) is None, "capped run printed a result line")
+        if files["out"] is None or kind != "valid":
+            # No /telout: clean kill, nothing published. A capped invalid
+            # burst keeps the original rule: it must leave no /telout.
+            need(files["out"] is None, "capped run left a /telout")
+            return f"flood {kind}: sent={sent} ended at the 200-tick cap, clean kill, no /telout"
+        # A valid burst can be killed at the cap right after it committed
+        # /telout and before it exited. Accept that only if the committed
+        # /telout passes the same invariants as a finished valid burst
+        # (fail closed on an empty, truncated or malformed /telout).
+        ok, rej, dup, lost = check_flood_telout(kind, files["out"], sent_lines, sent, committed=True)
+        return (f"flood {kind}: sent={sent} ended at the 200-tick cap, clean kill, "
+                f"valid /telout already committed (ok={ok} rejected={rej} dup={dup} lost={lost})")
+    ticks = clean_run(ser)
+    m = COUNTS.search(ser)
+    need(m is not None, "no named result line")
+    end, ok, rej, dup, lost = m.group(1), *map(int, m.groups()[1:5])
+    need(end == "idle", f"burst without end ended with 'tel: {end}'")
+    need(files["stg"] is None and files["tmp"] is None, "scratch file left after a finished run")
+    data = files["out"]
+    need(data is not None, "/telout missing or incomplete")
+    ok, rej, dup, lost = check_flood_telout(kind, data, sent_lines, sent, serial=(ok, rej, dup, lost))
+    received = ok + rej + dup
     return (f"flood {kind}: sent={sent} received={received} dropped={sent - received} "
             f"ok={ok} rejected={rej} dup={dup} lost={lost}; tel: idle; cpu_ticks={ticks}")
 
