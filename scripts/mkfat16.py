@@ -69,6 +69,7 @@ TCPDEMO_NAME = b"TCPDEMO " + b"   "
 WORKAPP_NAME = b"WORKAPP " + b"   "
 TELAPP_NAME = b"TELAPP  " + b"   "
 INFERAPP_NAME = b"INFERAPP" + b"   "
+LMAPP_NAME = b"LMAPP   " + b"   "
 INFERIN_NAME = b"INFERIN " + b"   "
 MODELQ4_NAME = b"MODELQ4 " + b"   "
 MODELQ8_NAME = b"MODELQ8 " + b"   "
@@ -89,6 +90,7 @@ RO_MODEL_MAX = 512 * 1024  # vfs::FAT_RO_MODEL_MAX (ADR-123)
 FWR_NAME = b"FWR     " + b"   "
 FWR_BYTES = b"fat-nw"
 APP_MAX = 64 * 1024
+LMAPP_MAX = 192 * 1024
 EOC = 0xFFFF
 
 
@@ -258,7 +260,7 @@ def _put_data(img: bytearray, start_cluster: int, data: bytes) -> None:
     img[data_off : data_off + len(data)] = data
 
 
-def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None, telapp: bytes | None = None, inferapp: bytes | None = None, inferin: bytes | None = None, modelq4: bytes | None = None, modelq8: bytes | None = None) -> bytearray:
+def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None, telapp: bytes | None = None, inferapp: bytes | None = None, inferin: bytes | None = None, modelq4: bytes | None = None, modelq8: bytes | None = None, lmapp: bytes | None = None) -> bytearray:
     clusters = cluster_count()
     if clusters < 4085 or clusters >= 65525:
         raise SystemExit(f"mkfat16: cluster count {clusters} is not FAT16")
@@ -522,6 +524,23 @@ def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = Non
         _write_chain(fat, next_cluster, nclus)
         _put_dirent(img, root, dir_index, INFERIN_NAME, next_cluster, len(inferin))
         _put_data(img, next_cluster, inferin)
+        next_cluster = last + 1
+        dir_index += 1
+
+    if lmapp is not None:
+        if not lmapp:
+            raise SystemExit("mkfat16: --lmapp is empty")
+        if len(lmapp) > LMAPP_MAX:
+            raise SystemExit(f"mkfat16: lmapp {len(lmapp)} bytes is > {LMAPP_MAX}")
+        if lmapp[0:4] != b"\x7fELF":
+            raise SystemExit("mkfat16: --lmapp is not an ELF")
+        nclus = clusters_for(len(lmapp))
+        last = next_cluster + nclus - 1
+        if last >= cluster_count() + 2:
+            raise SystemExit(f"mkfat16: lmapp needs {nclus} clusters; volume too small")
+        _write_chain(fat, next_cluster, nclus)
+        _put_dirent(img, root, dir_index, LMAPP_NAME, next_cluster, len(lmapp))
+        _put_data(img, next_cluster, lmapp)
         next_cluster = last + 1
         dir_index += 1
 
@@ -1202,6 +1221,11 @@ def main() -> int:
         help="Step 4a EL0 integer digit inference app ELF as FAT /inferapp (opt-in)",
     )
     p.add_argument(
+        "--lmapp",
+        metavar="ELF",
+        help="ADR-124 EL0 tiny LM app ELF as FAT /lmapp (up to 192 KiB, opt-in)",
+    )
+    p.add_argument(
         "--inferin",
         metavar="FILE",
         help="Step 4a CTIN v1 model+samples input as FAT /inferin (opt-in)",
@@ -1409,7 +1433,13 @@ def main() -> int:
             raise SystemExit(f"mkfat16: modelq8 not found: {args.modelq8}")
         with open(args.modelq8, "rb") as f:
             modelq8_bytes = f.read()
-    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None, telapp_bytes, inferapp_bytes, inferin_bytes, modelq4_bytes, modelq8_bytes)
+    lmapp_bytes = None
+    if args.lmapp:
+        if not os.path.isfile(args.lmapp):
+            raise SystemExit(f"mkfat16: lmapp ELF not found: {args.lmapp}")
+        with open(args.lmapp, "rb") as f:
+            lmapp_bytes = f.read()
+    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None, telapp_bytes, inferapp_bytes, inferin_bytes, modelq4_bytes, modelq8_bytes, lmapp_bytes)
     with open(args.image, "wb") as f:
         f.write(img)
     extra = ""

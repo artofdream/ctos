@@ -58,6 +58,7 @@ APP8="${CTOS_APP8_ELF:-$ROOT/target/tcp-libctos.elf}"
 APP9="${CTOS_APP9_ELF:-$ROOT/target/work-libctos.elf}"
 WORKIN="${CTOS_WORKIN:-$ROOT/tests/fixtures/adr114/workin}"
 INFERAPP="${CTOS_INFERAPP_ELF:-$ROOT/target/infer-libctos.elf}"
+LMAPP="${CTOS_LMAPP_ELF:-$ROOT/target/lm-libctos.elf}"
 INFERIN="${CTOS_INFERIN:-$ROOT/tests/fixtures/step4a/inferin}"
 MODELQ4="${CTOS_MODELQ4:-$ROOT/tests/fixtures/step4b/tiny_lm_q4_0.gguf}"
 MODELQ8="${CTOS_MODELQ8:-$ROOT/tests/fixtures/step4b/tiny_lm_q8_0.gguf}"
@@ -110,6 +111,9 @@ if [ -f "$MODELQ4" ]; then
 fi
 if [ -f "$MODELQ8" ]; then
     INFER_ARGS="$INFER_ARGS --modelq8 $MODELQ8"
+fi
+if [ -f "$LMAPP" ]; then
+    INFER_ARGS="$INFER_ARGS --lmapp $LMAPP"
 fi
 # shellcheck disable=SC2086
 if ! python3 "$ROOT/scripts/mkfat16.py" --app "$APP" --app2 "$APP2" --app3 "$APP3" --app4 "$APP4" --app5 "$APP5" --app6 "$APP6" --app7 "$APP7" --app8 "$APP8" --app9 "$APP9" --workin "$WORKIN" $INFER_ARGS "$IMG" >/dev/null; then

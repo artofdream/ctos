@@ -161,18 +161,15 @@ static LAST_SVC_RET: crate::percpu::Banked<AtomicU64> = crate::banked!(AtomicU64
 
 /// ADR-114 R3 (test builds): bytes of the last EL0 `uart_write`, so a test
 /// can match the app's final marker exactly, not only its length.
-#[cfg(any(test, feature = "telsoak-100", feature = "telsoak-1000"))]
 static UART_LAST_BYTES: spin::Mutex<([u8; UART_WRITE_MAX as usize], usize)> =
     spin::Mutex::new(([0; UART_WRITE_MAX as usize], 0));
 
-#[cfg(any(test, feature = "telsoak-100", feature = "telsoak-1000"))]
 pub(crate) fn last_uart_bytes(out: &mut [u8; UART_WRITE_MAX as usize]) -> usize {
     let l = UART_LAST_BYTES.lock();
     out.copy_from_slice(&l.0);
     l.1
 }
 
-#[cfg(any(test, feature = "telsoak-100", feature = "telsoak-1000"))]
 pub(crate) fn clear_last_uart_bytes() {
     UART_LAST_BYTES.lock().1 = 0;
 }
@@ -603,6 +600,8 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
             uart::write_str_raw("svc: yield\n");
             // ADR-092 (G1): one live EL0-reachability walk while the app stands.
             crate::reach::on_yield();
+            #[cfg(test)]
+            crate::exception::maybe_clobber_el1_fp();
             Some(SvcAction::StayEl0)
         }
         SYS_UART_WRITE => {
@@ -621,7 +620,6 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
                     #[cfg(not(feature = "workapp-smp2"))]
                     uart::write_bytes_raw(&buf[..n]);
                     UART_LAST.store(n as u64, Ordering::SeqCst);
-                    #[cfg(any(test, feature = "telsoak-100", feature = "telsoak-1000"))]
                     {
                         let mut l = UART_LAST_BYTES.lock();
                         l.0[..n].copy_from_slice(&buf[..n]);

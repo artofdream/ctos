@@ -2976,11 +2976,25 @@ pub fn inventory_negative_probe() -> (bool, bool, bool) {
 /// ADR-092 (G2) EL0 read-only store-target page.
 pub const EL0_STORE_RO_VA: u64 = MAP_WINDOW + 9 * PAGE;
 
-/// ADR-092 allowlist of EL0-reachable VA ranges: the five map-window slots
-/// this kernel actually hands to EL0 (every `map_el0_*` call site). Any EL0
-/// leaf elsewhere, including the rest of the window, fails the walk; a
-/// larger guest image needs a new ADR, not a silent widening.
-pub const EL0_ALLOW: [(u64, u64, &str); 5] = [
+/// ADR-124 opt-in EL0 tiny LM slots inside `MAP_WINDOW` (strictly below
+/// `REACH_PLANT_VA_SLOT` at `0x8019_0000`). Standard 3-page apps cannot map
+/// into these slots (`AppLimits::default_limits()` refuses them).
+pub const LM_RO_VA: u64 = MAP_WINDOW + 16 * PAGE;       // 0x8001_0000 (64 KiB, RO+NX)
+pub const LM_RO_END: u64 = MAP_WINDOW + 32 * PAGE;      // 0x8002_0000
+pub const LM_TEXT_VA: u64 = MAP_WINDOW + 32 * PAGE;     // 0x8002_0000 (192 KiB, XO+PXN)
+pub const LM_TEXT_END: u64 = MAP_WINDOW + 80 * PAGE;    // 0x8005_0000
+pub const LM_RW_VA: u64 = MAP_WINDOW + 80 * PAGE;       // 0x8005_0000 (640 KiB, RW+NX)
+pub const LM_RW_END: u64 = MAP_WINDOW + 240 * PAGE;     // 0x800f_0000
+pub const LM_STACK_PAGES: usize = 4;                    // 16 KiB stack at top of lm-rw
+pub const LM_STACK_TOP: u64 = LM_RW_END;                // 0x800f_0000
+pub const LM_MODEL_VA: u64 = MAP_WINDOW + 240 * PAGE;   // 0x800f_0000 (512 KiB, RO+NX)
+pub const LM_MODEL_END: u64 = MAP_WINDOW + 368 * PAGE;  // 0x8017_0000
+
+/// ADR-092 / ADR-124 allowlist of EL0-reachable VA ranges: the five standard
+/// 3-page map-window slots plus the four bounded opt-in ADR-124 EL0 LM slots.
+/// Any EL0 leaf elsewhere (including `REACH_PLANT_VA_SLOT` at `0x8019_0000`)
+/// fails the walk.
+pub const EL0_ALLOW: [(u64, u64, &str); 9] = [
     // Loader: rust-lld ELF-header PT_LOAD page (EL0-RO).
     (MAP_WINDOW, MAP_WINDOW + PAGE, "app-hdr"),
     // `EL0_PAGE`: loaded app text / rodata and the EL0 probe trampolines.
@@ -2991,6 +3005,11 @@ pub const EL0_ALLOW: [(u64, u64, &str); 5] = [
     (LOADER_STACK_VA, LOADER_STACK_VA + PAGE, "user-stack"),
     // ADR-092 G2 read-only store target.
     (EL0_STORE_RO_VA, EL0_STORE_RO_VA + PAGE, "store-ro"),
+    // ADR-124 opt-in EL0 tiny LM slots (RO, XO text, RW heap+stack, RO model).
+    (LM_RO_VA, LM_RO_END, "lm-ro"),
+    (LM_TEXT_VA, LM_TEXT_END, "lm-text"),
+    (LM_RW_VA, LM_RW_END, "lm-rw"),
+    (LM_MODEL_VA, LM_MODEL_END, "lm-model"),
 ];
 
 /// Result of one EL0-reachability walk (ADR-092).

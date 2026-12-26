@@ -27,9 +27,12 @@ use crate::uart;
 use crate::vfs;
 
 include!(concat!(env!("OUT_DIR"), "/infer_libctos_meta.rs"));
+include!(concat!(env!("OUT_DIR"), "/lm_libctos_meta.rs"));
 
 const _: () = assert!(INFERAPP_ELF_LEN > 64);
 const _: () = assert!(INFERAPP_LOAD_VA == 0x8000_2000);
+const _: () = assert!(LMAPP_ELF_LEN > 64);
+const _: () = assert!(LMAPP_LOAD_VA == 0x8002_0000);
 
 const SLOT_PATH: &str = "/inferapp";
 const IN_PATH: &str = "/inferin";
@@ -146,7 +149,8 @@ pub fn observe_probe() -> bool {
     let ok_ec = observe_engine_core_probe();
     let ok_app = observe_app_probe();
     let ok_4b = observe_step4b_probe();
-    ok_ec && ok_app && ok_4b
+    let ok_lm = observe_el0_lm_probe();
+    ok_ec && ok_app && ok_4b && ok_lm
 }
 
 #[allow(dead_code)]
@@ -514,4 +518,191 @@ fn infer4b_app_limits_preserve_defaults_and_extend_inference_budget() {
     assert_eq!(inf.max_cpu_ticks, 2_000);
     assert_eq!(vfs::FAT_FILE_MAX, 65_536);
     assert_eq!(vfs::FAT_RO_MODEL_MAX, 512 * 1024);
+}
+
+
+const LM_SLOT_PATH: &str = "/lmapp";
+const LM_SLOT_MAX: usize = 192 * 1024;
+
+fn parse_lm_uart_line(line: &[u8]) -> Option<([u32; GEN_STEPS], u32, usize)> {
+    let s = core::str::from_utf8(line).ok()?;
+    let rest = s.strip_prefix("lm: ok t=")?.strip_suffix('\n')?;
+    let mut parts = rest.split(' ');
+    let toks_str = parts.next()?;
+    let logit_str = parts.next()?.strip_prefix("l=0x")?;
+    let budget_str = parts.next()?.strip_prefix("b=")?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut tokens = [0u32; GEN_STEPS];
+    let mut idx = 0usize;
+    for tok in toks_str.split(',') {
+        if idx >= GEN_STEPS {
+            return None;
+        }
+        tokens[idx] = tok.parse::<u32>().ok()?;
+        idx += 1;
+    }
+    if idx != GEN_STEPS {
+        return None;
+    }
+    let logit_bits = u32::from_str_radix(logit_str, 16).ok()?;
+    let budget = budget_str.parse::<usize>().ok()?;
+    Some((tokens, logit_bits, budget))
+}
+
+
+#[allow(dead_code)]
+fn observe_el0_lm_probe() -> bool {
+    let mut w = uart::raw();
+    if !paging::user_map_ready() || !fat::mounted() {
+        let _ = writeln!(w, "lmapp: fail not ready");
+        return false;
+    }
+    if !fat::has_name(LM_SLOT_PATH) || !fat::has_name(MODEL_Q4_PATH) {
+        let _ = writeln!(w, "lmapp: fail missing {} or {}", LM_SLOT_PATH, MODEL_Q4_PATH);
+        return false;
+    }
+    let frames_before = crate::frame::allocated_frames();
+    let Ok(elf) = fat::read_ro_model(LM_SLOT_PATH, LM_SLOT_MAX) else {
+        let _ = writeln!(w, "lmapp: fail read {}", LM_SLOT_PATH);
+        return false;
+    };
+    if elf.len() != LMAPP_ELF_LEN {
+        let _ = writeln!(w, "lmapp: fail elf len got={} want={}", elf.len(), LMAPP_ELF_LEN);
+        return false;
+    }
+    let Ok(model_bytes) = fat::read_ro_model(MODEL_Q4_PATH, vfs::FAT_RO_MODEL_MAX) else {
+        let _ = writeln!(w, "lmapp: fail read {}", MODEL_Q4_PATH);
+        return false;
+    };
+    if model_bytes.len() != HOST_4B_Q4_BYTES {
+        let _ = writeln!(w, "lmapp: fail model size got={} want={}", model_bytes.len(), HOST_4B_Q4_BYTES);
+        return false;
+    }
+    drop(w);
+
+    let status = loader::run_lm_image_status(&elf, &model_bytes, loader::AppLimits::lm_limits());
+    let cpu = crate::el0::app_cpu_ticks_used();
+    let mut last = [0u8; crate::syscall::UART_WRITE_MAX as usize];
+    let n = crate::syscall::last_uart_bytes(&mut last);
+    drop(model_bytes);
+    drop(elf);
+    let frames_after = crate::frame::allocated_frames();
+
+    let mut w = uart::raw();
+    let parsed = parse_lm_uart_line(&last[..n]);
+    let Some((tokens, logit_bits, budget)) = parsed else {
+        let _ = writeln!(w, "lmapp: fail parse status={:?} cpu_ticks={}", status, cpu);
+        return false;
+    };
+    if status != Some(0)
+        || tokens != HOST_4B_Q4_TOKENS
+        || budget != HOST_4B_Q4_BUDGET
+        || !logit_close(logit_bits, HOST_4B_Q4_LOGIT_BITS)
+        || frames_before != frames_after
+    {
+        let _ = writeln!(
+            w,
+            "lmapp: fail status={:?} tokens={:?} logit={:#010x} budget={} cpu_ticks={} frames={}->{}",
+            status, tokens, logit_bits, budget, cpu, frames_before, frames_after
+        );
+        return false;
+    }
+    let _ = writeln!(
+        w,
+        "lmapp: ok model={} bytes={} backend=simd-neon tokens={},{},{},{},{},{} logit_bits={:#010x} budget={} cpu_ticks={} parity=exact",
+        MODEL_Q4_PATH, HOST_4B_Q4_BYTES, tokens[0], tokens[1], tokens[2], tokens[3], tokens[4], tokens[5], logit_bits, budget, cpu
+    );
+    true
+}
+
+#[cfg(test)]
+#[test_case]
+fn lm4b_el0_q4_0_neon_matches_host_and_zero_leaks() {
+    assert!(fat::mounted() && fat::has_name(LM_SLOT_PATH) && fat::has_name(MODEL_Q4_PATH));
+    let frames_before = crate::frame::allocated_frames();
+    let elf = fat::read_ro_model(LM_SLOT_PATH, LM_SLOT_MAX).expect("read /lmapp");
+    assert_eq!(elf.len(), LMAPP_ELF_LEN);
+    let model = fat::read_ro_model(MODEL_Q4_PATH, vfs::FAT_RO_MODEL_MAX).expect("read /modelq4");
+    assert_eq!(model.len(), HOST_4B_Q4_BYTES);
+
+    let status = loader::run_lm_image_status(&elf, &model, loader::AppLimits::lm_limits());
+    let cpu = crate::el0::app_cpu_ticks_used();
+    let mut last = [0u8; crate::syscall::UART_WRITE_MAX as usize];
+    let n = crate::syscall::last_uart_bytes(&mut last);
+    drop(model);
+    drop(elf);
+    let frames_after = crate::frame::allocated_frames();
+
+    assert_eq!(status, Some(0), "EL0 /lmapp Q4_0 must exit 0");
+    let (tokens, logit_bits, budget) = parse_lm_uart_line(&last[..n]).expect("parse EL0 Q4_0 line");
+    assert_eq!(tokens, HOST_4B_Q4_TOKENS, "EL0 /lmapp Q4_0 exact tokens");
+    assert_eq!(budget, HOST_4B_Q4_BUDGET, "EL0 /lmapp Q4_0 exact budget");
+    assert!(logit_close(logit_bits, HOST_4B_Q4_LOGIT_BITS), "EL0 /lmapp Q4_0 logit parity");
+    assert!(cpu <= loader::LM_APP_MAX_CPU_TICKS, "cpu ticks within budget");
+    assert_eq!(frames_before, frames_after, "zero leaked frames after EL0 Q4_0 run");
+    assert_eq!(paging::el0_reach(false).leaks, 0, "el0_reach clean at rest");
+}
+
+#[cfg(test)]
+#[test_case]
+fn lm4b_el0_q8_0_neon_matches_host_and_zero_leaks() {
+    assert!(fat::mounted() && fat::has_name(LM_SLOT_PATH) && fat::has_name(MODEL_Q8_PATH));
+    let frames_before = crate::frame::allocated_frames();
+    let elf = fat::read_ro_model(LM_SLOT_PATH, LM_SLOT_MAX).expect("read /lmapp");
+    let model = fat::read_ro_model(MODEL_Q8_PATH, vfs::FAT_RO_MODEL_MAX).expect("read /modelq8");
+    assert_eq!(model.len(), HOST_4B_Q8_BYTES);
+
+    let status = loader::run_lm_image_status(&elf, &model, loader::AppLimits::lm_limits());
+    let cpu = crate::el0::app_cpu_ticks_used();
+    let mut last = [0u8; crate::syscall::UART_WRITE_MAX as usize];
+    let n = crate::syscall::last_uart_bytes(&mut last);
+    drop(model);
+    drop(elf);
+    let frames_after = crate::frame::allocated_frames();
+
+    assert_eq!(status, Some(0), "EL0 /lmapp Q8_0 must exit 0");
+    let (tokens, logit_bits, budget) = parse_lm_uart_line(&last[..n]).expect("parse EL0 Q8_0 line");
+    assert_eq!(tokens, HOST_4B_Q8_TOKENS, "EL0 /lmapp Q8_0 exact tokens");
+    assert_eq!(budget, HOST_4B_Q8_BUDGET, "EL0 /lmapp Q8_0 exact budget");
+    assert!(logit_close(logit_bits, HOST_4B_Q8_LOGIT_BITS), "EL0 /lmapp Q8_0 logit parity");
+    assert!(cpu <= loader::LM_APP_MAX_CPU_TICKS, "cpu ticks within budget");
+    assert_eq!(frames_before, frames_after, "zero leaked frames after EL0 Q8_0 run");
+}
+
+#[cfg(test)]
+#[test_case]
+fn lm4b_el0_live_reach_clean() {
+    assert!(fat::mounted() && fat::has_name(LM_SLOT_PATH) && fat::has_name(MODEL_Q4_PATH));
+    let elf = fat::read_ro_model(LM_SLOT_PATH, LM_SLOT_MAX).expect("read /lmapp");
+    let model = fat::read_ro_model(MODEL_Q4_PATH, vfs::FAT_RO_MODEL_MAX).expect("read /modelq4");
+    crate::reach::arm_live();
+    let status = loader::run_lm_image_status(&elf, &model, loader::AppLimits::lm_limits());
+    assert_eq!(status, Some(0));
+    let (taken, leaks) = crate::reach::live_result();
+    assert!(taken, "live el0_reach walk must run during /lmapp SYS_YIELD");
+    assert_eq!(leaks, 0, "live el0_reach walk during /lmapp must have 0 leaks");
+}
+
+#[cfg(test)]
+#[test_case]
+fn lm4b_default_limits_reject_lm_elf() {
+    let elf = fat::read_ro_model(LM_SLOT_PATH, LM_SLOT_MAX).expect("read /lmapp");
+    let model = fat::read_ro_model(MODEL_Q4_PATH, vfs::FAT_RO_MODEL_MAX).expect("read /modelq4");
+    assert_eq!(
+        loader::run_image_status(&elf),
+        None,
+        "default 3-page loader must reject /lmapp"
+    );
+    assert_eq!(
+        loader::run_lm_image_status(&elf, &model, loader::AppLimits::default_limits()),
+        None,
+        "AppLimits::default_limits() must be rejected by run_lm_image_status"
+    );
+    assert_eq!(
+        loader::run_lm_image_status(&elf, &model, loader::AppLimits::inference_limits()),
+        None,
+        "AppLimits::inference_limits() must be rejected by run_lm_image_status"
+    );
 }

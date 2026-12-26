@@ -42,6 +42,12 @@ fn print_counts(tag: &str, r: &El0Reach) {
     );
 }
 
+/// Test helper: inspect whether the armed live walk ran and its leak count.
+#[cfg(test)]
+pub(crate) fn live_result() -> (bool, u32) {
+    (LIVE_TAKEN.load(Ordering::SeqCst), LIVE_LEAKS.load(Ordering::SeqCst))
+}
+
 /// Arm the live walk for the next `SYS_YIELD` from EL0.
 pub fn arm_live() {
     LIVE_TAKEN.store(false, Ordering::SeqCst);

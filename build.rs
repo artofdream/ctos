@@ -42,6 +42,7 @@ fn main() {
     let udpin_crash_dir = manifest_dir.join("user/udpin-crash-libctos");
     let tel_dir = manifest_dir.join("user/tel-libctos");
     let infer_dir = manifest_dir.join("user/infer-libctos");
+    let lm_dir = manifest_dir.join("user/lm-libctos");
     let libctos_dir = manifest_dir.join("libctos");
 
     println!("cargo:rerun-if-changed={}", hello_dir.display());
@@ -57,6 +58,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", udpin_crash_dir.display());
     println!("cargo:rerun-if-changed={}", tel_dir.display());
     println!("cargo:rerun-if-changed={}", infer_dir.display());
+    println!("cargo:rerun-if-changed={}", lm_dir.display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join("vendor/engine-core").display());
     println!("cargo:rerun-if-changed={}", libctos_dir.display());
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -384,6 +387,38 @@ fn main() {
         ),
     )
     .unwrap();
+
+    // Step 4b follow-up (ADR-124): EL0 tiny LM app, published for FAT /lmapp.
+    const LM_TEXT_VA: u64 = 0x8002_0000;
+    let lm_elf = build_user_rust_extra(
+        &manifest_dir,
+        &lm_dir,
+        &out_dir,
+        "lm-libctos",
+        &["-C", "link-arg=-zmax-page-size=4096"],
+    )
+    .unwrap_or_else(|e| panic!("libctos lm-libctos payload: {e}"));
+    if lm_elf.len() < 64 || &lm_elf[0..4] != b"\x7fELF" {
+        panic!("lm-libctos is not an ELF");
+    }
+    let lm_entry = u64::from_le_bytes(lm_elf[24..32].try_into().unwrap());
+    if lm_entry != LM_TEXT_VA {
+        panic!("lm-libctos entry VA {lm_entry:#x} != LM_TEXT_VA {LM_TEXT_VA:#x}");
+    }
+    if lm_elf.len() > 192 * 1024 {
+        panic!("lm-libctos ELF {} bytes > 192 KiB", lm_elf.len());
+    }
+    fs::write(out_dir.join("lm-libctos.elf"), &lm_elf).unwrap();
+    fs::write(manifest_dir.join("target/lm-libctos.elf"), &lm_elf).unwrap();
+    fs::write(
+        out_dir.join("lm_libctos_meta.rs"),
+        format!(
+            "pub const LMAPP_LOAD_VA: u64 = {LM_TEXT_VA:#x};\n\
+             pub const LMAPP_ELF_LEN: usize = {};\n",
+            lm_elf.len()
+        ),
+    )
+    .unwrap();
 }
 
 fn build_user_rust(
@@ -392,11 +427,25 @@ fn build_user_rust(
     out_dir: &Path,
     bin_name: &str,
 ) -> Result<Vec<u8>, String> {
+    build_user_rust_extra(root, crate_dir, out_dir, bin_name, &[])
+}
+
+fn build_user_rust_extra(
+    root: &Path,
+    crate_dir: &Path,
+    out_dir: &Path,
+    bin_name: &str,
+    extra_flags: &[&str],
+) -> Result<Vec<u8>, String> {
     let target_dir = out_dir.join(format!("{bin_name}-target"));
     let target_json = crate_dir.join("aarch64-ctos-user.json");
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let linker = crate_dir.join("linker.ld");
-    let rustflags = format!("-C\x1flink-arg=-T{}", linker.display());
+    let mut rustflags = format!("-C\x1flink-arg=-T{}", linker.display());
+    for f in extra_flags {
+        rustflags.push('\x1f');
+        rustflags.push_str(f);
+    }
 
     let status = Command::new(&cargo)
         .args([
