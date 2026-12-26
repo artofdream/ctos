@@ -239,6 +239,17 @@ def prepare_fat16(root: str) -> str:
         ]
         # ADR-114 R3c: opt-in extra mkfat16 flags (e.g. --stale-work
         # --wvse-at K). Unset = argv unchanged.
+        + (
+            [
+                "--inferapp",
+                os.environ.get("CTOS_INFERAPP_ELF") or os.path.join(root, "target", "infer-libctos.elf"),
+                "--inferin",
+                os.environ.get("CTOS_INFERIN") or os.path.join(root, "tests", "fixtures", "step4a", "inferin"),
+            ]
+            if os.path.isfile(os.environ.get("CTOS_INFERAPP_ELF") or os.path.join(root, "target", "infer-libctos.elf"))
+            and os.path.isfile(os.environ.get("CTOS_INFERIN") or os.path.join(root, "tests", "fixtures", "step4a", "inferin"))
+            else []
+        )
         + shlex.split(os.environ.get("CTOS_MKFAT16_EXTRA", "")),
         stdout=subprocess.DEVNULL,
     )

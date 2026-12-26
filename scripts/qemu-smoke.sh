@@ -674,7 +674,10 @@ echo "qemu-smoke: A2/A3 do not include_bytes! hello-libctos (slot.rs probe-only 
 # A7 host-visible FAT16 (ADR-028) + A9 /hello app slot.
 img="${CTOS_BLK_IMAGE:-$ROOT/target/fat16.img}"
 # ADR-114 R2d: the smoke image starts with a stale /worktmp and a stale complete /workout.
-python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --stale-work "$img"
+inferapp="${CTOS_INFERAPP_ELF:-$ROOT/target/infer-libctos.elf}"
+inferin="${CTOS_INFERIN:-$ROOT/tests/fixtures/step4a/inferin}"
+inferout_golden="$ROOT/tests/fixtures/step4a/inferout"
+python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --inferapp "$inferapp" --inferin "$inferin" --stale-work "$img"
 python3 "$ROOT/scripts/mkfat16.py" --check --require-app --require-app2 --require-app3 --require-app4 --require-app5 --require-app6 --require-app7 --require-app8 --require-app9 "$img"
 export CTOS_BLK_IMAGE="$img"
 export CTOS_APP_ELF="$app"
@@ -1602,6 +1605,22 @@ if ! python3 "$ROOT/scripts/mkfat16.py" --check-workout "$workout_golden" "$img"
     echo "qemu-smoke: guest /workout differs from $workout_golden (ADR-114 R2b byte compare)" >&2
     exit 1
 fi
+# Step 4a (ADR-122): bare-metal engine-core GGUF Q8_0 probe + EL0 /inferapp parity.
+if grep -E -q 'infer: (fail|engine-core fail|engine-core mismatch|probe missed)|inferapp: (fail|probe missed)' "$log"; then
+    echo "qemu-smoke: saw Step 4a inference failure marker on serial (qemu exit $qemu_ec)" >&2
+    exit 1
+fi
+for need in "infer: engine-core ok quant=q8_0 backend=scalar tokens=0,9,15,10,9,15 " "inferapp: fat" "libctos: infer-hi" "infer: ok samples=10 matched=10 ticks=" "inferapp: ok pages=3 "; do
+    if ! grep -q "$need" "$log"; then
+        echo "qemu-smoke: missing '$need' on serial (Step 4a / ADR-122, qemu exit $qemu_ec)" >&2
+        exit 1
+    fi
+done
+if ! python3 "$ROOT/scripts/mkfat16.py" --check-inferout "$inferout_golden" "$img"; then
+    echo "qemu-smoke: guest /inferout differs from $inferout_golden (Step 4a byte compare)" >&2
+    exit 1
+fi
+echo "qemu-smoke: Step 4a bare-metal engine-core (Q8_0) + EL0 /inferapp (/inferout exact) ok"
 # Fail-closed negatives: the compare must catch a one-byte corruption and a
 # missing trailer (incomplete output), or it proves nothing.
 work_bad=$(mktemp)
