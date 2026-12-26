@@ -171,6 +171,7 @@
   - [ADR-121 T6: storage and crash negatives for /telapp, full disk, app crash, virtual SError (Proposed)](03-adr/ADR-121-t6-storage-crash.md)
   - [ADR-121 T7: soak and limits for /telapp under R4b/R4c caps (Proposed)](03-adr/ADR-121-t7-soak-limits.md)
 - [ADR-122: Step 4a bare-metal inference integration, vendored `engine-core` + EL0 `/inferapp` (Proposed 2026-12-25; no claim change)](03-adr/ADR-122-step4a-bare-metal-inference.md)
+- [ADR-123: Step 4b hardware FP/NEON context switch and bounded model caps (Proposed 2026-12-26; no claim change)](03-adr/ADR-123-step4b-neon-and-model-caps.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap

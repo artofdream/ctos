@@ -176,7 +176,13 @@ pub struct ExceptionContext {
     pub elr: u64,
     pub spsr: u64,
     pub esr: u64,
+    /// Step 4b (ADR-123): eager FP/SIMD save area (offsets 272..800).
+    pub q: [[u64; 2]; 32],
+    pub fpcr: u64,
+    pub fpsr: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<ExceptionContext>() == 800);
 
 unsafe extern "C" {
     static __stack_guard: u8;
@@ -253,8 +259,58 @@ exception_vectors:
 
     .section .text
     .align 2
+
+    // Step 4b (ADR-123): eager FP/SIMD save/restore in all exception frames.
+    // Clobbers x0 (already saved at [sp, #0] before save_fp, and reloaded
+    // after restore_fp).
+    .macro save_fp
+        stp q0, q1, [sp, #272]
+        stp q2, q3, [sp, #304]
+        stp q4, q5, [sp, #336]
+        stp q6, q7, [sp, #368]
+        stp q8, q9, [sp, #400]
+        stp q10, q11, [sp, #432]
+        stp q12, q13, [sp, #464]
+        stp q14, q15, [sp, #496]
+        stp q16, q17, [sp, #528]
+        stp q18, q19, [sp, #560]
+        stp q20, q21, [sp, #592]
+        stp q22, q23, [sp, #624]
+        stp q24, q25, [sp, #656]
+        stp q26, q27, [sp, #688]
+        stp q28, q29, [sp, #720]
+        stp q30, q31, [sp, #752]
+        mrs x0, fpcr
+        str x0, [sp, #784]
+        mrs x0, fpsr
+        str x0, [sp, #792]
+    .endm
+
+    .macro restore_fp
+        ldr x0, [sp, #784]
+        msr fpcr, x0
+        ldr x0, [sp, #792]
+        msr fpsr, x0
+        ldp q0, q1, [sp, #272]
+        ldp q2, q3, [sp, #304]
+        ldp q4, q5, [sp, #336]
+        ldp q6, q7, [sp, #368]
+        ldp q8, q9, [sp, #400]
+        ldp q10, q11, [sp, #432]
+        ldp q12, q13, [sp, #464]
+        ldp q14, q15, [sp, #496]
+        ldp q16, q17, [sp, #528]
+        ldp q18, q19, [sp, #560]
+        ldp q20, q21, [sp, #592]
+        ldp q22, q23, [sp, #624]
+        ldp q24, q25, [sp, #656]
+        ldp q26, q27, [sp, #688]
+        ldp q28, q29, [sp, #720]
+        ldp q30, q31, [sp, #752]
+    .endm
+
 sync_current_el:
-    sub sp, sp, #272
+    sub sp, sp, #800
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -277,8 +333,10 @@ sync_current_el:
     str x0, [sp, #256]
     mrs x0, esr_el1
     str x0, [sp, #264]
+    save_fp
     mov x0, sp
     bl handle_sync_exception
+    restore_fp
     ldr x0, [sp, #248]
     msr elr_el1, x0
     ldr x0, [sp, #256]
@@ -299,11 +357,11 @@ sync_current_el:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    add sp, sp, #272
+    add sp, sp, #800
     eret
 
     irq_current_el:
-    sub sp, sp, #272
+    sub sp, sp, #800
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -326,8 +384,10 @@ sync_current_el:
     str x0, [sp, #256]
     mrs x0, esr_el1
     str x0, [sp, #264]
+    save_fp
     mov x0, sp
     bl handle_irq
+    restore_fp
     ldr x0, [sp, #248]
     msr elr_el1, x0
     ldr x0, [sp, #256]
@@ -348,13 +408,13 @@ sync_current_el:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    add sp, sp, #272
+    add sp, sp, #800
     eret
 
     // Lower EL AArch64 sync: same frame as current-EL; taken on SP_EL1.
     // Restore kernel TTBR0 before any .data/.bss access (user map omits them).
     sync_lower_el:
-    sub sp, sp, #272
+    sub sp, sp, #800
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     // ADR-039: after identity .data/heap tear, no TLBI VMALLE1 on
@@ -388,8 +448,10 @@ sync_current_el:
     str x0, [sp, #256]
     mrs x0, esr_el1
     str x0, [sp, #264]
+    save_fp
     mov x0, sp
     bl handle_sync_lower_el
+    restore_fp
     ldr x0, [sp, #248]
     msr elr_el1, x0
     ldr x0, [sp, #256]
@@ -410,12 +472,12 @@ sync_current_el:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    add sp, sp, #272
+    add sp, sp, #800
     eret
 
     // Lower EL AArch64 IRQ: restore kernel TTBR0 before GIC/.data (ADR-040).
     irq_lower_el:
-    sub sp, sp, #272
+    sub sp, sp, #800
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     // ADR-039/040: MSR TTBR0 + ISB only (no TLBI VMALLE1).
@@ -448,8 +510,10 @@ sync_current_el:
     str x0, [sp, #256]
     mrs x0, esr_el1
     str x0, [sp, #264]
+    save_fp
     mov x0, sp
     bl handle_irq_lower_el
+    restore_fp
     ldr x0, [sp, #248]
     msr elr_el1, x0
     ldr x0, [sp, #256]
@@ -470,12 +534,12 @@ sync_current_el:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    add sp, sp, #272
+    add sp, sp, #800
     eret
 
     // Lower EL AArch64 FIQ: same TTBR0 restore as IRQ (ADR-043).
     fiq_lower_el:
-    sub sp, sp, #272
+    sub sp, sp, #800
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     // ADR-104: TPIDR_EL1 -> this core's PerCpu block (TTBR1 alias);
@@ -507,8 +571,10 @@ sync_current_el:
     str x0, [sp, #256]
     mrs x0, esr_el1
     str x0, [sp, #264]
+    save_fp
     mov x0, sp
     bl handle_fiq_lower_el
+    restore_fp
     ldr x0, [sp, #248]
     msr elr_el1, x0
     ldr x0, [sp, #256]
@@ -529,13 +595,13 @@ sync_current_el:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    add sp, sp, #272
+    add sp, sp, #800
     eret
 
     // Lower EL AArch64 SError: restore TTBR0; standing returns if taken.
     // No safe trigger on virt/cortex-a57 in this cut — park honesty in el0.
     serror_lower_el:
-    sub sp, sp, #272
+    sub sp, sp, #800
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     // ADR-104: TPIDR_EL1 -> this core's PerCpu block (TTBR1 alias);
@@ -567,8 +633,10 @@ sync_current_el:
     str x0, [sp, #256]
     mrs x0, esr_el1
     str x0, [sp, #264]
+    save_fp
     mov x0, sp
     bl handle_serror_lower_el
+    restore_fp
     ldr x0, [sp, #248]
     msr elr_el1, x0
     ldr x0, [sp, #256]
@@ -589,7 +657,7 @@ sync_current_el:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    add sp, sp, #272
+    add sp, sp, #800
     eret
 
     // x0 = vector kind. Switch SP before any further stores.
@@ -1122,6 +1190,20 @@ pub fn el0_returns() -> u64 {
     EL0_RETURNS.load(Ordering::SeqCst)
 }
 
+/// Step 4b (ADR-123): true when CPACR_EL1.FPEN (bits 21:20) == 0b11,
+/// enabling hardware FP/NEON in both EL1 and EL0 without trapping.
+pub fn fpen_enabled() -> bool {
+    let v: u64;
+    unsafe {
+        core::arch::asm!(
+            "mrs {v}, cpacr_el1",
+            v = out(reg) v,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((v >> 20) & 0b11) == 0b11
+}
+
 /// True when the caught ADR-080 fault saved SPSR.PAN (bit 22).
 pub fn pan_el1_fault_spsr_pan() -> bool {
     PAN_EL1_SPSR_PAN.load(Ordering::SeqCst)
@@ -1317,6 +1399,17 @@ unsafe fn eret_to_el0_spsr_ttbr(user_pc: u64, user_arg: u64, user_sp: u64, spsr:
         "stp x25, x26, [sp, #-16]!",
         "stp x27, x28, [sp, #-16]!",
         "stp x29, x30, [sp, #-16]!",
+        // Step 4b (ADR-123): save EL1 callee-saved FP/SIMD (q8..q15) + FPCR/FPSR
+        // on the kernel stack before scrubbing all SIMD regs for EL0 entry.
+        "sub sp, sp, #144",
+        "stp q8, q9, [sp, #0]",
+        "stp q10, q11, [sp, #32]",
+        "stp q12, q13, [sp, #64]",
+        "stp q14, q15, [sp, #96]",
+        "mrs {ksp}, fpcr",
+        "str {ksp}, [sp, #128]",
+        "mrs {ksp}, fpsr",
+        "str {ksp}, [sp, #136]",
         "mov {ksp}, sp",
         "adr {cont}, 2f",
         "str {ksp}, [{kslot}]",
@@ -1329,11 +1422,55 @@ unsafe fn eret_to_el0_spsr_ttbr(user_pc: u64, user_arg: u64, user_sp: u64, spsr:
         "msr spsr_el1, {spsr}",
         "msr sp_el0, {usp}",
         "mov x0, {uarg}",
+        // ADR-123: scrub all EL0-visible FP/SIMD state so zero kernel bits leak.
+        "msr fpcr, xzr",
+        "msr fpsr, xzr",
+        "movi v0.2d, #0",
+        "movi v1.2d, #0",
+        "movi v2.2d, #0",
+        "movi v3.2d, #0",
+        "movi v4.2d, #0",
+        "movi v5.2d, #0",
+        "movi v6.2d, #0",
+        "movi v7.2d, #0",
+        "movi v8.2d, #0",
+        "movi v9.2d, #0",
+        "movi v10.2d, #0",
+        "movi v11.2d, #0",
+        "movi v12.2d, #0",
+        "movi v13.2d, #0",
+        "movi v14.2d, #0",
+        "movi v15.2d, #0",
+        "movi v16.2d, #0",
+        "movi v17.2d, #0",
+        "movi v18.2d, #0",
+        "movi v19.2d, #0",
+        "movi v20.2d, #0",
+        "movi v21.2d, #0",
+        "movi v22.2d, #0",
+        "movi v23.2d, #0",
+        "movi v24.2d, #0",
+        "movi v25.2d, #0",
+        "movi v26.2d, #0",
+        "movi v27.2d, #0",
+        "movi v28.2d, #0",
+        "movi v29.2d, #0",
+        "movi v30.2d, #0",
+        "movi v31.2d, #0",
         // ADR-039: no TLBI VMALLE1 on EL0 entry (identity .data/heap torn).
         "msr ttbr0_el1, {uttbr}",
         "isb",
         "eret",
         "2:",
+        "ldr x9, [sp, #128]",
+        "msr fpcr, x9",
+        "ldr x9, [sp, #136]",
+        "msr fpsr, x9",
+        "ldp q8, q9, [sp, #0]",
+        "ldp q10, q11, [sp, #32]",
+        "ldp q12, q13, [sp, #64]",
+        "ldp q14, q15, [sp, #96]",
+        "add sp, sp, #144",
         "ldp x29, x30, [sp], #16",
         "ldp x27, x28, [sp], #16",
         "ldp x25, x26, [sp], #16",
@@ -1368,6 +1505,30 @@ unsafe fn eret_to_el0_spsr_ttbr(user_pc: u64, user_arg: u64, user_sp: u64, spsr:
         lateout("x16") _,
         lateout("x17") _,
         lateout("x18") _,
+        lateout("v0") _,
+        lateout("v1") _,
+        lateout("v2") _,
+        lateout("v3") _,
+        lateout("v4") _,
+        lateout("v5") _,
+        lateout("v6") _,
+        lateout("v7") _,
+        lateout("v16") _,
+        lateout("v17") _,
+        lateout("v18") _,
+        lateout("v19") _,
+        lateout("v20") _,
+        lateout("v21") _,
+        lateout("v22") _,
+        lateout("v23") _,
+        lateout("v24") _,
+        lateout("v25") _,
+        lateout("v26") _,
+        lateout("v27") _,
+        lateout("v28") _,
+        lateout("v29") _,
+        lateout("v30") _,
+        lateout("v31") _,
         options(preserves_flags),
     );
 }
@@ -1386,6 +1547,11 @@ fn return_from_el0(ctx: &mut ExceptionContext) {
             options(nostack, preserves_flags),
         );
     }
+    // Step 4b (ADR-123): scrub EL0 FP/SIMD registers on every exit path
+    // (SYS_EXIT, fault, CPU-budget kill, SError) so zero EL0 state leaks.
+    ctx.q = [[0; 2]; 32];
+    ctx.fpcr = 0;
+    ctx.fpsr = 0;
     ctx.elr = EL0_CONT.load(Ordering::SeqCst);
     // ADR-098 fix: resume the kernel with PSTATE.PAN set once ADR-080 enabled
     // it. `SPSR_EL1T_MASKED` alone has PAN (bit 22) clear, so every return

@@ -59,6 +59,8 @@ const MAX_PAGES: usize = 8;
 pub(crate) const DEFAULT_APP_MAX_PAGES: usize = 3;
 pub(crate) const DEFAULT_APP_MAX_HANDLES: u32 = syscall::DEFAULT_APP_MAX_HANDLES;
 pub(crate) const DEFAULT_APP_MAX_CPU_TICKS: u64 = 200;
+/// Step 4b (ADR-123): bounded EL0 CPU tick budget for inference apps (10x default).
+pub(crate) const INFER_APP_MAX_CPU_TICKS: u64 = 2_000;
 pub(crate) const DEFAULT_APP_MAX_OUTPUT_BYTES: u64 = syscall::DEFAULT_APP_MAX_OUTPUT_BYTES;
 
 /// ADR-114 R4b / R4c: explicit per-app resource limits enforced by the loader
@@ -81,6 +83,17 @@ impl AppLimits {
             max_pages: DEFAULT_APP_MAX_PAGES,
             max_handles: DEFAULT_APP_MAX_HANDLES,
             max_cpu_ticks: DEFAULT_APP_MAX_CPU_TICKS,
+            max_output_bytes: DEFAULT_APP_MAX_OUTPUT_BYTES,
+        }
+    }
+
+    /// Step 4b (ADR-123): bounded limits for EL0 inference apps (longer CPU
+    /// budget while keeping ADR-097 3-page layout and handle/output caps).
+    pub(crate) const fn inference_limits() -> Self {
+        Self {
+            max_pages: DEFAULT_APP_MAX_PAGES,
+            max_handles: DEFAULT_APP_MAX_HANDLES,
+            max_cpu_ticks: INFER_APP_MAX_CPU_TICKS,
             max_output_bytes: DEFAULT_APP_MAX_OUTPUT_BYTES,
         }
     }
@@ -742,13 +755,28 @@ pub(crate) fn run_image_expecting_uart_range(
     min_uart_len: u64,
     max_uart_len: u64,
 ) -> bool {
+    run_image_expecting_uart_range_with_limits(
+        elf,
+        min_uart_len,
+        max_uart_len,
+        AppLimits::default_limits(),
+    )
+}
+
+/// Step 4b (ADR-123): like `run_image_expecting_uart_range`, with explicit
+/// per-app resource limits (e.g. `AppLimits::inference_limits()`).
+pub(crate) fn run_image_expecting_uart_range_with_limits(
+    elf: &[u8],
+    min_uart_len: u64,
+    max_uart_len: u64,
+    limits: AppLimits,
+) -> bool {
     if el0::is_active() || !paging::user_map_ready() {
         return false;
     }
     let Ok(img) = parse_elf64(elf) else {
         return false;
     };
-    let limits = AppLimits::default_limits();
     syscall::reset_probe_flags();
     let Ok((entry, pages, stack)) = load_image_with_limit(elf, &img, limits.max_pages) else {
         return false;

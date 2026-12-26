@@ -70,6 +70,8 @@ WORKAPP_NAME = b"WORKAPP " + b"   "
 TELAPP_NAME = b"TELAPP  " + b"   "
 INFERAPP_NAME = b"INFERAPP" + b"   "
 INFERIN_NAME = b"INFERIN " + b"   "
+MODELQ4_NAME = b"MODELQ4 " + b"   "
+MODELQ8_NAME = b"MODELQ8 " + b"   "
 INFEROUT_NAME = b"INFEROUT" + b"   "
 INFERTMP_NAME = b"INFERTMP" + b"   "
 TELOUT_NAME = b"TELOUT  " + b"   "
@@ -83,6 +85,7 @@ WVSEAT_NAME = b"WVSEAT  " + b"   "  # ADR-114 R3c opt-in point file
 STALE_WORKTMP = (b"stale-half-written-record-line\n" * 20)[:600]
 STALE_WORKOUT = b"1,5,0000\nok=1 rejected=0\n"
 WORKIN_MAX = 65_536  # vfs::FAT_FILE_MAX (ADR-115)
+RO_MODEL_MAX = 512 * 1024  # vfs::FAT_RO_MODEL_MAX (ADR-123)
 FWR_NAME = b"FWR     " + b"   "
 FWR_BYTES = b"fat-nw"
 APP_MAX = 64 * 1024
@@ -255,7 +258,7 @@ def _put_data(img: bytearray, start_cluster: int, data: bytes) -> None:
     img[data_off : data_off + len(data)] = data
 
 
-def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None, telapp: bytes | None = None, inferapp: bytes | None = None, inferin: bytes | None = None) -> bytearray:
+def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None, telapp: bytes | None = None, inferapp: bytes | None = None, inferin: bytes | None = None, modelq4: bytes | None = None, modelq8: bytes | None = None) -> bytearray:
     clusters = cluster_count()
     if clusters < 4085 or clusters >= 65525:
         raise SystemExit(f"mkfat16: cluster count {clusters} is not FAT16")
@@ -521,6 +524,20 @@ def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = Non
         _put_data(img, next_cluster, inferin)
         next_cluster = last + 1
         dir_index += 1
+
+    for mlabel, mname, mdata in (("modelq4", MODELQ4_NAME, modelq4), ("modelq8", MODELQ8_NAME, modelq8)):
+        if mdata is not None:
+            if not mdata or len(mdata) > RO_MODEL_MAX:
+                raise SystemExit(f"mkfat16: {mlabel} {len(mdata)} bytes not in 1..={RO_MODEL_MAX}")
+            nclus = clusters_for(len(mdata))
+            last = next_cluster + nclus - 1
+            if last >= cluster_count() + 2:
+                raise SystemExit(f"mkfat16: {mlabel} needs {nclus} clusters; volume too small")
+            _write_chain(fat, next_cluster, nclus)
+            _put_dirent(img, root, dir_index, mname, next_cluster, len(mdata))
+            _put_data(img, next_cluster, mdata)
+            next_cluster = last + 1
+            dir_index += 1
 
     if wvse_at is not None:
         # ADR-114 R3c (opt-in `workapp-vserror` builds only): the virtual
@@ -1190,6 +1207,16 @@ def main() -> int:
         help="Step 4a CTIN v1 model+samples input as FAT /inferin (opt-in)",
     )
     p.add_argument(
+        "--modelq4",
+        metavar="FILE",
+        help="Step 4b quantized Q4_0 GGUF model as FAT /modelq4 (up to 512 KiB, opt-in)",
+    )
+    p.add_argument(
+        "--modelq8",
+        metavar="FILE",
+        help="Step 4b quantized Q8_0 GGUF model as FAT /modelq8 (up to 512 KiB, opt-in)",
+    )
+    p.add_argument(
         "--check-inferout",
         metavar="GOLDEN",
         help="after a guest run: FAT /inferout equals GOLDEN byte for byte, /infertmp gone",
@@ -1370,7 +1397,19 @@ def main() -> int:
             raise SystemExit(f"mkfat16: inferin not found: {args.inferin}")
         with open(args.inferin, "rb") as f:
             inferin_bytes = f.read()
-    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None, telapp_bytes, inferapp_bytes, inferin_bytes)
+    modelq4_bytes = None
+    if args.modelq4:
+        if not os.path.isfile(args.modelq4):
+            raise SystemExit(f"mkfat16: modelq4 not found: {args.modelq4}")
+        with open(args.modelq4, "rb") as f:
+            modelq4_bytes = f.read()
+    modelq8_bytes = None
+    if args.modelq8:
+        if not os.path.isfile(args.modelq8):
+            raise SystemExit(f"mkfat16: modelq8 not found: {args.modelq8}")
+        with open(args.modelq8, "rb") as f:
+            modelq8_bytes = f.read()
+    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None, telapp_bytes, inferapp_bytes, inferin_bytes, modelq4_bytes, modelq8_bytes)
     with open(args.image, "wb") as f:
         f.write(img)
     extra = ""
@@ -1400,6 +1439,10 @@ def main() -> int:
         extra += f" file=/inferapp bytes={len(inferapp_bytes)}"
     if inferin_bytes is not None:
         extra += f" file=/inferin bytes={len(inferin_bytes)}"
+    if modelq4_bytes is not None:
+        extra += f" file=/modelq4 bytes={len(modelq4_bytes)}"
+    if modelq8_bytes is not None:
+        extra += f" file=/modelq8 bytes={len(modelq8_bytes)}"
     print(
         f"mkfat16: wrote {args.image} bytes={len(img)} "
         f"file=/probe payload={PROBE_BYTES.decode()}{extra} "

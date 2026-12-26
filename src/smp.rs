@@ -150,6 +150,12 @@ global_asm!(
     .global _secondary_entry
     // x0 = PSCI context_id = PA of BLOCK. MMU off, EL1, SPSel=1, no stack.
     _secondary_entry:
+        // Step 4b (ADR-123): enable EL1/EL0 FP/SIMD (CPACR_EL1.FPEN = 0b11)
+        // on secondary cores before any Rust code executes.
+        mrs x9, cpacr_el1
+        orr x9, x9, #(3 << 20)
+        msr cpacr_el1, x9
+        isb
         mrs x9, mpidr_el1
         movz x10, #0x0900, lsl #16      // PL011 DR (PA; MMU off)
         adr x11, 9f

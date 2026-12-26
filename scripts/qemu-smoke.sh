@@ -677,7 +677,9 @@ img="${CTOS_BLK_IMAGE:-$ROOT/target/fat16.img}"
 inferapp="${CTOS_INFERAPP_ELF:-$ROOT/target/infer-libctos.elf}"
 inferin="${CTOS_INFERIN:-$ROOT/tests/fixtures/step4a/inferin}"
 inferout_golden="$ROOT/tests/fixtures/step4a/inferout"
-python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --inferapp "$inferapp" --inferin "$inferin" --stale-work "$img"
+modelq4="${CTOS_MODELQ4:-$ROOT/tests/fixtures/step4b/tiny_lm_q4_0.gguf}"
+modelq8="${CTOS_MODELQ8:-$ROOT/tests/fixtures/step4b/tiny_lm_q8_0.gguf}"
+python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --inferapp "$inferapp" --inferin "$inferin" --modelq4 "$modelq4" --modelq8 "$modelq8" --stale-work "$img"
 python3 "$ROOT/scripts/mkfat16.py" --check --require-app --require-app2 --require-app3 --require-app4 --require-app5 --require-app6 --require-app7 --require-app8 --require-app9 "$img"
 export CTOS_BLK_IMAGE="$img"
 export CTOS_APP_ELF="$app"
@@ -1621,6 +1623,19 @@ if ! python3 "$ROOT/scripts/mkfat16.py" --check-inferout "$inferout_golden" "$im
     exit 1
 fi
 echo "qemu-smoke: Step 4a bare-metal engine-core (Q8_0) + EL0 /inferapp (/inferout exact) ok"
+
+# Step 4b (ADR-123): hardware FP/NEON enable + FAT16 >64 KiB RO model (/modelq4) simd-neon parity.
+if grep -E -q 'infer4b: (fail|probe missed)' "$log"; then
+    echo "qemu-smoke: saw Step 4b inference failure marker on serial (qemu exit $qemu_ec)" >&2
+    exit 1
+fi
+for need in "infer4b: fp fpen=1 simd=simd-neon" "infer4b: ok model=/modelq4 bytes=111520 backend=simd-neon tokens=224,224,221,221,221,221 "; do
+    if ! grep -F -q "$need" "$log"; then
+        echo "qemu-smoke: missing '$need' on serial (Step 4b / ADR-123, qemu exit $qemu_ec)" >&2
+        exit 1
+    fi
+done
+echo "qemu-smoke: Step 4b FP/NEON + FAT16 RO model (/modelq4, 111520 B) simd-neon parity ok"
 # Fail-closed negatives: the compare must catch a one-byte corruption and a
 # missing trailer (incomplete output), or it proves nothing.
 work_bad=$(mktemp)
@@ -2366,7 +2381,9 @@ test_log=$(mktemp)
 set +e
 # ADR-114 R3b: the two read-error sweeps (250 faults each, plus a recovery run)
 # outgrew the old 30 s wall on CI (cargo test exit 124). Belt against a hang only.
-TEST_TIMEOUT_SECS="${CTOS_TEST_TIMEOUT:-180}"
+# Step 4b (ADR-123): eager FP/SIMD save/restore adds TCG vector-helper overhead
+# across workfault/worksoak's thousands of syscalls; keep belt well above ~290s.
+TEST_TIMEOUT_SECS="${CTOS_TEST_TIMEOUT:-360}"
 timeout "$TEST_TIMEOUT_SECS" cargo test -- --nocapture >"$test_log" 2>&1
 test_ec=$?
 set -e

@@ -287,6 +287,22 @@ def prepare_fat16(root: str) -> str:
             and os.path.isfile(os.environ.get("CTOS_INFERIN") or os.path.join(root, "tests", "fixtures", "step4a", "inferin"))
             else []
         )
+        + (
+            [
+                "--modelq4",
+                os.environ.get("CTOS_MODELQ4") or os.path.join(root, "tests", "fixtures", "step4b", "tiny_lm_q4_0.gguf"),
+            ]
+            if os.path.isfile(os.environ.get("CTOS_MODELQ4") or os.path.join(root, "tests", "fixtures", "step4b", "tiny_lm_q4_0.gguf"))
+            else []
+        )
+        + (
+            [
+                "--modelq8",
+                os.environ.get("CTOS_MODELQ8") or os.path.join(root, "tests", "fixtures", "step4b", "tiny_lm_q8_0.gguf"),
+            ]
+            if os.path.isfile(os.environ.get("CTOS_MODELQ8") or os.path.join(root, "tests", "fixtures", "step4b", "tiny_lm_q8_0.gguf"))
+            else []
+        )
         + shlex.split(os.environ.get("CTOS_MKFAT16_EXTRA", "")),
         stdout=subprocess.DEVNULL,
     )

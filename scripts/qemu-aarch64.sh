@@ -59,6 +59,8 @@ APP9="${CTOS_APP9_ELF:-$ROOT/target/work-libctos.elf}"
 WORKIN="${CTOS_WORKIN:-$ROOT/tests/fixtures/adr114/workin}"
 INFERAPP="${CTOS_INFERAPP_ELF:-$ROOT/target/infer-libctos.elf}"
 INFERIN="${CTOS_INFERIN:-$ROOT/tests/fixtures/step4a/inferin}"
+MODELQ4="${CTOS_MODELQ4:-$ROOT/tests/fixtures/step4b/tiny_lm_q4_0.gguf}"
+MODELQ8="${CTOS_MODELQ8:-$ROOT/tests/fixtures/step4b/tiny_lm_q8_0.gguf}"
 if [ ! -f "$APP" ]; then
     echo "qemu-aarch64: missing app ELF $APP (A9 / ADR-030; cargo build publishes it)" >&2
     exit 1
@@ -102,6 +104,12 @@ fi
 INFER_ARGS=""
 if [ -f "$INFERAPP" ] && [ -f "$INFERIN" ]; then
     INFER_ARGS="--inferapp $INFERAPP --inferin $INFERIN"
+fi
+if [ -f "$MODELQ4" ]; then
+    INFER_ARGS="$INFER_ARGS --modelq4 $MODELQ4"
+fi
+if [ -f "$MODELQ8" ]; then
+    INFER_ARGS="$INFER_ARGS --modelq8 $MODELQ8"
 fi
 # shellcheck disable=SC2086
 if ! python3 "$ROOT/scripts/mkfat16.py" --app "$APP" --app2 "$APP2" --app3 "$APP3" --app4 "$APP4" --app5 "$APP5" --app6 "$APP6" --app7 "$APP7" --app8 "$APP8" --app9 "$APP9" --workin "$WORKIN" $INFER_ARGS "$IMG" >/dev/null; then

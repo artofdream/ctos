@@ -23,8 +23,9 @@ use crate::uart;
 /// Physical / identity start of the heap pool. 0 until `init`.
 static HEAP_PA: AtomicU64 = AtomicU64::new(0);
 
-/// 16 frames = 64 KiB. Enough for Box/Vec smoke; not a general size claim.
-pub const HEAP_FRAMES: usize = 16;
+/// 256 frames = 1 MiB (ADR-123, raised from 16 frames / 64 KiB so Step 4b
+/// quantized GGUF models > 64 KiB load and execute in the TTBR1 kernel heap).
+pub const HEAP_FRAMES: usize = 256;
 pub const HEAP_SIZE: usize = HEAP_FRAMES * frame::FRAME_SIZE as usize;
 
 const ALIGN: usize = 16;

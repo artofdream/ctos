@@ -36,7 +36,7 @@ use spin::Mutex;
 
 use crate::timer;
 use crate::uart;
-use crate::vfs::{self, FsError, VfsOps, FAT_FILE_MAX, PATH_MAX};
+use crate::vfs::{self, FsError, VfsOps, FAT_FILE_MAX, FAT_RO_MODEL_MAX, PATH_MAX};
 use crate::virtio;
 
 const SECTOR: usize = 512;
@@ -58,7 +58,7 @@ const MKDIR_PATH: &str = "/fdir";
 /// One-level nested directory under `/fdir` (ADR-077).
 const NEST_PATH: &str = "/fdir/nest";
 /// Cap on names returned by one root `readdir` (ADR-056).
-pub const READDIR_MAX: usize = 16;
+pub const READDIR_MAX: usize = 32;
 /// Memfs path for the ADR-051 compared write (same payload as WRITE_BYTES).
 const MEMFS_CMP_PATH: &str = "/mwprobe";
 /// Memfs path for the ADR-065 compared read (same payload as PROBE_BYTES).
@@ -1627,6 +1627,31 @@ pub fn mkdir(path: &str) -> Result<(), FsError> {
 /// Remove an empty FAT16 directory (root or one nested). Not POSIX `rmdir`.
 pub fn rmdir(path: &str) -> Result<(), FsError> {
     FAT.lock().rmdir_empty(path)
+}
+
+/// Step 4b (ADR-123): read a bounded read-only model file from the FAT16 root
+/// directory up to `min(max_bytes, FAT_RO_MODEL_MAX)` bytes without relaxing
+/// `FAT_FILE_MAX` (64 KiB, ADR-115) for general/writable VFS paths.
+pub fn read_ro_model(path: &str, max_bytes: usize) -> Result<Vec<u8>, FsError> {
+    let g = FAT.lock();
+    if !g.mounted {
+        return Err(FsError::Missing);
+    }
+    let name = path_to_83(path).ok_or(FsError::BadPath)?;
+    let found = g.lookup_checked(&name).map_err(|()| FsError::BadHandle)?;
+    let (cluster, size) = found.ok_or(FsError::Missing)?;
+    let cap = core::cmp::min(max_bytes, FAT_RO_MODEL_MAX);
+    if size as usize > cap {
+        return Err(FsError::TooBig);
+    }
+    let mut out = alloc::vec![0u8; size as usize];
+    if size > 0 {
+        let n = g.read_at(cluster, size, 0, &mut out)?;
+        if n != size as usize {
+            return Err(FsError::BadHandle);
+        }
+    }
+    Ok(out)
 }
 
 /// Read a mounted FAT path through the same VFS `open` as A7 `/probe`
