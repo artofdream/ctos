@@ -1,6 +1,6 @@
 # ADR-125 — EL0 tiny LM decoded-text output
 
-- **Status:** **Proposed** (2026-12-27 CET). Review-only draft PR on `feat/el0-lm-decoded-text`, based on `main` `3b4cf6ac`. Stays Proposed until merge and green `main` CI. Changes **no claim**; does not widen ADR-091 rev 4 or ADR-106. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
+- **Status:** **Accepted** (2026-12-27 CET). Merged via [#239](https://github.com/artofdream/ctos/pull/239) (`feat/el0-lm-decoded-text`) on 2026-12-27 11:43 CET (`e2274db6`, reviewed head `537ca806`); green `main` CI on `e2274db6` (2026-12-27 12:34 CET): [smoke 52096639388](https://github.com/artofdream/ctos/actions/runs/52096639388) (5/5 jobs), [archify-honesty 52096639346](https://github.com/artofdream/ctos/actions/runs/52096639346), [pages 52096639447](https://github.com/artofdream/ctos/actions/runs/52096639447), whose `ubuntu-24.04`, `ubuntu-24.04-arm` and NMI pin smoke jobs log `qemu-smoke: ADR-125 EL0 tiny LM decoded text (/lmapp + /modelq4, text_bytes=18) host parity ok`. QEMU `virt` TCG only; synthetic untrained fixtures, so the decoded text is six U+FFFD replacement characters, not language; not a real-board result and not a claim of full process isolation. Changes **no claim**; does not widen ADR-091 rev 4 or ADR-106. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - **Date:** 2026-12-27 (CET)
 - **Base:** `main` `3b4cf6ac` (after [ADR-124](ADR-124-el0-tiny-lm.md) acceptance in #238)
 - **Upstream engine:** `artofdream/rust-inference-engine` commit `7f0a71e` (vendored in `vendor/engine-core`, `#![no_std]` + `alloc`, zero external dependencies). The vendored `tokenizer.rs` already provides `Tokenizer::from_gguf` and `Tokenizer::decode` for `tokenizer.ggml.model = "llama"` vocabularies with `<0xXX>` byte-fallback tokens, so no re-vendor was needed. Upstream `main` has since added GPT-2 byte-level BPE support; that is not required by the Step 4b fixtures and was not pulled in.
@@ -35,4 +35,4 @@
 - QEMU `virt` TCG only, via `cargo test` and `./scripts/qemu-smoke.sh`.
 - Synthetic fixtures, not trained models; decoded output is replacement characters, not language.
 - Not a real-board result, not a benchmark, and not a claim of full process isolation.
-- ADR-125 stays **Proposed** and its honesty-ledger row stays **Unknown** until merge and green `main` CI.
+- Merged in [#239](https://github.com/artofdream/ctos/pull/239) (`e2274db6`) and `main` CI on `e2274db6` is green, so ADR-125 is **Accepted** and its honesty-ledger row is **Verified** (recorded 2026-12-27 CET).
