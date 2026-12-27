@@ -1650,6 +1650,24 @@ for need in "libctos: lm-hi" "lm: ok t=224,224,221,221,221,221 l=0x" " b=143264"
     fi
 done
 echo "qemu-smoke: ADR-124 EL0 tiny LM (/lmapp + /modelq4, 111520 B) simd-neon parity ok"
+
+# ADR-125: EL0 /lmapp decodes its generated tokens to text with engine-core's
+# no_std Tokenizer (model GGUF tokenizer.ggml.tokens, skip_special) and emits
+# "lm: text=<utf-8>" before the unchanged "lm: ok" parity line. Both Step 4b
+# fixtures decode to six U+FFFD (EF BF BD); the kernel probe requires the EL0
+# bytes to equal its own engine-core decode and logs text_parity=exact.
+lm_text_line=$(printf 'lm: text=\357\277\275\357\277\275\357\277\275\357\277\275\357\277\275\357\277\275')
+for need in "$lm_text_line" "text_bytes=18 text_parity=exact"; do
+    if ! grep -F -q "$need" "$log"; then
+        echo "qemu-smoke: missing ADR-125 EL0 decoded-text marker on serial (qemu exit $qemu_ec)" >&2
+        exit 1
+    fi
+done
+if grep -E -q "lm: fail reason=(tokenizer|decode|text_len)" "$log"; then
+    echo "qemu-smoke: saw ADR-125 EL0 decoded-text failure marker on serial (qemu exit $qemu_ec)" >&2
+    exit 1
+fi
+echo "qemu-smoke: ADR-125 EL0 tiny LM decoded text (/lmapp + /modelq4, text_bytes=18) host parity ok"
 # Fail-closed negatives: the compare must catch a one-byte corruption and a
 # missing trailer (incomplete output), or it proves nothing.
 work_bad=$(mktemp)

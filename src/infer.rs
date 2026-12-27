@@ -16,7 +16,7 @@
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use engine_core::{argmax_logit, GgufFile, KernelBackend, LlamaModel, SingleThreadRunner};
+use engine_core::{argmax_logit, GgufFile, KernelBackend, LlamaModel, SingleThreadRunner, Tokenizer};
 
 use crate::exception;
 use crate::fat;
@@ -551,6 +551,53 @@ fn parse_lm_uart_line(line: &[u8]) -> Option<([u32; GEN_STEPS], u32, usize)> {
     Some((tokens, logit_bits, budget))
 }
 
+/// ADR-125: host-reference decoded text of the generated tokens, computed in
+/// the kernel from the same model bytes with the same vendored engine-core
+/// `Tokenizer::from_gguf` + `decode(.., skip_special = true)` that EL0 `/lmapp`
+/// runs. Returns the decoded UTF-8 bytes.
+fn host_decode_generated(model_bytes: &[u8], tokens: &[u32]) -> Option<Vec<u8>> {
+    let gguf = GgufFile::from_bytes(model_bytes).ok()?;
+    let tok = Tokenizer::from_gguf(&gguf).ok()?;
+    let text = tok.decode(tokens, true).ok()?;
+    Some(text.into_bytes())
+}
+
+/// ADR-125: find the single EL0 line `lm: text=<bytes>\n` in the accumulated
+/// UART log and return `<bytes>`.
+fn parse_lm_text_line(log: &[u8]) -> Option<&[u8]> {
+    let mut found: Option<&[u8]> = None;
+    for line in log.split_inclusive(|&b| b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"lm: text=") {
+            let body = rest.strip_suffix(b"\n")?;
+            if found.is_some() {
+                return None;
+            }
+            found = Some(body);
+        }
+    }
+    found
+}
+
+/// ADR-125: the accumulated UART log must hold the decoded-text line, and its
+/// bytes must equal the kernel-side engine-core decode of `tokens`.
+fn lm_text_parity(model_bytes: &[u8], tokens: &[u32]) -> Option<Vec<u8>> {
+    let mut log = [0u8; crate::syscall::UART_LOG_MAX];
+    let (n, overflow) = crate::syscall::uart_log_bytes(&mut log);
+    if overflow {
+        return None;
+    }
+    let el0_text = parse_lm_text_line(&log[..n])?;
+    let host_text = host_decode_generated(model_bytes, tokens)?;
+    if el0_text != host_text.as_slice() || el0_text != LM_TEXT_FFFD6 {
+        return None;
+    }
+    Some(host_text)
+}
+
+/// ADR-125 pinned decoded bytes for both Step 4b fixtures: the six generated
+/// tokens are byte-fallback tokens for invalid UTF-8 bytes, so engine-core's
+/// lossy decode yields six U+FFFD (EF BF BD) characters.
+const LM_TEXT_FFFD6: &[u8] = b"\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd";
 
 #[allow(dead_code)]
 fn observe_el0_lm_probe() -> bool {
@@ -586,9 +633,6 @@ fn observe_el0_lm_probe() -> bool {
     let cpu = crate::el0::app_cpu_ticks_used();
     let mut last = [0u8; crate::syscall::UART_WRITE_MAX as usize];
     let n = crate::syscall::last_uart_bytes(&mut last);
-    drop(model_bytes);
-    drop(elf);
-    let frames_after = crate::frame::allocated_frames();
 
     let mut w = uart::raw();
     let parsed = parse_lm_uart_line(&last[..n]);
@@ -596,10 +640,18 @@ fn observe_el0_lm_probe() -> bool {
         let _ = writeln!(w, "lmapp: fail parse status={:?} cpu_ticks={}", status, cpu);
         return false;
     };
+    let text_ok = match parsed {
+        Some((tokens, _, _)) => lm_text_parity(&model_bytes, &tokens),
+        None => None,
+    };
+    drop(model_bytes);
+    drop(elf);
+    let frames_after = crate::frame::allocated_frames();
     if status != Some(0)
         || tokens != HOST_4B_Q4_TOKENS
         || budget != HOST_4B_Q4_BUDGET
         || !logit_close(logit_bits, HOST_4B_Q4_LOGIT_BITS)
+        || text_ok.is_none()
         || frames_before != frames_after
     {
         let _ = writeln!(
@@ -611,8 +663,9 @@ fn observe_el0_lm_probe() -> bool {
     }
     let _ = writeln!(
         w,
-        "lmapp: ok model={} bytes={} backend=simd-neon tokens={},{},{},{},{},{} logit_bits={:#010x} budget={} cpu_ticks={} parity=exact",
-        MODEL_Q4_PATH, HOST_4B_Q4_BYTES, tokens[0], tokens[1], tokens[2], tokens[3], tokens[4], tokens[5], logit_bits, budget, cpu
+        "lmapp: ok model={} bytes={} backend=simd-neon tokens={},{},{},{},{},{} logit_bits={:#010x} budget={} cpu_ticks={} parity=exact text_bytes={} text_parity=exact",
+        MODEL_Q4_PATH, HOST_4B_Q4_BYTES, tokens[0], tokens[1], tokens[2], tokens[3], tokens[4], tokens[5], logit_bits, budget, cpu,
+        text_ok.as_ref().map_or(0, Vec::len)
     );
     true
 }
@@ -631,15 +684,22 @@ fn lm4b_el0_q4_0_neon_matches_host_and_zero_leaks() {
     let cpu = crate::el0::app_cpu_ticks_used();
     let mut last = [0u8; crate::syscall::UART_WRITE_MAX as usize];
     let n = crate::syscall::last_uart_bytes(&mut last);
+    let parsed = parse_lm_uart_line(&last[..n]);
+    let text = match parsed {
+        Some((tokens, _, _)) => lm_text_parity(&model, &tokens),
+        None => None,
+    };
     drop(model);
     drop(elf);
     let frames_after = crate::frame::allocated_frames();
 
     assert_eq!(status, Some(0), "EL0 /lmapp Q4_0 must exit 0");
-    let (tokens, logit_bits, budget) = parse_lm_uart_line(&last[..n]).expect("parse EL0 Q4_0 line");
+    let (tokens, logit_bits, budget) = parsed.expect("parse EL0 Q4_0 line");
     assert_eq!(tokens, HOST_4B_Q4_TOKENS, "EL0 /lmapp Q4_0 exact tokens");
     assert_eq!(budget, HOST_4B_Q4_BUDGET, "EL0 /lmapp Q4_0 exact budget");
     assert!(logit_close(logit_bits, HOST_4B_Q4_LOGIT_BITS), "EL0 /lmapp Q4_0 logit parity");
+    let text = text.expect("EL0 /lmapp Q4_0 decoded text equals host engine-core decode");
+    assert_eq!(text.as_slice(), LM_TEXT_FFFD6, "EL0 /lmapp Q4_0 decoded text pinned bytes");
     assert!(cpu <= loader::LM_APP_MAX_CPU_TICKS, "cpu ticks within budget");
     assert_eq!(frames_before, frames_after, "zero leaked frames after EL0 Q4_0 run");
     assert_eq!(paging::el0_reach(false).leaks, 0, "el0_reach clean at rest");
@@ -658,15 +718,22 @@ fn lm4b_el0_q8_0_neon_matches_host_and_zero_leaks() {
     let cpu = crate::el0::app_cpu_ticks_used();
     let mut last = [0u8; crate::syscall::UART_WRITE_MAX as usize];
     let n = crate::syscall::last_uart_bytes(&mut last);
+    let parsed = parse_lm_uart_line(&last[..n]);
+    let text = match parsed {
+        Some((tokens, _, _)) => lm_text_parity(&model, &tokens),
+        None => None,
+    };
     drop(model);
     drop(elf);
     let frames_after = crate::frame::allocated_frames();
 
     assert_eq!(status, Some(0), "EL0 /lmapp Q8_0 must exit 0");
-    let (tokens, logit_bits, budget) = parse_lm_uart_line(&last[..n]).expect("parse EL0 Q8_0 line");
+    let (tokens, logit_bits, budget) = parsed.expect("parse EL0 Q8_0 line");
     assert_eq!(tokens, HOST_4B_Q8_TOKENS, "EL0 /lmapp Q8_0 exact tokens");
     assert_eq!(budget, HOST_4B_Q8_BUDGET, "EL0 /lmapp Q8_0 exact budget");
     assert!(logit_close(logit_bits, HOST_4B_Q8_LOGIT_BITS), "EL0 /lmapp Q8_0 logit parity");
+    let text = text.expect("EL0 /lmapp Q8_0 decoded text equals host engine-core decode");
+    assert_eq!(text.as_slice(), LM_TEXT_FFFD6, "EL0 /lmapp Q8_0 decoded text pinned bytes");
     assert!(cpu <= loader::LM_APP_MAX_CPU_TICKS, "cpu ticks within budget");
     assert_eq!(frames_before, frames_after, "zero leaked frames after EL0 Q8_0 run");
 }
