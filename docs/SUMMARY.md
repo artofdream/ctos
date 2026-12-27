@@ -173,7 +173,7 @@
 - [ADR-122: Step 4a bare-metal inference integration, vendored `engine-core` + EL0 `/inferapp` (Accepted 2026-12-27; no claim change)](03-adr/ADR-122-step4a-bare-metal-inference.md)
 - [ADR-123: Step 4b hardware FP/NEON context switch and bounded model caps (Accepted 2026-12-27; no claim change)](03-adr/ADR-123-step4b-neon-and-model-caps.md)
 - [ADR-124 — EL0 tiny LM execution (Accepted 2026-12-27; no claim change)](03-adr/ADR-124-el0-tiny-lm.md)
-- [ADR-125 — EL0 tiny LM decoded-text output (Proposed 2026-12-27; no claim change)](03-adr/ADR-125-el0-lm-decoded-text.md)
+- [ADR-125 — EL0 tiny LM decoded-text output (Accepted 2026-12-27; no claim change)](03-adr/ADR-125-el0-lm-decoded-text.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap
