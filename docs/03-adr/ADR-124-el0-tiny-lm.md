@@ -1,6 +1,6 @@
 # ADR-124 — EL0 tiny LM execution (Step 4b follow-up)
 
-- **Status:** Proposed (review-only draft PR; do not self-merge, see [ADR-002](ADR-002-pr-identity-split.md)).
+- **Status:** **Accepted** (2026-12-27 CET). Merged via [#237](https://github.com/artofdream/ctos/pull/237) on 2026-12-26 17:11 CET (`32e3f628`, reviewed head `36e16aa9`); green `main` CI on `32e3f628` (2026-12-27): [smoke 51973377489](https://github.com/artofdream/ctos/actions/runs/51973377489) (5/5 jobs, rerun of the NMI pin job included), [archify-honesty 51973377555](https://github.com/artofdream/ctos/actions/runs/51973377555), [pages 51973377560](https://github.com/artofdream/ctos/actions/runs/51973377560), whose `ubuntu-24.04`, `ubuntu-24.04-arm` and NMI pin smoke jobs log `qemu-smoke: ADR-124 EL0 tiny LM (/lmapp + /modelq4, 111520 B) simd-neon parity ok`. QEMU `virt` TCG only; synthetic fixtures, not trained models; not a real-board benchmark and not a claim of full process isolation. Changes **no claim**; does not widen ADR-091 rev 4 or ADR-106. Do not self-merge ([ADR-002](ADR-002-pr-identity-split.md)).
 - **Date:** 2026-12-26 (CET)
 - **Base:** `main` `beebb59` (after Step 4b / PR #234)
 - **Upstream engine:** `artofdream/rust-inference-engine` commit `7f0a71e` (vendored in `vendor/engine-core`, zero external dependencies)
@@ -41,4 +41,4 @@ Keep every existing default 3-page app limit (`AppLimits::default_limits()`: `3`
 - Verified on QEMU `virt` TCG (`-cpu cortex-a76`, `-m 128M`) via `cargo test` and `./scripts/qemu-smoke.sh`.
 - Host parity checked for both `/modelq4` (111,520 B: tokens `224,224,221,221,221,221`, budget `143,264`, first logit within `<= 1e-5` of host `0x403a2154`) and `/modelq8` (164,256 B: tokens `224,224,244,237,204,231`, budget `196,000`, first logit bit-exact `0x40513364`).
 - Not a real-board benchmark and not a claim of full process isolation; a live walk of this kernel's own page tables on QEMU TCG only.
-- Honesty-ledger row stays **`**Unknown**`** until merge and green `main` CI.
+- Merged in [#237](https://github.com/artofdream/ctos/pull/237) (`32e3f628`) and `main` CI on `32e3f628` is green, so ADR-124 is **Accepted** and its honesty-ledger row is **Verified** (recorded 2026-12-27 CET).
