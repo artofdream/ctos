@@ -6,6 +6,8 @@
 //!
 //! Serial output:
 //!   - libctos: lm-hi
+//!   - lm: text=<decoded generated tokens> (ADR-125: engine-core Tokenizer
+//!     built from the model's own GGUF tokenizer.ggml.tokens, skip_special)
 //!   - lm: ok t=<t0>,<t1>,<t2>,<t3>,<t4>,<t5> l=0x<8hex> b=<budget> (<= 64 B)
 //! or lm: fail reason=<token> on any error.
 
@@ -20,7 +22,7 @@ use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 use core::ptr;
 
-use engine_core::{argmax_logit, GgufFile, KernelBackend, LlamaModel, SingleThreadRunner};
+use engine_core::{argmax_logit, GgufFile, KernelBackend, LlamaModel, SingleThreadRunner, Tokenizer};
 use libctos::{exit, uart_write, yield_now};
 
 global_asm!(include_str!("../../../libctos/src/crt0.S"));
@@ -34,6 +36,8 @@ const PROMPT: [u32; 4] = [1, 3, 4, 5];
 const GEN_STEPS: usize = 6;
 /// Max model memory budget accepted by this EL0 app (matches kernel Step 4b cap).
 const MAX_LM_BUDGET: usize = 512 * 1024;
+/// Length of the ADR-125 decoded-text line prefix `lm: text=`.
+const TEXT_PREFIX_LEN: usize = 9;
 
 // Minimal single-threaded coalescing free-list allocator in EL0 .bss (512 KiB).
 const HEAP_SIZE: usize = 512 * 1024;
@@ -276,6 +280,23 @@ pub extern "C" fn main(model_len: u64) -> u64 {
         return fail(b"lm: fail reason=top_tok\n", 11);
     }
     let first_logit_bits = out.step_logits[0][top_tok as usize].to_bits();
+
+    // ADR-125: decode the generated tokens to text in EL0 with the model's own
+    // GGUF vocabulary (tokenizer.ggml.tokens), skipping <bos>/<eos>.
+    let Ok(tokenizer) = Tokenizer::from_gguf(&gguf) else {
+        return fail(b"lm: fail reason=tokenizer\n", 12);
+    };
+    let Ok(text) = tokenizer.decode(&out.generated_tokens, true) else {
+        return fail(b"lm: fail reason=decode\n", 13);
+    };
+    let mut tline = LineBuf::new();
+    tline.push_bytes(b"lm: text=");
+    if TEXT_PREFIX_LEN + text.len() + 1 > tline.buf.len() {
+        return fail(b"lm: fail reason=text_len\n", 14);
+    }
+    tline.push_bytes(text.as_bytes());
+    tline.push_bytes(b"\n");
+    let _ = uart_write(tline.as_slice());
 
     let mut line = LineBuf::new();
     line.push_bytes(b"lm: ok t=");

@@ -172,6 +172,35 @@ pub(crate) fn last_uart_bytes(out: &mut [u8; UART_WRITE_MAX as usize]) -> usize 
 
 pub(crate) fn clear_last_uart_bytes() {
     UART_LAST_BYTES.lock().1 = 0;
+    let mut g = UART_LOG.lock();
+    g.1 = 0;
+    g.2 = false;
+}
+
+/// ADR-125: concatenation of every successful EL0 `uart_write` since the last
+/// clear (bounded to `UART_LOG_MAX`), so a probe can check an earlier line
+/// (the EL0 `/lmapp` decoded-text line) as well as the final marker. The
+/// per-call `UART_WRITE_MAX` (64 B) public ABI limit is unchanged.
+pub(crate) const UART_LOG_MAX: usize = 256;
+static UART_LOG: spin::Mutex<([u8; UART_LOG_MAX], usize, bool)> =
+    spin::Mutex::new(([0; UART_LOG_MAX], 0, false));
+
+/// Copy the accumulated log into `out`; returns `(len, overflowed)`.
+pub(crate) fn uart_log_bytes(out: &mut [u8; UART_LOG_MAX]) -> (usize, bool) {
+    let l = UART_LOG.lock();
+    out.copy_from_slice(&l.0);
+    (l.1, l.2)
+}
+
+fn uart_log_append(bytes: &[u8]) {
+    let mut l = UART_LOG.lock();
+    let cur = l.1;
+    if cur + bytes.len() <= UART_LOG_MAX {
+        l.0[cur..cur + bytes.len()].copy_from_slice(bytes);
+        l.1 = cur + bytes.len();
+    } else {
+        l.2 = true;
+    }
 }
 
 /// What the lower-EL handler should do after a public ABI call.
@@ -625,6 +654,7 @@ fn dispatch_inner(ctx: &mut ExceptionContext, nr: u64) -> Option<SvcAction> {
                         l.0[..n].copy_from_slice(&buf[..n]);
                         l.1 = n;
                     }
+                    uart_log_append(&buf[..n]);
                     UART_OK.store(true, Ordering::SeqCst);
                     ctx.x[0] = n as u64;
                     #[cfg(not(feature = "workapp-smp2"))]
