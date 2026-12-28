@@ -680,7 +680,8 @@ inferin="${CTOS_INFERIN:-$ROOT/tests/fixtures/step4a/inferin}"
 inferout_golden="$ROOT/tests/fixtures/step4a/inferout"
 modelq4="${CTOS_MODELQ4:-$ROOT/tests/fixtures/step4b/tiny_lm_q4_0.gguf}"
 modelq8="${CTOS_MODELQ8:-$ROOT/tests/fixtures/step4b/tiny_lm_q8_0.gguf}"
-python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --inferapp "$inferapp" --inferin "$inferin" --modelq4 "$modelq4" --modelq8 "$modelq8" --lmapp "$lmapp" --stale-work "$img"
+stories="${CTOS_STORIES:-$ROOT/tests/fixtures/adr126/stories260K-q4_0-2d.gguf}"
+python3 "$ROOT/scripts/mkfat16.py" --app "$app" --app2 "$app2" --app3 "$app3" --app4 "$app4" --app5 "$app5" --app6 "$app6" --app7 "$app7" --app8 "$app8" --app9 "$app9" --workin "$workin" --inferapp "$inferapp" --inferin "$inferin" --modelq4 "$modelq4" --modelq8 "$modelq8" --stories "$stories" --lmapp "$lmapp" --stale-work "$img"
 python3 "$ROOT/scripts/mkfat16.py" --check --require-app --require-app2 --require-app3 --require-app4 --require-app5 --require-app6 --require-app7 --require-app8 --require-app9 "$img"
 export CTOS_BLK_IMAGE="$img"
 export CTOS_APP_ELF="$app"
@@ -1668,6 +1669,16 @@ if grep -E -q "lm: fail reason=(tokenizer|decode|text_len)" "$log"; then
     exit 1
 fi
 echo "qemu-smoke: ADR-125 EL0 tiny LM decoded text (/lmapp + /modelq4, text_bytes=18) host parity ok"
+
+# ADR-126: EL0 /lmapp runs the real trained stories260K Q4_0 model (/stories,
+# 277,024 B) at bounded ctx 32 on "Once upon a time" with host parity.
+for need in "lm: text=, there was a little g" "lm: ok t=432,383,286,261,376,298 l=0x" " b=309312" "lmapp: ok model=/stories bytes=277024 backend=simd-neon tokens=432,383,286,261,376,298 " " budget=309312 " " parity=exact text_bytes=22 text_parity=exact"; do
+    if ! grep -F -q "$need" "$log"; then
+        echo "qemu-smoke: missing $need on serial (ADR-126 EL0 stories260K, qemu exit $qemu_ec)" >&2
+        exit 1
+    fi
+done
+echo "qemu-smoke: ADR-126 EL0 stories260K (/lmapp + /stories, 277024 B, text_bytes=22) host parity ok"
 # Fail-closed negatives: the compare must catch a one-byte corruption and a
 # missing trailer (incomplete output), or it proves nothing.
 work_bad=$(mktemp)

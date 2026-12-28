@@ -43,6 +43,7 @@ const SLOT_MAX: usize = 64 * 1024;
 const MODEL_Q4_PATH: &str = "/modelq4";
 #[cfg(test)]
 const MODEL_Q8_PATH: &str = "/modelq8";
+const MODEL_STORIES_PATH: &str = "/stories";
 
 /// Deterministic GGUF v3 Q8_0 and Q4_0 tiny Llama fixtures (Step 4a).
 const TINY_LM_Q8_0: &[u8] = include_bytes!("../tests/fixtures/step4a/tiny_lm_q8_0.gguf");
@@ -79,6 +80,14 @@ const HOST_4B_Q8_LOGIT_BITS: u32 = 0x4050_db45; // 3.263383 (engine-core@80c2c0e
 #[cfg(test)]
 const HOST_4B_Q8_BUDGET: usize = 196_000;
 const MAX_STEP4B_INFER_BUDGET: usize = 512 * 1024;
+
+/// ADR-126 host reference outputs for trained stories260K Q4_0 (2D-normalized,
+/// 277,024 B) at bounded ctx 32 on prompt "Once upon a time" ([1, 403, 407, 261, 378]).
+const HOST_STORIES_BYTES: usize = 277_024;
+const HOST_STORIES_TOKENS: [u32; 6] = [432, 383, 286, 261, 376, 298];
+const HOST_STORIES_LOGIT_BITS: u32 = 0x418b_ea36; // 17.48936 (host engine-core scalar & SIMD)
+const HOST_STORIES_BUDGET: usize = 309_312;
+const HOST_STORIES_TEXT: &[u8] = b", there was a little g";
 
 /// Last UART line from `user/infer-libctos` on the golden input is
 /// `infer: ok samples=10 matched=10 ticks=<n>\n` (40..=59 bytes).
@@ -150,7 +159,8 @@ pub fn observe_probe() -> bool {
     let ok_app = observe_app_probe();
     let ok_4b = observe_step4b_probe();
     let ok_lm = observe_el0_lm_probe();
-    ok_ec && ok_app && ok_4b && ok_lm
+    let ok_stories = observe_el0_lm_stories_probe();
+    ok_ec && ok_app && ok_4b && ok_lm && ok_stories
 }
 
 #[allow(dead_code)]
@@ -580,7 +590,7 @@ fn parse_lm_text_line(log: &[u8]) -> Option<&[u8]> {
 
 /// ADR-125: the accumulated UART log must hold the decoded-text line, and its
 /// bytes must equal the kernel-side engine-core decode of `tokens`.
-fn lm_text_parity(model_bytes: &[u8], tokens: &[u32]) -> Option<Vec<u8>> {
+fn lm_text_parity_expected(model_bytes: &[u8], tokens: &[u32], expected: &[u8]) -> Option<Vec<u8>> {
     let mut log = [0u8; crate::syscall::UART_LOG_MAX];
     let (n, overflow) = crate::syscall::uart_log_bytes(&mut log);
     if overflow {
@@ -588,10 +598,14 @@ fn lm_text_parity(model_bytes: &[u8], tokens: &[u32]) -> Option<Vec<u8>> {
     }
     let el0_text = parse_lm_text_line(&log[..n])?;
     let host_text = host_decode_generated(model_bytes, tokens)?;
-    if el0_text != host_text.as_slice() || el0_text != LM_TEXT_FFFD6 {
+    if el0_text != host_text.as_slice() || el0_text != expected {
         return None;
     }
     Some(host_text)
+}
+
+fn lm_text_parity(model_bytes: &[u8], tokens: &[u32]) -> Option<Vec<u8>> {
+    lm_text_parity_expected(model_bytes, tokens, LM_TEXT_FFFD6)
 }
 
 /// ADR-125 pinned decoded bytes for both Step 4b fixtures: the six generated
@@ -665,6 +679,74 @@ fn observe_el0_lm_probe() -> bool {
         w,
         "lmapp: ok model={} bytes={} backend=simd-neon tokens={},{},{},{},{},{} logit_bits={:#010x} budget={} cpu_ticks={} parity=exact text_bytes={} text_parity=exact",
         MODEL_Q4_PATH, HOST_4B_Q4_BYTES, tokens[0], tokens[1], tokens[2], tokens[3], tokens[4], tokens[5], logit_bits, budget, cpu,
+        text_ok.as_ref().map_or(0, Vec::len)
+    );
+    true
+}
+
+#[allow(dead_code)]
+fn observe_el0_lm_stories_probe() -> bool {
+    let mut w = uart::raw();
+    if !paging::user_map_ready() || !fat::mounted() {
+        let _ = writeln!(w, "lmapp: fail not ready");
+        return false;
+    }
+    if !fat::has_name(LM_SLOT_PATH) || !fat::has_name(MODEL_STORIES_PATH) {
+        let _ = writeln!(w, "lmapp: fail missing {} or {}", LM_SLOT_PATH, MODEL_STORIES_PATH);
+        return false;
+    }
+    let frames_before = crate::frame::allocated_frames();
+    let Ok(elf) = fat::read_ro_model(LM_SLOT_PATH, LM_SLOT_MAX) else {
+        let _ = writeln!(w, "lmapp: fail read {}", LM_SLOT_PATH);
+        return false;
+    };
+    if elf.len() != LMAPP_ELF_LEN {
+        let _ = writeln!(w, "lmapp: fail elf len got={} want={}", elf.len(), LMAPP_ELF_LEN);
+        return false;
+    }
+    let Ok(model_bytes) = fat::read_ro_model(MODEL_STORIES_PATH, vfs::FAT_RO_MODEL_MAX) else {
+        let _ = writeln!(w, "lmapp: fail read {}", MODEL_STORIES_PATH);
+        return false;
+    };
+    if model_bytes.len() != HOST_STORIES_BYTES {
+        let _ = writeln!(w, "lmapp: fail model size got={} want={}", model_bytes.len(), HOST_STORIES_BYTES);
+        return false;
+    }
+    drop(w);
+
+    let status = loader::run_lm_image_status(&elf, &model_bytes, loader::AppLimits::lm_limits());
+    let cpu = crate::el0::app_cpu_ticks_used();
+    let mut last = [0u8; crate::syscall::UART_WRITE_MAX as usize];
+    let n = crate::syscall::last_uart_bytes(&mut last);
+
+    let mut w = uart::raw();
+    let parsed = parse_lm_uart_line(&last[..n]);
+    let Some((tokens, logit_bits, budget)) = parsed else {
+        let _ = writeln!(w, "lmapp: fail parse stories status={:?} cpu_ticks={}", status, cpu);
+        return false;
+    };
+    let text_ok = lm_text_parity_expected(&model_bytes, &tokens, HOST_STORIES_TEXT);
+    drop(model_bytes);
+    drop(elf);
+    let frames_after = crate::frame::allocated_frames();
+    if status != Some(0)
+        || tokens != HOST_STORIES_TOKENS
+        || budget != HOST_STORIES_BUDGET
+        || !logit_close(logit_bits, HOST_STORIES_LOGIT_BITS)
+        || text_ok.is_none()
+        || frames_before != frames_after
+    {
+        let _ = writeln!(
+            w,
+            "lmapp: fail stories status={:?} tokens={:?} logit={:#010x} budget={} cpu_ticks={} frames={}->{}",
+            status, tokens, logit_bits, budget, cpu, frames_before, frames_after
+        );
+        return false;
+    }
+    let _ = writeln!(
+        w,
+        "lmapp: ok model={} bytes={} backend=simd-neon tokens={},{},{},{},{},{} logit_bits={:#010x} budget={} cpu_ticks={} parity=exact text_bytes={} text_parity=exact",
+        MODEL_STORIES_PATH, HOST_STORIES_BYTES, tokens[0], tokens[1], tokens[2], tokens[3], tokens[4], tokens[5], logit_bits, budget, cpu,
         text_ok.as_ref().map_or(0, Vec::len)
     );
     true
@@ -772,4 +854,51 @@ fn lm4b_default_limits_reject_lm_elf() {
         None,
         "AppLimits::inference_limits() must be rejected by run_lm_image_status"
     );
+}
+
+#[cfg(test)]
+#[test_case]
+fn lm4b_el0_stories260k_q4_0_neon_matches_host_and_zero_leaks() {
+    assert!(fat::mounted() && fat::has_name(LM_SLOT_PATH) && fat::has_name(MODEL_STORIES_PATH));
+    let frames_before = crate::frame::allocated_frames();
+    let elf = fat::read_ro_model(LM_SLOT_PATH, LM_SLOT_MAX).expect("read /lmapp");
+    assert_eq!(elf.len(), LMAPP_ELF_LEN);
+    let model = fat::read_ro_model(MODEL_STORIES_PATH, vfs::FAT_RO_MODEL_MAX).expect("read /stories");
+    assert_eq!(model.len(), HOST_STORIES_BYTES);
+    let status = loader::run_lm_image_status(&elf, &model, loader::AppLimits::lm_limits());
+    let cpu = crate::el0::app_cpu_ticks_used();
+    let mut last = [0u8; crate::syscall::UART_WRITE_MAX as usize];
+    let n = crate::syscall::last_uart_bytes(&mut last);
+    let parsed = parse_lm_uart_line(&last[..n]);
+    let text = match parsed {
+        Some((tokens, _, _)) => lm_text_parity_expected(&model, &tokens, HOST_STORIES_TEXT),
+        None => None,
+    };
+    drop(model);
+    drop(elf);
+    let frames_after = crate::frame::allocated_frames();
+
+    assert_eq!(status, Some(0), "EL0 /lmapp stories260K Q4_0 must exit 0");
+    let (tokens, logit_bits, budget) = parsed.expect("parse EL0 /lmapp stories260K UART line");
+    assert_eq!(tokens, HOST_STORIES_TOKENS, "EL0 /lmapp stories260K Q4_0 exact tokens");
+    assert_eq!(budget, HOST_STORIES_BUDGET, "EL0 /lmapp stories260K Q4_0 exact budget");
+    assert!(logit_close(logit_bits, HOST_STORIES_LOGIT_BITS), "EL0 /lmapp stories260K Q4_0 logit parity");
+    let text = text.expect("EL0 /lmapp stories260K Q4_0 decoded text equals host engine-core decode");
+    assert_eq!(text.as_slice(), HOST_STORIES_TEXT, "EL0 /lmapp stories260K Q4_0 decoded text pinned bytes");
+    assert!(cpu <= loader::LM_APP_MAX_CPU_TICKS, "cpu ticks within budget");
+    assert_eq!(frames_before, frames_after, "zero leaked frames after EL0 stories260K Q4_0 run");
+}
+
+#[cfg(test)]
+#[test_case]
+fn lm4b_el0_stories260k_live_reach_clean() {
+    assert!(fat::mounted() && fat::has_name(LM_SLOT_PATH) && fat::has_name(MODEL_STORIES_PATH));
+    let elf = fat::read_ro_model(LM_SLOT_PATH, LM_SLOT_MAX).expect("read /lmapp");
+    let model = fat::read_ro_model(MODEL_STORIES_PATH, vfs::FAT_RO_MODEL_MAX).expect("read /stories");
+    crate::reach::arm_live();
+    let status = loader::run_lm_image_status(&elf, &model, loader::AppLimits::lm_limits());
+    assert_eq!(status, Some(0));
+    let (taken, leaks) = crate::reach::live_result();
+    assert!(taken, "live el0_reach walk must run during /lmapp stories260K SYS_YIELD");
+    assert_eq!(leaks, 0, "live el0_reach walk during /lmapp stories260K must have 0 leaks");
 }

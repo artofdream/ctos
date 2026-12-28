@@ -62,6 +62,7 @@ LMAPP="${CTOS_LMAPP_ELF:-$ROOT/target/lm-libctos.elf}"
 INFERIN="${CTOS_INFERIN:-$ROOT/tests/fixtures/step4a/inferin}"
 MODELQ4="${CTOS_MODELQ4:-$ROOT/tests/fixtures/step4b/tiny_lm_q4_0.gguf}"
 MODELQ8="${CTOS_MODELQ8:-$ROOT/tests/fixtures/step4b/tiny_lm_q8_0.gguf}"
+STORIES="${CTOS_STORIES:-$ROOT/tests/fixtures/adr126/stories260K-q4_0-2d.gguf}"
 if [ ! -f "$APP" ]; then
     echo "qemu-aarch64: missing app ELF $APP (A9 / ADR-030; cargo build publishes it)" >&2
     exit 1
@@ -111,6 +112,9 @@ if [ -f "$MODELQ4" ]; then
 fi
 if [ -f "$MODELQ8" ]; then
     INFER_ARGS="$INFER_ARGS --modelq8 $MODELQ8"
+fi
+if [ -f "$STORIES" ]; then
+    INFER_ARGS="$INFER_ARGS --stories $STORIES"
 fi
 if [ -f "$LMAPP" ]; then
     INFER_ARGS="$INFER_ARGS --lmapp $LMAPP"
