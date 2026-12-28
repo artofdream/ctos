@@ -321,6 +321,7 @@ impl<'a> GgufFile<'a> {
                     .ok_or(EngineError::Overflow("gguf tensor num_elements"))?;
                 dims.push(d);
             }
+            normalize_tensor_dims(&name, &mut dims)?;
 
             let raw_type = r.read_u32()?;
             let dtype = GgmlType::from_u32(raw_type)?;
@@ -490,6 +491,36 @@ impl<'a> GgufFile<'a> {
         let out = decode_tensor_f32(raw, info.dtype, info.num_elements)?;
         Ok((info.dims.clone(), out))
     }
+}
+
+/// Collapse GGUF tensor dimensions that carry trailing unit axes.
+///
+/// Some writers (for example `llama-quantize`) record every tensor with the
+/// maximum rank of 4 and pad the unused axes with `1`, so a 2D weight arrives as
+/// `[ne0, ne1, 1, 1]` and a 1D norm as `[ne0, 1, 1, 1]`. Trailing `1`s are
+/// dropped only while more than two dimensions remain, which turns
+/// `[ne0, ne1, 1, 1]` into `[ne0, ne1]` and keeps a genuine 2D `[ne0, 1]`
+/// (a single output row) two-dimensional.
+///
+/// A tensor stored with three or four dimensions whose second dimension is `1`
+/// and whose remaining trailing dimensions are all `1` is a padded 1D tensor,
+/// so it collapses to `[ne0]`. Any dimension at index 2 or above that is
+/// greater than `1` is a genuinely 3D/4D tensor, which this engine does not
+/// support, and is rejected.
+fn normalize_tensor_dims(name: &str, dims: &mut Vec<usize>) -> Result<(), EngineError> {
+    let stored_rank = dims.len();
+    while dims.len() > 2 && dims.last() == Some(&1) {
+        dims.pop();
+    }
+    if dims.len() > 2 {
+        return Err(EngineError::InvalidModel(format!(
+            "tensor '{name}' has unsupported dimensions {dims:?}: only 1D and 2D tensors are supported (dimensions beyond the second must be 1)"
+        )));
+    }
+    if stored_rank > 2 && dims.get(1) == Some(&1) {
+        dims.truncate(1);
+    }
+    Ok(())
 }
 
 /// Decode raw tensor bytes of `dtype` into `num_elements` `f32` values.
@@ -1194,4 +1225,90 @@ mod tests {
         }
         assert!(decode_tensor_f32(&[0u8; 21], GgmlType::Q5_0, 32).is_err());
     }
+
+    /// Build a GGUF v3 file holding one F32 tensor `w` with the given dimensions.
+    fn build_single_f32_tensor_gguf(dims: &[u64]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+        buf.extend_from_slice(&0u64.to_le_bytes()); // 0 KV pairs
+
+        push_str(&mut buf, "w");
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset 0
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        let elems = dims.iter().product::<u64>().max(1) as usize;
+        for i in 0..elems {
+            buf.extend_from_slice(&(i as f32).to_le_bytes());
+        }
+        buf
+    }
+
+    fn parsed_dims(dims: &[u64]) -> Result<Vec<usize>, EngineError> {
+        let bytes = build_single_f32_tensor_gguf(dims);
+        let file = GgufFile::from_bytes(&bytes)?;
+        Ok(file.tensor_info("w").unwrap().dims.clone())
+    }
+
+    #[test]
+    fn strips_trailing_unit_dims_from_padded_4d_tensors() {
+        // 2D weight padded to 4D by llama-quantize.
+        assert_eq!(parsed_dims(&[64, 172, 1, 1]).unwrap(), vec![64, 172]);
+        // 1D norm padded to 4D collapses all the way to 1D.
+        assert_eq!(parsed_dims(&[64, 1, 1, 1]).unwrap(), vec![64]);
+        // 3D padding behaves the same way.
+        assert_eq!(parsed_dims(&[64, 172, 1]).unwrap(), vec![64, 172]);
+        assert_eq!(parsed_dims(&[64, 1, 1]).unwrap(), vec![64]);
+        // Only the trailing axes are padding: a unit axis before a non-unit one is real.
+        assert!(parsed_dims(&[64, 1, 2, 1]).is_err());
+
+        // Element count and payload decoding are unaffected by the dropped axes.
+        let bytes = build_single_f32_tensor_gguf(&[4, 3, 1, 1]);
+        let file = GgufFile::from_bytes(&bytes).unwrap();
+        let info = file.tensor_info("w").unwrap();
+        assert_eq!(info.num_elements, 12);
+        let (dims, data) = file.load_tensor_f32("w").unwrap();
+        assert_eq!(dims, vec![4, 3]);
+        assert_eq!(data.len(), 12);
+    }
+
+    #[test]
+    fn keeps_stored_1d_and_2d_dims_unchanged() {
+        assert_eq!(parsed_dims(&[64]).unwrap(), vec![64]);
+        assert_eq!(parsed_dims(&[1]).unwrap(), vec![1]);
+        assert_eq!(parsed_dims(&[64, 172]).unwrap(), vec![64, 172]);
+        // A genuine 2D tensor with a single row stays 2D.
+        assert_eq!(parsed_dims(&[64, 1]).unwrap(), vec![64, 1]);
+        assert_eq!(parsed_dims(&[1, 1]).unwrap(), vec![1, 1]);
+    }
+
+    #[test]
+    fn rejects_genuinely_3d_or_4d_tensors() {
+        for dims in [&[4u64, 4, 2][..], &[4, 4, 1, 2], &[4, 4, 2, 1], &[2, 2, 2, 2]] {
+            let err = parsed_dims(dims).unwrap_err();
+            let msg = format!("{err:?}");
+            assert!(
+                msg.contains("unsupported dimensions") && msg.contains("'w'"),
+                "dims {dims:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_zero_dimensions_even_when_trailing() {
+        assert!(parsed_dims(&[0]).is_err());
+        assert!(parsed_dims(&[4, 0]).is_err());
+        assert!(parsed_dims(&[4, 4, 0, 1]).is_err());
+        assert!(parsed_dims(&[4, 4, 1, 0]).is_err());
+        // n_dims == 0 is rejected.
+        assert!(parsed_dims(&[]).is_err());
+    }
+
 }

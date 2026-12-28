@@ -1435,12 +1435,14 @@ unsafe fn ggml_vec_dot_f32_neon(x: &[f32], y: &[f32]) -> f32 {
         let yp = y.as_ptr();
         let mut i = 0usize;
         while i < np {
-            for j in 0..4 {
+            // Iterate the accumulators directly (instead of indexing `acc[j][k]`
+            // with the loop counters) so the lanes stay in registers.
+            for (j, acc_j) in acc.iter_mut().enumerate() {
                 let base = i + j * 16;
-                for k in 0..4 {
+                for (k, acc_jk) in acc_j.iter_mut().enumerate() {
                     let vx = unsafe { vld1q_f32(xp.add(base + k * 4)) };
                     let vy = unsafe { vld1q_f32(yp.add(base + k * 4)) };
-                    acc[j][k] = vfmaq_f32(acc[j][k], vx, vy);
+                    *acc_jk = vfmaq_f32(*acc_jk, vx, vy);
                 }
             }
             i += 64;
