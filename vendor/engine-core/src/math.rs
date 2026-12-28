@@ -279,10 +279,166 @@ pub fn sin_cos_f32(x: f32) -> (f32, f32) {
     (s as f32, c as f32)
 }
 
-/// SiLU (Swish-1) activation: `x / (1 + exp(-x))`.
+/// Simultaneous `(sin(x), cos(x))` for an `f32` angle, reproducing the glibc
+/// `sincosf` results that the llama.cpp CPU backend gets from libm on Linux.
+///
+/// This is an independent pure-Rust implementation of the same range reduction
+/// and polynomials (worst-case error about 0.56 ulp), so it needs no libm and
+/// stays usable on bare-metal `no_std` targets. RoPE angles are non-negative,
+/// but negative inputs are handled as well.
+#[inline]
+pub fn glibc_sincosf(y: f32) -> (f32, f32) {
+    // Polynomial coefficients, laid out as [sin entry, cos-swapped entry].
+    const SIGN: [f64; 4] = [1.0, -1.0, -1.0, 1.0];
+    const HPI_INV: f64 = f64::from_bits(0x4164_5F30_6DC9_C883); // (2/pi) * 2^24
+    const HPI: f64 = f64::from_bits(0x3FF9_21FB_5444_2D18); // pi/2
+    const C: [[f64; 5]; 2] = [
+        [
+            f64::from_bits(0x3FF0_0000_0000_0000),
+            f64::from_bits(0xBFDF_FFFF_FD0C_621C),
+            f64::from_bits(0x3FA5_5553_E106_8F19),
+            f64::from_bits(0xBF56_C087_E89A_359D),
+            f64::from_bits(0x3EF9_9343_027B_F8C3),
+        ],
+        [
+            f64::from_bits(0xBFF0_0000_0000_0000),
+            f64::from_bits(0x3FDF_FFFF_FD0C_621C),
+            f64::from_bits(0xBFA5_5553_E106_8F19),
+            f64::from_bits(0x3F56_C087_E89A_359D),
+            f64::from_bits(0xBEF9_9343_027B_F8C3),
+        ],
+    ];
+    const S: [f64; 3] = [
+        f64::from_bits(0xBFC5_5554_5995_A603),
+        f64::from_bits(0x3F81_1076_0523_0BC4),
+        f64::from_bits(0xBF29_94EB_3774_CF24),
+    ];
+    const PIO4: f32 = f32::from_bits(0x3F49_0FDB);
+
+    let ax = y.abs();
+    let x0 = f64::from(y);
+    let (x, n, sel) = if ax < PIO4 {
+        if ax < f32::from_bits(0x3980_0000) {
+            // |y| < 2^-12: sin(y) rounds to y, cos(y) rounds to 1.
+            return (y, 1.0);
+        }
+        (x0, 0i32, 0usize)
+    } else if ax < 120.0 {
+        let r = x0 * HPI_INV;
+        let n = ((r as i32).wrapping_add(0x0080_0000)) >> 24;
+        let x = x0 - f64::from(n) * HPI;
+        (x * SIGN[(n & 3) as usize], n, ((n & 2) >> 1) as usize)
+    } else if y.is_finite() {
+        let (x, n) = reduce_large_pio2(y.to_bits());
+        let sign = (y.to_bits() >> 31) as i32;
+        let ns = n.wrapping_add(sign);
+        (x * SIGN[(ns & 3) as usize], n, ((ns & 2) >> 1) as usize)
+    } else {
+        return (f32::NAN, f32::NAN);
+    };
+
+    let c = &C[sel];
+    let x2 = x * x;
+    let x3 = x2 * x;
+    let x4 = x2 * x2;
+    let c2 = c[3] + x2 * c[4];
+    let s1 = S[1] + x2 * S[2];
+    let c1 = c[0] + x2 * c[1];
+    let x5 = x3 * x2;
+    let x6 = x4 * x2;
+    let sv = (x + x3 * S[0]) + x5 * s1;
+    let cv = (c1 + x4 * c[2]) + x6 * c2;
+    // Odd quadrants swap the sine and cosine polynomials.
+    if n & 1 != 0 {
+        (cv as f32, sv as f32)
+    } else {
+        (sv as f32, cv as f32)
+    }
+}
+
+/// Large-argument reduction of an `f32` bit pattern modulo pi/2, returning the
+/// reduced angle in `[-pi/4, pi/4]` and the quadrant. Uses 4/pi to 192 bits.
+fn reduce_large_pio2(bits: u32) -> (f64, i32) {
+    const INV_PIO4: [u32; 24] = [
+        0xa2, 0xa2f9, 0xa2f983, 0xa2f9836e, 0xf9836e4e, 0x836e4e44, 0x6e4e4415, 0x4e441529,
+        0x441529fc, 0x1529fc27, 0x29fc2757, 0xfc2757d1, 0x2757d1f5, 0x57d1f534, 0xd1f534dd,
+        0xf534ddc0, 0x34ddc0db, 0xddc0db62, 0xc0db6295, 0xdb629599, 0x6295993c, 0x95993c43,
+        0x993c4390, 0x3c439041,
+    ];
+    const PI63: f64 = f64::from_bits(0x3C19_21FB_5444_2D18); // 2*pi * 2^-64
+    let idx = ((bits >> 26) & 15) as usize;
+    let shift = (bits >> 23) & 7;
+    let mut xi = (bits & 0x00ff_ffff) | 0x0080_0000;
+    xi <<= shift;
+    let xi = u64::from(xi);
+    let res0 = xi * u64::from(INV_PIO4[idx]);
+    let res1 = xi * u64::from(INV_PIO4[idx + 4]);
+    let res2 = xi * u64::from(INV_PIO4[idx + 8]);
+    let mut res0 = (res2 >> 32) | (res0 << 32);
+    res0 = res0.wrapping_add(res1);
+    let n = res0.wrapping_add(1u64 << 61) >> 62;
+    res0 = res0.wrapping_sub(n << 62);
+    ((res0 as i64 as f64) * PI63, n as i32)
+}
+
+/// Single-precision exp(x) approximation used by the ggml CPU backend of
+/// llama.cpp for vectorized SiLU (Arm optimized-routines polynomial).
+/// The AVX-512 path reconstructs the result with scalef; this scalar version
+/// uses the same polynomial and exact scaling by a power of two.
+#[inline]
+pub fn ggml_expf(x: f32) -> f32 {
+    let r = f32::from_bits(0x4b40_0000); // 0x1.8p23
+    let z = crate::quant::fma_f32(x, f32::from_bits(0x3fb8_aa3b), r); // log2(e)
+    let n = z - r;
+    let b = crate::quant::fma_f32(
+        -n,
+        f32::from_bits(0x35bf_be8e), // low part of ln 2
+        crate::quant::fma_f32(-n, f32::from_bits(0x3f31_7200), x), // high part of ln 2
+    );
+    let u = b * b;
+    let p1 = crate::quant::fma_f32(f32::from_bits(0x3c07_2010), b, f32::from_bits(0x3d2b_9f17));
+    let p2 = crate::quant::fma_f32(f32::from_bits(0x3e2a_af33), b, f32::from_bits(0x3eff_fedb));
+    let p3 = crate::quant::fma_f32(f32::from_bits(0x3f7f_fff6), b, 1.0);
+    let j = crate::quant::fma_f32(crate::quant::fma_f32(p1, u, p2), u, p3);
+    let res = scale_pow2_f32(j, n);
+    if n.abs() > 192.0 {
+        if n <= 0.0 { 0.0 } else { f32::INFINITY }
+    } else {
+        res
+    }
+}
+
+/// j * 2^n for integral n held in an f32, matching _mm512_scalef_ps.
+#[inline]
+fn scale_pow2_f32(j: f32, n: f32) -> f32 {
+    let ni = n as i32;
+    if ni > 127 {
+        (j * exp2i_f32(127)) * exp2i_f32(ni - 127)
+    } else if ni < -126 {
+        (j * exp2i_f32(-126)) * exp2i_f32(ni + 126)
+    } else {
+        j * exp2i_f32(ni)
+    }
+}
+
+#[inline]
+fn exp2i_f32(k: i32) -> f32 {
+    if k > 127 {
+        f32::INFINITY
+    } else if k < -149 {
+        0.0
+    } else if k >= -126 {
+        f32::from_bits(((k + 127) as u32) << 23)
+    } else {
+        f32::from_bits(1u32 << (k + 149))
+    }
+}
+
+/// SiLU (Swish-1) activation: x / (1 + exp(-x)), evaluated with the same
+/// single-precision polynomial exp that llama.cpp uses in its vectorized
+/// SwiGLU kernel.
 pub fn silu_f32(x: f32) -> f32 {
-    let xd = f64::from(x);
-    (xd / (1.0 + exp_f64(-xd))) as f32
+    x / (1.0 + ggml_expf(-x))
 }
 
 #[cfg(test)]

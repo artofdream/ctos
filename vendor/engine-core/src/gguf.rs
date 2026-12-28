@@ -28,8 +28,9 @@ const MAX_ARRAY_LEN: u64 = 16 * 1024 * 1024;
 const MAX_ARRAY_DEPTH: usize = 4;
 const MAX_DIMS: u32 = 4;
 
-/// Supported GGML tensor data types (Steps 2–3).
+/// Supported GGML tensor data types (Steps 2–6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
 pub enum GgmlType {
     /// 32-bit IEEE-754 floating point (type 0).
     F32,
@@ -37,8 +38,14 @@ pub enum GgmlType {
     F16,
     /// 4-bit block quantization, 32 elements per block: f16 scale + 16 packed nibble bytes (type 2).
     Q4_0,
+    /// 5-bit block quantization, 32 elements per block: f16 scale + 4-byte high bits + 16 nibble bytes (type 6).
+    Q5_0,
     /// 8-bit block quantization, 32 elements per block: f16 scale + 32 x i8 (type 8).
     Q8_0,
+    /// 4-bit K-quant super-block, 256 elements per 144-byte block (type 12).
+    Q4_K,
+    /// 6-bit K-quant super-block, 256 elements per 210-byte block (type 14).
+    Q6_K,
 }
 
 impl GgmlType {
@@ -48,7 +55,10 @@ impl GgmlType {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
             2 => Ok(Self::Q4_0),
+            6 => Ok(Self::Q5_0),
             8 => Ok(Self::Q8_0),
+            12 => Ok(Self::Q4_K),
+            14 => Ok(Self::Q6_K),
             other => Err(EngineError::UnsupportedDataType(other as i32)),
         }
     }
@@ -57,7 +67,8 @@ impl GgmlType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 => 1,
-            Self::Q4_0 | Self::Q8_0 => 32,
+            Self::Q4_0 | Self::Q5_0 | Self::Q8_0 => 32,
+            Self::Q4_K | Self::Q6_K => 256,
         }
     }
 
@@ -66,8 +77,11 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 => 2,
-            Self::Q4_0 => 18, // 2-byte f16 scale + 16 packed nibble bytes (32 x 4-bit)
-            Self::Q8_0 => 34, // 2-byte f16 scale + 32 i8 quants
+            Self::Q4_0 => 18,  // 2-byte f16 scale + 16 packed nibble bytes (32 x 4-bit)
+            Self::Q5_0 => 22,  // 2-byte f16 scale + 4-byte high bits + 16 nibble bytes (32 x 5-bit)
+            Self::Q8_0 => 34,  // 2-byte f16 scale + 32 i8 quants
+            Self::Q4_K => 144, // 2 f16 d + 2 f16 dmin + 12 packed 6-bit scales/mins + 128 qs
+            Self::Q6_K => 210, // 128 ql + 64 qh + 16 i8 scales + 2 f16 d
         }
     }
 
@@ -140,6 +154,27 @@ impl GgufValue {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(&self) -> Option<i32> {
+        match *self {
+            Self::UInt8(v) => Some(i32::from(v)),
+            Self::Int8(v) => Some(i32::from(v)),
+            Self::UInt16(v) => Some(i32::from(v)),
+            Self::Int16(v) => Some(i32::from(v)),
+            Self::UInt32(v) => i32::try_from(v).ok(),
+            Self::Int32(v) => Some(v),
+            Self::UInt64(v) => i32::try_from(v).ok(),
+            Self::Int64(v) => i32::try_from(v).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Self::Bool(v) => Some(v),
             _ => None,
         }
     }
@@ -392,6 +427,10 @@ impl<'a> GgufFile<'a> {
         Ok(Some(out))
     }
 
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.metadata.get(key).and_then(GgufValue::as_bool)
+    }
+
     pub fn get_f32_array(&self, key: &str) -> Result<Option<Vec<f32>>, EngineError> {
         let Some(val) = self.metadata.get(key) else {
             return Ok(None);
@@ -405,6 +444,23 @@ impl<'a> GgufFile<'a> {
                 EngineError::InvalidModel(format!("metadata '{key}' contains non-float element"))
             })?;
             out.push(f);
+        }
+        Ok(Some(out))
+    }
+
+    pub fn get_i32_array(&self, key: &str) -> Result<Option<Vec<i32>>, EngineError> {
+        let Some(val) = self.metadata.get(key) else {
+            return Ok(None);
+        };
+        let items = val.as_array().ok_or_else(|| {
+            EngineError::InvalidModel(format!("metadata '{key}' is not an array"))
+        })?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let v = item.as_i32().ok_or_else(|| {
+                EngineError::InvalidModel(format!("metadata '{key}' contains non-integer element"))
+            })?;
+            out.push(v);
         }
         Ok(Some(out))
     }
@@ -482,6 +538,26 @@ pub fn decode_tensor_f32(
             }
             Ok(out)
         }
+        GgmlType::Q5_0 => {
+            let mut out = vec![0.0f32; num_elements];
+            let blocks = num_elements / 32;
+            for b in 0..blocks {
+                let block = &raw[b * 22..(b + 1) * 22];
+                let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+                let dst = &mut out[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = block[6 + j];
+                    let xh0 = ((qh >> j) & 1) << 4;
+                    let xh1 = ((qh >> (j + 16)) & 1) << 4;
+                    let x0 = ((u32::from(byte & 0x0F) | xh0) as i32) - 16;
+                    let x1 = ((u32::from(byte >> 4) | xh1) as i32) - 16;
+                    dst[j] = (x0 as f32) * scale;
+                    dst[j + 16] = (x1 as f32) * scale;
+                }
+            }
+            Ok(out)
+        }
         GgmlType::Q8_0 => {
             let mut out = vec![0.0f32; num_elements];
             let blocks = num_elements / 32;
@@ -494,6 +570,97 @@ pub fn decode_tensor_f32(
                 }
             }
             Ok(out)
+        }
+        GgmlType::Q4_K => {
+            let mut out = vec![0.0f32; num_elements];
+            let blocks = num_elements / 256;
+            for b in 0..blocks {
+                let block = &raw[b * 144..(b + 1) * 144];
+                decode_q4_k_block(block, &mut out[b * 256..(b + 1) * 256]);
+            }
+            Ok(out)
+        }
+        GgmlType::Q6_K => {
+            let mut out = vec![0.0f32; num_elements];
+            let blocks = num_elements / 256;
+            for b in 0..blocks {
+                let block = &raw[b * 210..(b + 1) * 210];
+                decode_q6_k_block(block, &mut out[b * 256..(b + 1) * 256]);
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Unpack 6-bit scale and min pair for sub-block `j` (`0..8`) from the 12-byte
+/// `scales` array of a GGML `block_q4_K`.
+#[inline]
+pub(crate) fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+/// Dequantize a single 144-byte GGML `block_q4_K` into 256 `f32` elements.
+pub(crate) fn decode_q4_k_block(block: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(block.len(), 144);
+    debug_assert_eq!(dst.len(), 256);
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    let scales = &block[4..16];
+    let qs = &block[16..144];
+
+    for chunk in 0..4 {
+        let is = chunk * 2;
+        let (sc1, m1) = get_scale_min_k4(is, scales);
+        let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+        let d1 = d * (sc1 as f32);
+        let min1 = dmin * (m1 as f32);
+        let d2 = d * (sc2 as f32);
+        let min2 = dmin * (m2 as f32);
+
+        let q_slice = &qs[chunk * 32..(chunk + 1) * 32];
+        let out_base = chunk * 64;
+        for l in 0..32 {
+            let byte = q_slice[l];
+            dst[out_base + l] = d1 * ((byte & 0x0F) as f32) - min1;
+            dst[out_base + 32 + l] = d2 * ((byte >> 4) as f32) - min2;
+        }
+    }
+}
+
+/// Dequantize a single 210-byte GGML `block_q6_K` into 256 `f32` elements.
+pub(crate) fn decode_q6_k_block(block: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(block.len(), 210);
+    debug_assert_eq!(dst.len(), 256);
+    let ql = &block[0..128];
+    let qh = &block[128..192];
+    let scales = &block[192..208];
+    let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
+
+    for half in 0..2 {
+        let ql_h = &ql[half * 64..(half + 1) * 64];
+        let qh_h = &qh[half * 32..(half + 1) * 32];
+        let sc_h = &scales[half * 8..(half + 1) * 8];
+        let out_base = half * 128;
+
+        for l in 0..32 {
+            let is = l / 16;
+            let qh_b = qh_h[l];
+            let q1 = (((ql_h[l] & 0x0F) | ((qh_b & 3) << 4)) as i32) - 32;
+            let q2 = (((ql_h[l + 32] & 0x0F) | (((qh_b >> 2) & 3) << 4)) as i32) - 32;
+            let q3 = (((ql_h[l] >> 4) | (((qh_b >> 4) & 3) << 4)) as i32) - 32;
+            let q4 = (((ql_h[l + 32] >> 4) | (((qh_b >> 6) & 3) << 4)) as i32) - 32;
+
+            dst[out_base + l] = d * (sc_h[is] as i8 as f32) * (q1 as f32);
+            dst[out_base + l + 32] = d * (sc_h[is + 2] as i8 as f32) * (q2 as f32);
+            dst[out_base + l + 64] = d * (sc_h[is + 4] as i8 as f32) * (q3 as f32);
+            dst[out_base + l + 96] = d * (sc_h[is + 6] as i8 as f32) * (q4 as f32);
         }
     }
 }
@@ -878,5 +1045,153 @@ mod tests {
         buf.extend_from_slice(&[0u8; 18]);
         assert!(GgufFile::from_bytes(&buf).is_ok());
         assert!(GgufFile::from_bytes(&buf[..buf.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn decodes_q4_k_block_exact_ggml_layout() {
+        // Pack 8 distinct 6-bit scales and 8 distinct 6-bit mins into 12 bytes
+        let sc: [u8; 8] = [1, 7, 15, 31, 40, 50, 58, 63];
+        let mn: [u8; 8] = [0, 3, 12, 25, 33, 45, 55, 62];
+        let mut scales = [0u8; 12];
+        for j in 0..4 {
+            scales[j] = (sc[j] & 63) | ((sc[j + 4] >> 4) << 6);
+            scales[j + 4] = (mn[j] & 63) | ((mn[j + 4] >> 4) << 6);
+            scales[j + 8] = (sc[j + 4] & 0x0F) | ((mn[j + 4] & 0x0F) << 4);
+        }
+        // Verify bit unpacking round-trip for all 8 sub-blocks
+        for j in 0..8 {
+            assert_eq!(get_scale_min_k4(j, &scales), (sc[j], mn[j]));
+        }
+
+        let d_f = 0.25f32;
+        let dmin_f = 0.125f32;
+        let mut raw = Vec::with_capacity(144);
+        raw.extend_from_slice(&f32_to_f16(d_f).to_le_bytes());
+        raw.extend_from_slice(&f32_to_f16(dmin_f).to_le_bytes());
+        raw.extend_from_slice(&scales);
+        for i in 0..128u8 {
+            let lo = i & 0x0F;
+            let hi = (15 - (i & 0x0F)) & 0x0F;
+            raw.push((hi << 4) | lo);
+        }
+        assert_eq!(raw.len(), 144);
+
+        let decoded = decode_tensor_f32(&raw, GgmlType::Q4_K, 256).unwrap();
+        assert_eq!(decoded.len(), 256);
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let d1 = d_f * (sc[is] as f32);
+            let m1 = dmin_f * (mn[is] as f32);
+            let d2 = d_f * (sc[is + 1] as f32);
+            let m2 = dmin_f * (mn[is + 1] as f32);
+            for l in 0..32 {
+                let idx = chunk * 32 + l;
+                let lo = (idx as u8) & 0x0F;
+                let hi = (15 - lo) & 0x0F;
+                let exp1 = d1 * (lo as f32) - m1;
+                let exp2 = d2 * (hi as f32) - m2;
+                assert!(
+                    (decoded[chunk * 64 + l] - exp1).abs() < 1e-5,
+                    "Q4_K lo mismatch at {}: {} vs {exp1}",
+                    chunk * 64 + l,
+                    decoded[chunk * 64 + l]
+                );
+                assert!(
+                    (decoded[chunk * 64 + 32 + l] - exp2).abs() < 1e-5,
+                    "Q4_K hi mismatch at {}: {} vs {exp2}",
+                    chunk * 64 + 32 + l,
+                    decoded[chunk * 64 + 32 + l]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_q6_k_block_exact_ggml_layout() {
+        let mut ql = [0u8; 128];
+        let mut qh = [0u8; 64];
+        let mut scales = [0i8; 16];
+        for (i, s) in scales.iter_mut().enumerate() {
+            *s = (i as i8) * 3 - 20; // mix of negative and positive signed scales
+        }
+        // Choose deterministic 6-bit unsigned quants (0..63) for every element 0..256
+        let mut q_expected = [0i32; 256];
+        for half in 0..2 {
+            for l in 0..32 {
+                let base = half * 128;
+                let v1 = ((base + l) * 7 + 1) & 63;
+                let v2 = ((base + l + 32) * 11 + 3) & 63;
+                let v3 = ((base + l + 64) * 13 + 5) & 63;
+                let v4 = ((base + l + 96) * 17 + 7) & 63;
+                q_expected[base + l] = v1 as i32 - 32;
+                q_expected[base + l + 32] = v2 as i32 - 32;
+                q_expected[base + l + 64] = v3 as i32 - 32;
+                q_expected[base + l + 96] = v4 as i32 - 32;
+
+                ql[half * 64 + l] = ((v1 & 0x0F) | ((v3 & 0x0F) << 4)) as u8;
+                ql[half * 64 + l + 32] = ((v2 & 0x0F) | ((v4 & 0x0F) << 4)) as u8;
+                qh[half * 32 + l] = (((v1 >> 4) & 3)
+                    | (((v2 >> 4) & 3) << 2)
+                    | (((v3 >> 4) & 3) << 4)
+                    | (((v4 >> 4) & 3) << 6)) as u8;
+            }
+        }
+        let d_f = 0.0625f32;
+        let mut raw = Vec::with_capacity(210);
+        raw.extend_from_slice(&ql);
+        raw.extend_from_slice(&qh);
+        for &s in &scales {
+            raw.push(s as u8);
+        }
+        raw.extend_from_slice(&f32_to_f16(d_f).to_le_bytes());
+        assert_eq!(raw.len(), 210);
+
+        let decoded = decode_tensor_f32(&raw, GgmlType::Q6_K, 256).unwrap();
+        assert_eq!(decoded.len(), 256);
+        for i in 0..256 {
+            let sc = scales[i / 16] as f32;
+            let expected = d_f * sc * (q_expected[i] as f32);
+            assert!(
+                (decoded[i] - expected).abs() < 1e-5,
+                "Q6_K mismatch at {i}: {} vs {expected}",
+                decoded[i]
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_corrupted_or_truncated_k_quant_tensors() {
+        assert_eq!(GgmlType::from_u32(12).unwrap(), GgmlType::Q4_K);
+        assert_eq!(GgmlType::from_u32(14).unwrap(), GgmlType::Q6_K);
+        assert!(GgmlType::Q4_K.byte_size_for_elements(128).is_err());
+        assert!(GgmlType::Q6_K.byte_size_for_elements(128).is_err());
+        assert!(decode_tensor_f32(&[0u8; 143], GgmlType::Q4_K, 256).is_err());
+        assert!(decode_tensor_f32(&[0u8; 145], GgmlType::Q4_K, 256).is_err());
+        assert!(decode_tensor_f32(&[0u8; 209], GgmlType::Q6_K, 256).is_err());
+        assert!(decode_tensor_f32(&[0u8; 211], GgmlType::Q6_K, 256).is_err());
+    }
+    #[test]
+    fn decodes_q5_0_block_exact_ggml_layout() {
+        let scale = f32_to_f16(0.25);
+        let qh: u32 = 0xA55A_5AA5; // alternating high bits across all 32 elements
+        let mut raw = Vec::with_capacity(22);
+        raw.extend_from_slice(&scale.to_le_bytes());
+        raw.extend_from_slice(&qh.to_le_bytes());
+        for j in 0..16u8 {
+            let lo = j;
+            let hi = 15 - j;
+            raw.push((hi << 4) | lo);
+        }
+        let decoded = decode_tensor_f32(&raw, GgmlType::Q5_0, 32).unwrap();
+        assert_eq!(decoded.len(), 32);
+        for j in 0..16usize {
+            let xh0 = ((qh >> j) & 1) << 4;
+            let xh1 = ((qh >> (j + 16)) & 1) << 4;
+            let exp0 = (((j as u32 | xh0) as i32) - 16) as f32 * 0.25;
+            let exp1 = ((((15 - j as u32) | xh1) as i32) - 16) as f32 * 0.25;
+            assert!((decoded[j] - exp0).abs() < 1e-6);
+            assert!((decoded[j + 16] - exp1).abs() < 1e-6);
+        }
+        assert!(decode_tensor_f32(&[0u8; 21], GgmlType::Q5_0, 32).is_err());
     }
 }
