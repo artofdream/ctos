@@ -404,10 +404,7 @@ impl WeightMatrix {
                 let row_bytes = blocks_per_row * 144;
                 let r = &data[row * row_bytes..(row + 1) * row_bytes];
                 for b in 0..blocks_per_row {
-                    decode_q4_k_block(
-                        &r[b * 144..(b + 1) * 144],
-                        &mut dst[b * 256..(b + 1) * 256],
-                    );
+                    decode_q4_k_block(&r[b * 144..(b + 1) * 144], &mut dst[b * 256..(b + 1) * 256]);
                 }
             }
             Self::Q6_K { data, .. } => {
@@ -415,10 +412,7 @@ impl WeightMatrix {
                 let row_bytes = blocks_per_row * 210;
                 let r = &data[row * row_bytes..(row + 1) * row_bytes];
                 for b in 0..blocks_per_row {
-                    decode_q6_k_block(
-                        &r[b * 210..(b + 1) * 210],
-                        &mut dst[b * 256..(b + 1) * 256],
-                    );
+                    decode_q6_k_block(&r[b * 210..(b + 1) * 210], &mut dst[b * 256..(b + 1) * 256]);
                 }
             }
         }
@@ -471,11 +465,21 @@ impl WeightMatrix {
                 }
             }
             Self::Q4_0 { data, .. } => {
-                let row_bytes = (cols / 32) * 18;
-                for (i, slot) in out_slice.iter_mut().enumerate() {
-                    let r = row_start + i;
-                    let row = &data[r * row_bytes..(r + 1) * row_bytes];
-                    *slot = dot_q4_0(row, x, use_simd);
+                // llama.cpp evaluates Q4_0 weights against Q8_0-quantized activations
+                // (vec_dot_type = Q8_0, ggml_vec_dot_q4_0_q8_0). Quantize the activation
+                // row once into a small stack buffer, then run the integer Q4_0 x Q8_0 dot.
+                let blocks = cols / 32;
+                let row_bytes = blocks * 18;
+                let q8_bytes = blocks * 34;
+                if blocks <= Q8_0_STACK_BLOCKS {
+                    let mut q8_x = [0u8; Q8_0_STACK_BLOCKS * 34];
+                    let q8_x = &mut q8_x[..q8_bytes];
+                    quantize_row_q8_0_with(x, q8_x, use_simd);
+                    dot_q4_0_rows(data, row_bytes, row_start, out_slice, q8_x, use_simd);
+                } else {
+                    let mut q8_x = alloc::vec![0u8; q8_bytes];
+                    quantize_row_q8_0_with(x, &mut q8_x, use_simd);
+                    dot_q4_0_rows(data, row_bytes, row_start, out_slice, &q8_x, use_simd);
                 }
             }
             Self::Q5_0 { data, .. } => {
@@ -554,6 +558,8 @@ fn dot_q8_0(row: &[u8], x: &[f32], use_simd: bool) -> f32 {
     dot_q8_0_scalar(row, x)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 #[inline]
 fn dot_q4_0(row: &[u8], x: &[f32], use_simd: bool) -> f32 {
     #[cfg(target_arch = "x86_64")]
@@ -702,6 +708,84 @@ fn dot_q8_0_q8_0(w_row: &[u8], a_row: &[u8], use_simd: bool) -> f32 {
     dot_q8_0_q8_0_scalar(w_row, a_row)
 }
 
+/// Compute `out_slice[i] = dot(weight row[row_start + i], q8_x)` for a `Q4_0` weight matrix.
+#[inline]
+fn dot_q4_0_rows(
+    data: &[u8],
+    row_bytes: usize,
+    row_start: usize,
+    out_slice: &mut [f32],
+    q8_x: &[u8],
+    use_simd: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_simd {
+        let nrows = out_slice.len();
+        let mut i = 0usize;
+        while i < nrows {
+            let r = row_start + i;
+            let left = nrows - i;
+            // SAFETY: `use_simd` is only true after `x86_avx2_fma_supported()`.
+            unsafe {
+                if left >= 4 {
+                    let rows = &data[r * row_bytes..(r + 4) * row_bytes];
+                    let o = dot_q4_0_q8_0_avx2_rows4(rows, row_bytes, q8_x);
+                    out_slice[i..i + 4].copy_from_slice(&o);
+                    i += 4;
+                } else if left >= 2 {
+                    let rows = &data[r * row_bytes..(r + 2) * row_bytes];
+                    let o = dot_q4_0_q8_0_avx2_rows2(rows, row_bytes, q8_x);
+                    out_slice[i..i + 2].copy_from_slice(&o);
+                    i += 2;
+                } else {
+                    let row = &data[r * row_bytes..(r + 1) * row_bytes];
+                    out_slice[i] = dot_q4_0_q8_0_avx2(row, q8_x);
+                    i += 1;
+                }
+            }
+        }
+        return;
+    }
+    for (i, slot) in out_slice.iter_mut().enumerate() {
+        let r = row_start + i;
+        let row = &data[r * row_bytes..(r + 1) * row_bytes];
+        *slot = dot_q4_0_q8_0(row, q8_x, use_simd);
+    }
+}
+
+/// Dot product of one `Q4_0` weight row (18-byte blocks) with one `Q8_0`-quantized
+/// activation row (34-byte blocks). Each block contributes
+/// `sum_i(qw_i * qa_i) * (dw * da)` with an `i32` integer sum, matching
+/// `ggml_vec_dot_q4_0_q8_0`.
+pub fn vec_dot_q4_0_q8_0(w_row: &[u8], a_row: &[u8], backend: KernelBackend) -> f32 {
+    debug_assert!(w_row.len().is_multiple_of(18));
+    debug_assert!(a_row.len().is_multiple_of(34));
+    debug_assert_eq!(w_row.len() / 18, a_row.len() / 34);
+    let use_simd = matches!(backend, KernelBackend::Simd) && KernelBackend::simd_available();
+    dot_q4_0_q8_0(w_row, a_row, use_simd)
+}
+
+#[inline]
+fn dot_q4_0_q8_0(w_row: &[u8], a_row: &[u8], use_simd: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_simd {
+        // SAFETY: `use_simd` is only true after `x86_avx2_fma_supported()`.
+        return unsafe { dot_q4_0_q8_0_avx2(w_row, a_row) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if use_simd {
+        // SAFETY: NEON is statically enabled by `target_feature = "neon"`.
+        if neon_dotprod_available() {
+            // SAFETY: the CPU reported the DotProd extension (or it is enabled
+            // at compile time).
+            return unsafe { dot_q4_0_q8_0_neon_dotprod(w_row, a_row) };
+        }
+        return unsafe { dot_q4_0_q8_0_neon(w_row, a_row) };
+    }
+    let _ = use_simd;
+    dot_q4_0_q8_0_scalar(w_row, a_row)
+}
+
 /// Whether the NEON `SDOT` (DotProd) instruction can be used for `Q8_0` dots.
 ///
 /// True when `dotprod` is enabled at compile time. Otherwise, on Linux, the
@@ -767,6 +851,48 @@ unsafe fn dot_q8_0_q8_0_neon_dotprod(w_row: &[u8], a_row: &[u8]) -> f32 {
         // SAFETY: callers only reach this kernel after `neon_dotprod_available`
         // confirmed DotProd support. `.arch_extension dotprod` lets the
         // assembler encode `SDOT` without enabling the feature crate-wide.
+        unsafe {
+            core::arch::asm!(
+                ".arch_extension dotprod",
+                "sdot {acc:v}.4s, {w0:v}.16b, {a0:v}.16b",
+                "sdot {acc:v}.4s, {w1:v}.16b, {a1:v}.16b",
+                acc = inout(vreg) acc,
+                w0 = in(vreg) w0,
+                a0 = in(vreg) a0,
+                w1 = in(vreg) w1,
+                a1 = in(vreg) a1,
+                options(pure, nomem, nostack),
+            );
+        }
+        let sumi = vaddvq_s32(acc);
+        total = fma_f32(sumi as f32, dw * da, total);
+    }
+    total
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q4_0_q8_0_neon_dotprod(w_row: &[u8], a_row: &[u8]) -> f32 {
+    use core::arch::aarch64::*;
+    let blocks = w_row.len() / 18;
+    let pw = w_row.as_ptr();
+    let pa = a_row.as_ptr();
+    let mask_lo = vdupq_n_u8(0x0F);
+    let bias = vdupq_n_s8(8);
+    let mut total = 0.0f32;
+    for b in 0..blocks {
+        let wb = unsafe { pw.add(b * 18) };
+        let ab = unsafe { pa.add(b * 34) };
+        let dw = f16_to_f32(u16::from_le_bytes(unsafe { [*wb, *wb.add(1)] }));
+        let da = f16_to_f32(u16::from_le_bytes(unsafe { [*ab, *ab.add(1)] }));
+        let raw = unsafe { vld1q_u8(wb.add(2)) };
+        let w0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_lo)), bias);
+        let w1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)), bias);
+        let a0 = unsafe { vld1q_s8(ab.add(2) as *const i8) };
+        let a1 = unsafe { vld1q_s8(ab.add(18) as *const i8) };
+        let mut acc = vdupq_n_s32(0);
+        // SAFETY: callers only reach this kernel after `neon_dotprod_available`
+        // confirmed DotProd support.
         unsafe {
             core::arch::asm!(
                 ".arch_extension dotprod",
@@ -875,7 +1001,6 @@ fn quantize_row_q8_0_scalar(x: &[f32], out: &mut [u8]) {
     }
 }
 
-
 /// Fused multiply-add `a * b + c`, correctly rounded.
 ///
 /// `f32::mul_add` lives in `std`, which this `#![no_std]` crate cannot use, and
@@ -913,7 +1038,7 @@ pub(crate) fn fma_f32(a: f32, b: f32, c: f32) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn x86_fma_supported() -> bool {
+pub(crate) fn x86_fma_supported() -> bool {
     use core::sync::atomic::{AtomicU8, Ordering};
     static CACHED: AtomicU8 = AtomicU8::new(0);
     match CACHED.load(Ordering::Relaxed) {
@@ -959,6 +1084,28 @@ fn dot_q8_0_q8_0_scalar(w_row: &[u8], a_row: &[u8]) -> f32 {
         let mut sumi = 0i32;
         for i in 0..32 {
             sumi += (wb[2 + i] as i8 as i32) * (ab[2 + i] as i8 as i32);
+        }
+        total = fma_f32(
+            sumi as f32,
+            q8_0_block_scale(wb) * q8_0_block_scale(ab),
+            total,
+        );
+    }
+    total
+}
+
+fn dot_q4_0_q8_0_scalar(w_row: &[u8], a_row: &[u8]) -> f32 {
+    let blocks = w_row.len() / 18;
+    let mut total = 0.0f32;
+    for b in 0..blocks {
+        let wb = &w_row[b * 18..(b + 1) * 18];
+        let ab = &a_row[b * 34..(b + 1) * 34];
+        let mut sumi = 0i32;
+        for j in 0..16 {
+            let byte = wb[2 + j];
+            let v0 = ((byte & 0x0F) as i32) - 8;
+            let v1 = ((byte >> 4) as i32) - 8;
+            sumi += v0 * (ab[2 + j] as i8 as i32) + v1 * (ab[18 + j] as i8 as i32);
         }
         total = fma_f32(sumi as f32, q8_0_block_scale(wb) * q8_0_block_scale(ab), total);
     }
@@ -1155,6 +1302,121 @@ unsafe fn dot_q8_0_q8_0_avx2_rows4(rows: &[u8], row_bytes: usize, a_row: &[u8]) 
     [t0, t1, t2, t3]
 }
 
+/// Integer block sum of 32 `Q4_0` nibbles (unbiased by -8) against 32 `i8`
+/// activations, reduced to one `i32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn block_sumi_q4_0_avx2(
+    wb: *const u8,
+    ab: *const u8,
+    mask_lo: core::arch::x86_64::__m128i,
+    bias: core::arch::x86_64::__m256i,
+    ones: core::arch::x86_64::__m256i,
+) -> i32 {
+    use core::arch::x86_64::*;
+    let raw = unsafe { _mm_loadu_si128(wb.add(2) as *const __m128i) };
+    let lo = _mm_and_si128(raw, mask_lo);
+    let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo);
+    let qw = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), bias);
+    let qa = unsafe { _mm256_loadu_si256(ab.add(2) as *const __m256i) };
+    // |qw| <= 8, qa in [-127, 127], so sign + maddubs never overflows.
+    let aw = _mm256_sign_epi8(qw, qw);
+    let sa = _mm256_sign_epi8(qa, qw);
+    let p16 = _mm256_maddubs_epi16(aw, sa);
+    let p32 = _mm256_madd_epi16(p16, ones);
+    let lo32 = _mm256_castsi256_si128(p32);
+    let hi32 = _mm256_extracti128_si256::<1>(p32);
+    let s4 = _mm_add_epi32(lo32, hi32);
+    let s4 = _mm_add_epi32(s4, _mm_shuffle_epi32::<0x4E>(s4));
+    let s4 = _mm_add_epi32(s4, _mm_shuffle_epi32::<0xB1>(s4));
+    _mm_cvtsi128_si32(s4)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_0_q8_0_avx2(w_row: &[u8], a_row: &[u8]) -> f32 {
+    use core::arch::x86_64::*;
+    let blocks = w_row.len() / 18;
+    let pw = w_row.as_ptr();
+    let pa = a_row.as_ptr();
+    let mask_lo = _mm_set1_epi8(0x0F);
+    let bias = _mm256_set1_epi8(8);
+    let ones = _mm256_set1_epi16(1);
+    let mut total = 0.0f32;
+    for b in 0..blocks {
+        let wb = unsafe { pw.add(b * 18) };
+        let ab = unsafe { pa.add(b * 34) };
+        let sumi = unsafe { block_sumi_q4_0_avx2(wb, ab, mask_lo, bias, ones) };
+        total = unsafe { fma_block_avx2(sumi, block_scale_at(wb), block_scale_at(ab), total) };
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_0_q8_0_avx2_rows2(rows: &[u8], row_bytes: usize, a_row: &[u8]) -> [f32; 2] {
+    use core::arch::x86_64::*;
+    let blocks = row_bytes / 18;
+    let mask_lo = _mm_set1_epi8(0x0F);
+    let bias = _mm256_set1_epi8(8);
+    let ones = _mm256_set1_epi16(1);
+    let pr = rows.as_ptr();
+    let pa = a_row.as_ptr();
+    let p0 = pr;
+    let p1 = unsafe { pr.add(row_bytes) };
+    let mut t0 = 0.0f32;
+    let mut t1 = 0.0f32;
+    for b in 0..blocks {
+        let ab = unsafe { pa.add(b * 34) };
+        let da = unsafe { block_scale_at(ab) };
+        let wb = unsafe { p0.add(b * 18) };
+        let s0 = unsafe { block_sumi_q4_0_avx2(wb, ab, mask_lo, bias, ones) };
+        t0 = unsafe { fma_block_avx2(s0, block_scale_at(wb), da, t0) };
+        let wb = unsafe { p1.add(b * 18) };
+        let s1 = unsafe { block_sumi_q4_0_avx2(wb, ab, mask_lo, bias, ones) };
+        t1 = unsafe { fma_block_avx2(s1, block_scale_at(wb), da, t1) };
+    }
+    [t0, t1]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_0_q8_0_avx2_rows4(rows: &[u8], row_bytes: usize, a_row: &[u8]) -> [f32; 4] {
+    use core::arch::x86_64::*;
+    let blocks = row_bytes / 18;
+    let mask_lo = _mm_set1_epi8(0x0F);
+    let bias = _mm256_set1_epi8(8);
+    let ones = _mm256_set1_epi16(1);
+    let pr = rows.as_ptr();
+    let pa = a_row.as_ptr();
+    let p0 = pr;
+    let p1 = unsafe { pr.add(row_bytes) };
+    let p2 = unsafe { pr.add(2 * row_bytes) };
+    let p3 = unsafe { pr.add(3 * row_bytes) };
+    let mut t0 = 0.0f32;
+    let mut t1 = 0.0f32;
+    let mut t2 = 0.0f32;
+    let mut t3 = 0.0f32;
+    for b in 0..blocks {
+        let ab = unsafe { pa.add(b * 34) };
+        let da = unsafe { block_scale_at(ab) };
+        let wb = unsafe { p0.add(b * 18) };
+        let s0 = unsafe { block_sumi_q4_0_avx2(wb, ab, mask_lo, bias, ones) };
+        t0 = unsafe { fma_block_avx2(s0, block_scale_at(wb), da, t0) };
+        let wb = unsafe { p1.add(b * 18) };
+        let s1 = unsafe { block_sumi_q4_0_avx2(wb, ab, mask_lo, bias, ones) };
+        t1 = unsafe { fma_block_avx2(s1, block_scale_at(wb), da, t1) };
+        let wb = unsafe { p2.add(b * 18) };
+        let s2 = unsafe { block_sumi_q4_0_avx2(wb, ab, mask_lo, bias, ones) };
+        t2 = unsafe { fma_block_avx2(s2, block_scale_at(wb), da, t2) };
+        let wb = unsafe { p3.add(b * 18) };
+        let s3 = unsafe { block_sumi_q4_0_avx2(wb, ab, mask_lo, bias, ones) };
+        t3 = unsafe { fma_block_avx2(s3, block_scale_at(wb), da, t3) };
+    }
+    [t0, t1, t2, t3]
+}
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn quantize_row_q8_0_neon(x: &[f32], out: &mut [u8]) {
@@ -1227,6 +1489,40 @@ unsafe fn dot_q8_0_q8_0_neon(w_row: &[u8], a_row: &[u8]) -> f32 {
     total
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q4_0_q8_0_neon(w_row: &[u8], a_row: &[u8]) -> f32 {
+    use core::arch::aarch64::*;
+    let blocks = w_row.len() / 18;
+    let pw = w_row.as_ptr();
+    let pa = a_row.as_ptr();
+    let mask_lo = vdupq_n_u8(0x0F);
+    let bias = vdupq_n_s8(8);
+    let mut total = 0.0f32;
+    for b in 0..blocks {
+        let wb = unsafe { pw.add(b * 18) };
+        let ab = unsafe { pa.add(b * 34) };
+        let dw = f16_to_f32(u16::from_le_bytes(unsafe { [*wb, *wb.add(1)] }));
+        let da = f16_to_f32(u16::from_le_bytes(unsafe { [*ab, *ab.add(1)] }));
+        let raw = unsafe { vld1q_u8(wb.add(2)) };
+        let w0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_lo)), bias);
+        let w1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)), bias);
+        let a0 = unsafe { vld1q_s8(ab.add(2) as *const i8) };
+        let a1 = unsafe { vld1q_s8(ab.add(18) as *const i8) };
+        let p0 = vmull_s8(vget_low_s8(w0), vget_low_s8(a0));
+        let p1 = vmull_s8(vget_high_s8(w0), vget_high_s8(a0));
+        let p2 = vmull_s8(vget_low_s8(w1), vget_low_s8(a1));
+        let p3 = vmull_s8(vget_high_s8(w1), vget_high_s8(a1));
+        let mut acc = vpaddlq_s16(p0);
+        acc = vpadalq_s16(acc, p1);
+        acc = vpadalq_s16(acc, p2);
+        acc = vpadalq_s16(acc, p3);
+        let sumi = vaddvq_s32(acc);
+        total = fma_f32(sumi as f32, dw * da, total);
+    }
+    total
+}
+
 // ============================================================================
 // Portable scalar reference kernels
 // ============================================================================
@@ -1268,6 +1564,8 @@ fn dot_q8_0_scalar(row: &[u8], x: &[f32]) -> f32 {
     total
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 #[inline]
 fn dot_q4_0_scalar(row: &[u8], x: &[f32]) -> f32 {
     let blocks = x.len() / 32;
@@ -1453,7 +1751,7 @@ fn dot_q6_k_scalar(row: &[u8], x: &[f32]) -> f32 {
 // ============================================================================
 
 #[cfg(target_arch = "x86_64")]
-fn x86_avx2_fma_supported() -> bool {
+pub(crate) fn x86_avx2_fma_supported() -> bool {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -1586,6 +1884,8 @@ unsafe fn dot_q8_0_avx2(row: &[u8], x: &[f32]) -> f32 {
     unsafe { hsum256_ps(acc) }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_q4_0_avx2(row: &[u8], x: &[f32]) -> f32 {
@@ -1835,9 +2135,8 @@ unsafe fn dot_q5_0_avx2(row: &[u8], x: &[f32]) -> f32 {
         let blk = unsafe { prow.add(b * 22) };
         let scale_bits = u16::from_le_bytes(unsafe { [*blk, *blk.add(1)] });
         let vscale = _mm256_set1_ps(f16_to_f32(scale_bits));
-        let qh = u32::from_le_bytes(unsafe {
-            [*blk.add(2), *blk.add(3), *blk.add(4), *blk.add(5)]
-        });
+        let qh =
+            u32::from_le_bytes(unsafe { [*blk.add(2), *blk.add(3), *blk.add(4), *blk.add(5)] });
         let raw = unsafe { _mm_loadu_si128(blk.add(6) as *const __m128i) };
         let xb = unsafe { px.add(b * 32) };
 
@@ -1961,6 +2260,8 @@ unsafe fn dot_q8_0_neon(row: &[u8], x: &[f32]) -> f32 {
     vaddvq_f32(acc)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn dot_q4_0_neon(row: &[u8], x: &[f32]) -> f32 {
@@ -2060,18 +2361,16 @@ unsafe fn dot_q4_k_neon(row: &[u8], x: &[f32]) -> f32 {
             let hi1 = vshrq_n_u8::<4>(raw1);
 
             let x_lo = unsafe { xb.add(chunk * 64) };
-            let (sq_lo, sx_lo) = unsafe {
-                fma_u8x16_and_sumx_neon(vdupq_n_f32(0.0), vdupq_n_f32(0.0), lo0, x_lo)
-            };
+            let (sq_lo, sx_lo) =
+                unsafe { fma_u8x16_and_sumx_neon(vdupq_n_f32(0.0), vdupq_n_f32(0.0), lo0, x_lo) };
             let (sq_lo, sx_lo) =
                 unsafe { fma_u8x16_and_sumx_neon(sq_lo, sx_lo, lo1, x_lo.add(16)) };
             acc = vfmaq_f32(acc, sq_lo, vd1);
             acc = vfmsq_f32(acc, sx_lo, vm1);
 
             let x_hi = unsafe { x_lo.add(32) };
-            let (sq_hi, sx_hi) = unsafe {
-                fma_u8x16_and_sumx_neon(vdupq_n_f32(0.0), vdupq_n_f32(0.0), hi0, x_hi)
-            };
+            let (sq_hi, sx_hi) =
+                unsafe { fma_u8x16_and_sumx_neon(vdupq_n_f32(0.0), vdupq_n_f32(0.0), hi0, x_hi) };
             let (sq_hi, sx_hi) =
                 unsafe { fma_u8x16_and_sumx_neon(sq_hi, sx_hi, hi1, x_hi.add(16)) };
             acc = vfmaq_f32(acc, sq_hi, vd2);
@@ -2350,11 +2649,13 @@ mod tests {
         let mut out_q4_v = vec![0.0; rows];
         mat_q4.matvec(&mut out_q4_s, &x, KernelBackend::Scalar);
         mat_q4.matvec(&mut out_q4_v, &x, KernelBackend::Simd);
+        // Reference: dequantized Q4_0 weights dotted with dequantized Q8_0 activations
+        // (llama.cpp Q4_0 x Q8_0 semantics).
         for r in 0..rows {
-            let ref_dot = dot_f32_scalar(&deq_q4[r * cols..(r + 1) * cols], &x);
+            let ref_dot = dot_f32_scalar(&deq_q4[r * cols..(r + 1) * cols], &deq_x);
             assert!(
-                (out_q4_s[r] - ref_dot).abs() <= 1e-5,
-                "Q4_0 scalar vs deq ref at row {r}: {} vs {ref_dot}",
+                (out_q4_s[r] - ref_dot).abs() <= 1e-4,
+                "Q4_0 scalar vs deq(Q4_0 weights) x deq(Q8_0 activations) ref at row {r}: {} vs {ref_dot}",
                 out_q4_s[r]
             );
             assert!(
@@ -2727,6 +3028,56 @@ mod tests {
     }
 
     #[test]
+    fn vec_dot_q4_0_q8_0_simd_matches_scalar_bit_exact_and_multi_row_tails() {
+        // Cover 1, 2, 3, 4, 5, 6, 7 rows (exercising rows4, rows2, and single-row tails)
+        // and extreme Q4_0 nibbles (-8 and +7) against [-127, 127] activations.
+        let cols = 128; // 4 blocks of 32
+        let mut x = vec![0.0f32; cols];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = if i < 32 {
+                if i % 2 == 0 { 1.0 } else { -1.0 }
+            } else {
+                (((i * 29 + 7) % 199) as f32 - 99.0) * 0.017
+            };
+        }
+        for rows in 1..=7 {
+            let mut w_f32 = Vec::with_capacity(rows * cols);
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v = if c < 32 {
+                        if (r + c) % 2 == 0 { -8.0 } else { 7.0 }
+                    } else {
+                        ((((r * cols + c) * 41 + 13) % 193) as f32 - 96.0) * 0.019
+                    };
+                    w_f32.push(v);
+                }
+            }
+            let raw_q4 = quantize_q4_0_rows(&w_f32, rows, cols);
+            let mat = WeightMatrix::from_raw(&raw_q4, GgmlType::Q4_0, rows, cols).unwrap();
+            let mut out_s = vec![0.0f32; rows];
+            let mut out_v = vec![0.0f32; rows];
+            mat.matvec(&mut out_s, &x, KernelBackend::Scalar);
+            mat.matvec(&mut out_v, &x, KernelBackend::Simd);
+            for r in 0..rows {
+                assert_eq!(
+                    out_s[r].to_bits(),
+                    out_v[r].to_bits(),
+                    "Q4_0 x Q8_0 SIMD vs scalar not bit-exact for rows={rows}, r={r}: {} vs {}",
+                    out_s[r],
+                    out_v[r]
+                );
+            }
+            let mut q8_x = vec![0u8; q8_0_quantized_len(cols)];
+            quantize_row_q8_0(&x, &mut q8_x, KernelBackend::Scalar);
+            let row_bytes = (cols / 32) * 18;
+            let direct_s = vec_dot_q4_0_q8_0(&raw_q4[..row_bytes], &q8_x, KernelBackend::Scalar);
+            let direct_v = vec_dot_q4_0_q8_0(&raw_q4[..row_bytes], &q8_x, KernelBackend::Simd);
+            assert_eq!(direct_s.to_bits(), direct_v.to_bits());
+            assert_eq!(direct_s.to_bits(), out_s[0].to_bits());
+        }
+    }
+
+    #[test]
     fn quantize_row_q8_0_zero_block_is_zero() {
         let x = [0.0f32; 32];
         let mut scalar = [0xAAu8; 34];
@@ -2744,9 +3095,9 @@ mod tests {
         // including the clamp limits and exact half-way ties.
         let mut x = [0.0f32; 64];
         let pattern = [
-            127.0, -127.0, 126.5, -126.5, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 63.5, -63.5,
-            0.499, -0.499, 1.0, -1.0, 3.0, -3.0, 64.0, -64.0, 100.25, -100.25, 12.75,
-            -12.75, 0.0, -0.0, 8.5, -8.5, 9.5, -9.5, 10.5, -10.5,
+            127.0, -127.0, 126.5, -126.5, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 63.5, -63.5, 0.499,
+            -0.499, 1.0, -1.0, 3.0, -3.0, 64.0, -64.0, 100.25, -100.25, 12.75, -12.75, 0.0, -0.0,
+            8.5, -8.5, 9.5, -9.5, 10.5, -10.5,
         ];
         x[..32].copy_from_slice(&pattern);
         // Second block: values beyond the representable range are clamped by amax,
@@ -2759,7 +3110,12 @@ mod tests {
         let mut simd = [0u8; 68];
         quantize_row_q8_0(&x, &mut scalar, KernelBackend::Scalar);
         quantize_row_q8_0(&x, &mut simd, KernelBackend::Simd);
-        assert!(q8_bytes_equal(&scalar, &simd), "scalar {:?} simd {:?}", scalar, simd);
+        assert!(
+            q8_bytes_equal(&scalar, &simd),
+            "scalar {:?} simd {:?}",
+            scalar,
+            simd
+        );
         let q: Vec<i8> = scalar[2..34].iter().map(|&b| b as i8).collect();
         assert_eq!(q[0], 127);
         assert_eq!(q[1], -127);
@@ -2809,8 +3165,15 @@ mod tests {
         }
         let ds = vec_dot_q8_0_q8_0(&qw, &qx_s, KernelBackend::Scalar);
         let dv = vec_dot_q8_0_q8_0(&qw, &qx_v, KernelBackend::Simd);
-        assert_eq!(ds.to_bits(), reference.to_bits(), "scalar {ds} ref {reference}");
-        assert!((dv - ds).abs() <= 1e-4 + ds.abs() * 1e-5, "simd {dv} scalar {ds}");
+        assert_eq!(
+            ds.to_bits(),
+            reference.to_bits(),
+            "scalar {ds} ref {reference}"
+        );
+        assert!(
+            (dv - ds).abs() <= 1e-4 + ds.abs() * 1e-5,
+            "simd {dv} scalar {ds}"
+        );
 
         // All-zero activation block contributes nothing and stays finite.
         let zero = [0.0f32; 32];
@@ -2834,7 +3197,9 @@ mod tests {
             blk[1] = 0x2C;
         }
         let mat = WeightMatrix::from_raw(&raw, GgmlType::Q8_0, rows, cols).unwrap();
-        let x: Vec<f32> = (0..cols).map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.15).collect();
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.15)
+            .collect();
         let mut qx = vec![0u8; q8_0_quantized_len(cols)];
         quantize_row_q8_0(&x, &mut qx, KernelBackend::Scalar);
         let mut out_s = vec![0.0f32; rows];
@@ -2843,10 +3208,18 @@ mod tests {
         mat.matvec(&mut out_v, &x, KernelBackend::Simd);
         let row_bytes = (cols / 32) * 34;
         for r in 0..rows {
-            let expect = vec_dot_q8_0_q8_0(&raw[r * row_bytes..(r + 1) * row_bytes], &qx, KernelBackend::Scalar);
+            let expect = vec_dot_q8_0_q8_0(
+                &raw[r * row_bytes..(r + 1) * row_bytes],
+                &qx,
+                KernelBackend::Scalar,
+            );
             assert_eq!(out_s[r].to_bits(), expect.to_bits(), "row {r}");
-            assert!((out_v[r] - out_s[r]).abs() <= 1e-4 + out_s[r].abs() * 1e-5, "simd row {r}: {} vs {}", out_v[r], out_s[r]);
+            assert!(
+                (out_v[r] - out_s[r]).abs() <= 1e-4 + out_s[r].abs() * 1e-5,
+                "simd row {r}: {} vs {}",
+                out_v[r],
+                out_s[r]
+            );
         }
     }
-
 }
