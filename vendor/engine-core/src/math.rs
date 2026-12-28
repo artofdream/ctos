@@ -441,6 +441,72 @@ pub fn silu_f32(x: f32) -> f32 {
     x / (1.0 + ggml_expf(-x))
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[inline]
+pub(crate) unsafe fn fma_ss_x86(a: f32, b: f32, c: f32) -> f32 {
+    let r = core::arch::x86_64::_mm_fmadd_ss(
+        core::arch::x86_64::_mm_set_ss(a),
+        core::arch::x86_64::_mm_set_ss(b),
+        core::arch::x86_64::_mm_set_ss(c),
+    );
+    core::arch::x86_64::_mm_cvtss_f32(r)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[inline]
+pub(crate) unsafe fn ggml_expf_x86_fma(x: f32) -> f32 {
+    let r = f32::from_bits(0x4b40_0000); // 0x1.8p23
+    let z = unsafe { fma_ss_x86(x, f32::from_bits(0x3fb8_aa3b), r) };
+    let n = z - r;
+    let b = unsafe {
+        fma_ss_x86(
+            -n,
+            f32::from_bits(0x35bf_be8e),
+            fma_ss_x86(-n, f32::from_bits(0x3f31_7200), x),
+        )
+    };
+    let u = b * b;
+    let p1 = unsafe { fma_ss_x86(f32::from_bits(0x3c07_2010), b, f32::from_bits(0x3d2b_9f17)) };
+    let p2 = unsafe { fma_ss_x86(f32::from_bits(0x3e2a_af33), b, f32::from_bits(0x3eff_fedb)) };
+    let p3 = unsafe { fma_ss_x86(f32::from_bits(0x3f7f_fff6), b, 1.0) };
+    let j = unsafe { fma_ss_x86(fma_ss_x86(p1, u, p2), u, p3) };
+    let res = scale_pow2_f32(j, n);
+    if n.abs() > 192.0 {
+        if n <= 0.0 { 0.0 } else { f32::INFINITY }
+    } else {
+        res
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+unsafe fn silu_mul_in_place_x86_fma(gate: &mut [f32], up: &[f32]) {
+    for (g, &u) in gate.iter_mut().zip(up.iter()) {
+        let x = *g;
+        *g = (x / (1.0 + unsafe { ggml_expf_x86_fma(-x) })) * u;
+    }
+}
+
+/// Element-wise SwiGLU activation `gate[i] = silu_f32(gate[i]) * up[i]`.
+///
+/// Dispatches once to an FMA-enabled loop on x86_64 so `ggml_expf` inlines
+/// hardware FMA instructions without per-element feature checks while remaining
+/// bit-identical to scalar `silu_f32`.
+pub(crate) fn silu_mul_in_place(gate: &mut [f32], up: &[f32]) {
+    debug_assert_eq!(gate.len(), up.len());
+    #[cfg(target_arch = "x86_64")]
+    if crate::quant::x86_fma_supported() {
+        // SAFETY: x86_fma_supported() verified CPUID FMA support.
+        unsafe { silu_mul_in_place_x86_fma(gate, up) };
+        return;
+    }
+    for (g, &u) in gate.iter_mut().zip(up.iter()) {
+        *g = silu_f32(*g) * u;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;

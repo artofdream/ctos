@@ -77,7 +77,6 @@ struct TransformerLayer {
     w_down: WeightMatrix, // [dim, hidden_dim]
 }
 
-
 /// Loaded Llama-style causal language model.
 #[derive(Debug, Clone)]
 pub struct LlamaModel {
@@ -645,7 +644,6 @@ impl LlamaModel {
         let pos = session.pos;
         let dim = self.config.embedding_length;
         let kv_dim = self.config.kv_dim();
-        let hidden = self.config.feed_forward_length;
         let n_heads = self.config.attention_head_count;
         let n_kv_heads = self.config.attention_head_count_kv;
         let head_dim = self.config.head_dim();
@@ -702,7 +700,15 @@ impl LlamaModel {
                 softmax_in_place(att_head);
 
                 let out_head = &mut session.xb[h * head_dim..(h + 1) * head_dim];
-                ggml_kqv_weighted_sum(out_head, att_head, &session.val_cache, layer_base, kv_dim, kv_h, head_dim);
+                ggml_kqv_weighted_sum(
+                    out_head,
+                    att_head,
+                    &session.val_cache,
+                    layer_base,
+                    kv_dim,
+                    kv_h,
+                    head_dim,
+                );
             }
             // Output projection + residual
             runner.matvec(&mut session.xb2, &layer.wo, &session.xb);
@@ -716,9 +722,7 @@ impl LlamaModel {
             // SwiGLU: silu(gate(xb)) * up(xb) -> down
             runner.matvec(&mut session.hb, &layer.w_gate, &session.xb);
             runner.matvec(&mut session.hb2, &layer.w_up, &session.xb);
-            for i in 0..hidden {
-                session.hb[i] = silu_f32(session.hb[i]) * session.hb2[i];
-            }
+            crate::math::silu_mul_in_place(&mut session.hb, &session.hb2);
             runner.matvec(&mut session.xb, &layer.w_down, &session.hb);
 
             // Residual
@@ -1135,6 +1139,27 @@ fn ggml_kqv_weighted_sum(
     kv_h: usize,
     head_dim: usize,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::quant::x86_avx2_fma_supported() {
+        // SAFETY: x86_avx2_fma_supported() verified CPUID AVX2 + FMA + OSXSAVE/XCR0.
+        unsafe {
+            ggml_kqv_weighted_sum_avx2(
+                out_head, weights, values, layer_base, kv_dim, kv_h, head_dim,
+            );
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is statically enabled by target_feature = "neon".
+        unsafe {
+            ggml_kqv_weighted_sum_neon(
+                out_head, weights, values, layer_base, kv_dim, kv_h, head_dim,
+            );
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
     for i in 0..head_dim {
         let mut lanes = [0.0f32; 16];
         for (t, &w) in weights.iter().enumerate() {
@@ -1155,10 +1180,139 @@ fn ggml_kqv_weighted_sum(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ggml_kqv_weighted_sum_avx2(
+    out_head: &mut [f32],
+    weights: &[f32],
+    values: &[f32],
+    layer_base: usize,
+    kv_dim: usize,
+    kv_h: usize,
+    head_dim: usize,
+) {
+    use core::arch::x86_64::*;
+    let head_off = layer_base + kv_h * head_dim;
+    let mut i = 0usize;
+    while i + 8 <= head_dim {
+        let mut lanes = [_mm256_setzero_ps(); 16];
+        for (t, &w) in weights.iter().enumerate() {
+            let v = unsafe { _mm256_loadu_ps(values.as_ptr().add(head_off + t * kv_dim + i)) };
+            let wv = _mm256_set1_ps(w);
+            let idx = t & 15;
+            lanes[idx] = _mm256_fmadd_ps(v, wv, lanes[idx]);
+        }
+        let y0 = _mm256_add_ps(lanes[0], lanes[8]);
+        let y1 = _mm256_add_ps(lanes[1], lanes[9]);
+        let y2 = _mm256_add_ps(lanes[2], lanes[10]);
+        let y3 = _mm256_add_ps(lanes[3], lanes[11]);
+        let y4 = _mm256_add_ps(lanes[4], lanes[12]);
+        let y5 = _mm256_add_ps(lanes[5], lanes[13]);
+        let y6 = _mm256_add_ps(lanes[6], lanes[14]);
+        let y7 = _mm256_add_ps(lanes[7], lanes[15]);
+        let x0 = _mm256_add_ps(y0, y4);
+        let x1 = _mm256_add_ps(y1, y5);
+        let x2 = _mm256_add_ps(y2, y6);
+        let x3 = _mm256_add_ps(y3, y7);
+        let p0 = _mm256_add_ps(x0, x2);
+        let p1 = _mm256_add_ps(x1, x3);
+        let res = _mm256_add_ps(p0, p1);
+        unsafe { _mm256_storeu_ps(out_head.as_mut_ptr().add(i), res) };
+        i += 8;
+    }
+    while i < head_dim {
+        let mut lanes = [0.0f32; 16];
+        for (t, &w) in weights.iter().enumerate() {
+            let v = values[head_off + t * kv_dim + i];
+            lanes[t & 15] = unsafe { crate::math::fma_ss_x86(v, w, lanes[t & 15]) };
+        }
+        let mut y8 = [0.0f32; 8];
+        for l in 0..8 {
+            y8[l] = lanes[l] + lanes[l + 8];
+        }
+        let mut x4 = [0.0f32; 4];
+        for l in 0..4 {
+            x4[l] = y8[l] + y8[l + 4];
+        }
+        out_head[i] = (x4[0] + x4[2]) + (x4[1] + x4[3]);
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn ggml_kqv_weighted_sum_neon(
+    out_head: &mut [f32],
+    weights: &[f32],
+    values: &[f32],
+    layer_base: usize,
+    kv_dim: usize,
+    kv_h: usize,
+    head_dim: usize,
+) {
+    use core::arch::aarch64::*;
+    let head_off = layer_base + kv_h * head_dim;
+    let mut i = 0usize;
+    while i + 4 <= head_dim {
+        let mut lanes = [vdupq_n_f32(0.0); 16];
+        for (t, &w) in weights.iter().enumerate() {
+            let v = unsafe { vld1q_f32(values.as_ptr().add(head_off + t * kv_dim + i)) };
+            let wv = vdupq_n_f32(w);
+            let idx = t & 15;
+            lanes[idx] = vfmaq_f32(lanes[idx], v, wv);
+        }
+        let y0 = vaddq_f32(lanes[0], lanes[8]);
+        let y1 = vaddq_f32(lanes[1], lanes[9]);
+        let y2 = vaddq_f32(lanes[2], lanes[10]);
+        let y3 = vaddq_f32(lanes[3], lanes[11]);
+        let y4 = vaddq_f32(lanes[4], lanes[12]);
+        let y5 = vaddq_f32(lanes[5], lanes[13]);
+        let y6 = vaddq_f32(lanes[6], lanes[14]);
+        let y7 = vaddq_f32(lanes[7], lanes[15]);
+        let x0 = vaddq_f32(y0, y4);
+        let x1 = vaddq_f32(y1, y5);
+        let x2 = vaddq_f32(y2, y6);
+        let x3 = vaddq_f32(y3, y7);
+        let p0 = vaddq_f32(x0, x2);
+        let p1 = vaddq_f32(x1, x3);
+        let res = vaddq_f32(p0, p1);
+        unsafe { vst1q_f32(out_head.as_mut_ptr().add(i), res) };
+        i += 4;
+    }
+    while i < head_dim {
+        let mut lanes = [0.0f32; 16];
+        for (t, &w) in weights.iter().enumerate() {
+            let v = values[head_off + t * kv_dim + i];
+            lanes[t & 15] = crate::quant::fma_f32(v, w, lanes[t & 15]);
+        }
+        let mut y8 = [0.0f32; 8];
+        for l in 0..8 {
+            y8[l] = lanes[l] + lanes[l + 8];
+        }
+        let mut x4 = [0.0f32; 4];
+        for l in 0..4 {
+            x4[l] = y8[l] + y8[l + 4];
+        }
+        out_head[i] = (x4[0] + x4[2]) + (x4[1] + x4[3]);
+        i += 1;
+    }
+}
+
 /// Dot product matching ggml `ggml_vec_dot_f32` on the AVX-512 CPU backend.
 fn ggml_vec_dot_f32(x: &[f32], y: &[f32]) -> f32 {
     let n = x.len();
     debug_assert_eq!(n, y.len());
+    #[cfg(target_arch = "x86_64")]
+    if crate::quant::x86_avx2_fma_supported() {
+        // SAFETY: x86_avx2_fma_supported() verified CPUID AVX2 + FMA + OSXSAVE/XCR0.
+        return unsafe { ggml_vec_dot_f32_avx2(x, y) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is statically enabled by target_feature = "neon".
+        return unsafe { ggml_vec_dot_f32_neon(x, y) };
+    }
+    #[allow(unreachable_code)]
     let np = n & !63;
     let mut sum = 0.0f32;
     if np > 0 {
@@ -1215,6 +1369,115 @@ fn ggml_vec_dot_f32(x: &[f32], y: &[f32]) -> f32 {
     sum
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ggml_vec_dot_f32_avx2(x: &[f32], y: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let n = x.len();
+    let np = n & !63;
+    let mut sum = 0.0f32;
+    if np > 0 {
+        let mut lo = [_mm256_setzero_ps(); 4];
+        let mut hi = [_mm256_setzero_ps(); 4];
+        let xp = x.as_ptr();
+        let yp = y.as_ptr();
+        let mut i = 0usize;
+        while i < np {
+            for j in 0..4 {
+                let off = i + j * 16;
+                let vx0 = unsafe { _mm256_loadu_ps(xp.add(off)) };
+                let vy0 = unsafe { _mm256_loadu_ps(yp.add(off)) };
+                lo[j] = _mm256_fmadd_ps(vx0, vy0, lo[j]);
+                let vx1 = unsafe { _mm256_loadu_ps(xp.add(off + 8)) };
+                let vy1 = unsafe { _mm256_loadu_ps(yp.add(off + 8)) };
+                hi[j] = _mm256_fmadd_ps(vx1, vy1, hi[j]);
+            }
+            i += 64;
+        }
+        let z_lo = _mm256_add_ps(_mm256_add_ps(lo[0], lo[2]), _mm256_add_ps(lo[3], lo[1]));
+        let z_hi = _mm256_add_ps(_mm256_add_ps(hi[0], hi[2]), _mm256_add_ps(hi[3], hi[1]));
+        let y8 = _mm256_add_ps(z_lo, z_hi);
+        let x4 = _mm_add_ps(_mm256_castps256_ps128(y8), _mm256_extractf128_ps(y8, 1));
+        let mut tmp = [0.0f32; 4];
+        unsafe { _mm_storeu_ps(tmp.as_mut_ptr(), x4) };
+        sum = (tmp[0] + tmp[2]) + (tmp[1] + tmp[3]);
+    }
+    let mut i = np;
+    while i + 8 <= n {
+        let mut s = sum + (x[i] * y[i]);
+        s += x[i + 1] * y[i + 1];
+        s += x[i + 2] * y[i + 2];
+        s += x[i + 3] * y[i + 3];
+        s += x[i + 4] * y[i + 4];
+        s += x[i + 5] * y[i + 5];
+        s += x[i + 6] * y[i + 6];
+        s += x[i + 7] * y[i + 7];
+        sum = s;
+        i += 8;
+    }
+    while i < n {
+        sum = unsafe { crate::math::fma_ss_x86(x[i], y[i], sum) };
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn ggml_vec_dot_f32_neon(x: &[f32], y: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let n = x.len();
+    let np = n & !63;
+    let mut sum = 0.0f32;
+    if np > 0 {
+        let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+        let xp = x.as_ptr();
+        let yp = y.as_ptr();
+        let mut i = 0usize;
+        while i < np {
+            for j in 0..4 {
+                let base = i + j * 16;
+                for k in 0..4 {
+                    let vx = unsafe { vld1q_f32(xp.add(base + k * 4)) };
+                    let vy = unsafe { vld1q_f32(yp.add(base + k * 4)) };
+                    acc[j][k] = vfmaq_f32(acc[j][k], vx, vy);
+                }
+            }
+            i += 64;
+        }
+        let mut z = [vdupq_n_f32(0.0); 4];
+        for k in 0..4 {
+            let z0 = vaddq_f32(acc[0][k], acc[2][k]);
+            let z1 = vaddq_f32(acc[3][k], acc[1][k]);
+            z[k] = vaddq_f32(z0, z1);
+        }
+        let y0 = vaddq_f32(z[0], z[2]);
+        let y1 = vaddq_f32(z[1], z[3]);
+        let x4 = vaddq_f32(y0, y1);
+        let mut tmp = [0.0f32; 4];
+        unsafe { vst1q_f32(tmp.as_mut_ptr(), x4) };
+        sum = (tmp[0] + tmp[2]) + (tmp[1] + tmp[3]);
+    }
+    let mut i = np;
+    while i + 8 <= n {
+        let mut s = sum + (x[i] * y[i]);
+        s += x[i + 1] * y[i + 1];
+        s += x[i + 2] * y[i + 2];
+        s += x[i + 3] * y[i + 3];
+        s += x[i + 4] * y[i + 4];
+        s += x[i + 5] * y[i + 5];
+        s += x[i + 6] * y[i + 6];
+        s += x[i + 7] * y[i + 7];
+        sum = s;
+        i += 8;
+    }
+    while i < n {
+        sum = crate::quant::fma_f32(x[i], y[i], sum);
+        i += 1;
+    }
+    sum
+}
+
 /// Apply GGML norm-style (adjacent pair) Rotary Position Embeddings in place.
 pub fn apply_rope(
     vec: &mut [f32],
@@ -1245,6 +1508,14 @@ pub fn apply_rope(
 }
 
 /// Numerically stable in-place softmax.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+unsafe fn softmax_exp_x86_fma(x: &mut [f32], max_val: f32) {
+    for v in x.iter_mut() {
+        *v = unsafe { crate::math::ggml_expf_x86_fma(*v - max_val) };
+    }
+}
+
 pub fn softmax_in_place(x: &mut [f32]) {
     if x.is_empty() {
         return;
@@ -1255,6 +1526,16 @@ pub fn softmax_in_place(x: &mut [f32]) {
             max_val = v;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if crate::quant::x86_fma_supported() {
+        // SAFETY: x86_fma_supported() verified CPUID FMA support.
+        unsafe { softmax_exp_x86_fma(x, max_val) };
+    } else {
+        for v in x.iter_mut() {
+            *v = crate::math::ggml_expf(*v - max_val);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     for v in x.iter_mut() {
         *v = crate::math::ggml_expf(*v - max_val);
     }

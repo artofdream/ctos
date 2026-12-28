@@ -60,7 +60,7 @@ const HOST_TOKENS: [u32; 6] = [0, 9, 15, 10, 9, 15];
 const HOST_Q8_LOGIT_BITS: u32 = 0x3fdb_a5f8; // 1.716002 (engine-core@80c2c0e; was 0x3fda_54d7 at 7f0a71e)
 const HOST_Q8_BUDGET: usize = 15_904;
 #[cfg(test)]
-const HOST_Q4_LOGIT_BITS: u32 = 0x3fbc_1680; // 1.469437
+const HOST_Q4_LOGIT_BITS: u32 = 0x3fb9_d512; // 1.451815 (engine-core@0e91c56; was 0x3fbc_1680 at 80c2c0e)
 #[cfg(test)]
 const HOST_Q4_BUDGET: usize = 12_064;
 const MAX_STEP4A_INFER_BUDGET: usize = 32 * 1024;
@@ -69,7 +69,7 @@ const MAX_STEP4A_INFER_BUDGET: usize = 32 * 1024;
 /// (full Step 3 quantized models: 111,520 B Q4_0 and 164,256 B Q8_0).
 const HOST_4B_Q4_BYTES: usize = 111_520;
 const HOST_4B_Q4_TOKENS: [u32; 6] = [224, 224, 221, 221, 221, 221];
-const HOST_4B_Q4_LOGIT_BITS: u32 = 0x403a_2154; // 2.908284
+const HOST_4B_Q4_LOGIT_BITS: u32 = 0x4039_375f; // 2.894005 (engine-core@0e91c56; was 0x403a_2154 at 80c2c0e)
 const HOST_4B_Q4_BUDGET: usize = 143_264;
 #[cfg(test)]
 const HOST_4B_Q8_BYTES: usize = 164_256;
@@ -85,7 +85,7 @@ const MAX_STEP4B_INFER_BUDGET: usize = 512 * 1024;
 /// 277,024 B) at bounded ctx 32 on prompt "Once upon a time" ([1, 403, 407, 261, 378]).
 const HOST_STORIES_BYTES: usize = 277_024;
 const HOST_STORIES_TOKENS: [u32; 6] = [432, 383, 286, 261, 376, 298];
-const HOST_STORIES_LOGIT_BITS: u32 = 0x418b_ea36; // 17.48936 (host engine-core scalar & SIMD)
+const HOST_STORIES_LOGIT_BITS: u32 = 0x418c_8ff6; // 17.570293 (host engine-core scalar & SIMD, engine-core@0e91c56; was 0x418b_ea36 at 80c2c0e)
 const HOST_STORIES_BUDGET: usize = 309_312;
 const HOST_STORIES_TEXT: &[u8] = b", there was a little g";
 
