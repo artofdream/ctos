@@ -305,6 +305,14 @@ def prepare_fat16(root: str) -> str:
         )
         + (
             [
+                "--stories",
+                os.environ.get("CTOS_STORIES") or os.path.join(root, "tests", "fixtures", "adr126", "stories260K-q4_0-2d.gguf"),
+            ]
+            if os.path.isfile(os.environ.get("CTOS_STORIES") or os.path.join(root, "tests", "fixtures", "adr126", "stories260K-q4_0-2d.gguf"))
+            else []
+        )
+        + (
+            [
                 "--lmapp",
                 os.environ.get("CTOS_LMAPP_ELF") or os.path.join(root, "target", "lm-libctos.elf"),
             ]

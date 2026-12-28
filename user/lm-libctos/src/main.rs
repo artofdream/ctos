@@ -1,4 +1,4 @@
-//! Step 4b follow-up (ADR-124): freestanding AArch64 EL0 tiny LM app (FAT /lmapp).
+//! Step 4b follow-up (ADR-124, ADR-125, ADR-126): freestanding AArch64 EL0 tiny LM app (FAT /lmapp).
 //!
 //! Runs vendored engine-core (simd-neon) in EL0 user space against a
 //! kernel-mapped read-only GGUF model at LM_MODEL_VA (0x800f_0000, up to
@@ -16,6 +16,9 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
@@ -31,16 +34,25 @@ global_asm!(include_str!("../../../libctos/src/crt0.S"));
 const LM_MODEL_VA: usize = 0x800f_0000;
 /// Bounded read-only model cap matching kernel vfs::FAT_RO_MODEL_MAX (512 KiB).
 const LM_MODEL_MAX: usize = 512 * 1024;
-/// Prompt: [<bos>, "ctos", " rust", " infer"].
+/// Synthetic fixture prompt: [<bos>, "ctos", " rust", " infer"].
 const PROMPT: [u32; 4] = [1, 3, 4, 5];
+/// Trained-model text prompt (ADR-126), encoded via the model's GGUF tokenizer
+/// when the model's declared context exceeds FIXTURE_CTX_LIMIT.
+const TEXT_PROMPT: &str = "Once upon a time";
+/// Existing synthetic fixtures use context_length == 64; models with a larger
+/// declared context (e.g. stories260K at 2048) are capped to BOUNDED_CTX so
+/// existing fixture budgets stay unchanged.
+const FIXTURE_CTX_LIMIT: usize = 64;
+const BOUNDED_CTX: usize = 32;
 const GEN_STEPS: usize = 6;
 /// Max model memory budget accepted by this EL0 app (matches kernel Step 4b cap).
 const MAX_LM_BUDGET: usize = 512 * 1024;
 /// Length of the ADR-125 decoded-text line prefix `lm: text=`.
 const TEXT_PREFIX_LEN: usize = 9;
 
-// Minimal single-threaded coalescing free-list allocator in EL0 .bss (512 KiB).
-const HEAP_SIZE: usize = 512 * 1024;
+// Minimal single-threaded coalescing free-list allocator in EL0 .bss (576 KiB,
+// ADR-126: fits inside the 624 KiB lm-rw region below the 16 KiB EL0 stack).
+const HEAP_SIZE: usize = 576 * 1024;
 
 #[repr(align(16))]
 struct HeapStorage {
@@ -236,66 +248,125 @@ fn fail(msg: &[u8], code: u64) -> u64 {
     code
 }
 
+/// ADR-126: encode TEXT_PROMPT with a short-lived Tokenizer built from the
+/// mapped GGUF so the temporary tokenizer is dropped before new_session() and
+/// main()'s stack frame stays small.
+#[inline(never)]
+fn load_model(gguf: &GgufFile<'_>) -> Option<Box<LlamaModel>> {
+    LlamaModel::from_gguf(gguf).ok().map(Box::new)
+}
+
+#[inline(never)]
+fn encode_text_prompt(gguf: &GgufFile<'_>) -> Option<Vec<u32>> {
+    let tokenizer = Tokenizer::from_gguf(gguf).ok()?;
+    let ids = tokenizer.encode(TEXT_PROMPT, true).ok()?;
+    if ids.is_empty() || ids.len() + GEN_STEPS > BOUNDED_CTX {
+        return None;
+    }
+    Some(ids)
+}
+
+#[inline(never)]
+fn decode_generated(gguf: &GgufFile<'_>, tokens: &[u32]) -> Result<String, u64> {
+    let Ok(tokenizer) = Tokenizer::from_gguf(gguf) else {
+        return Err(12);
+    };
+    let Ok(text) = tokenizer.decode(tokens, true) else {
+        return Err(13);
+    };
+    Ok(text)
+}
+
 #[no_mangle]
 pub extern "C" fn main(model_len: u64) -> u64 {
-    let _ = uart_write(b"libctos: lm-hi\n");
+    let _ = uart_write(b"libctos: lm-hi
+");
     yield_now();
 
     let len = model_len as usize;
     if len == 0 || len > LM_MODEL_MAX {
-        return fail(b"lm: fail reason=bad_len\n", 1);
+        return fail(b"lm: fail reason=bad_len
+", 1);
     }
     if !KernelBackend::simd_available() {
-        return fail(b"lm: fail reason=no_simd\n", 2);
+        return fail(b"lm: fail reason=no_simd
+", 2);
     }
 
     let model_bytes = unsafe { core::slice::from_raw_parts(LM_MODEL_VA as *const u8, len) };
     let Ok(gguf) = GgufFile::from_bytes(model_bytes) else {
-        return fail(b"lm: fail reason=gguf\n", 3);
+        return fail(b"lm: fail reason=gguf
+", 3);
     };
-    let Ok(model) = LlamaModel::from_gguf(&gguf) else {
-        return fail(b"lm: fail reason=model\n", 4);
+    let Some(model) = load_model(&gguf) else {
+        return fail(b"lm: fail reason=model
+", 4);
     };
-    let Ok(budget) = model.memory_budget(None) else {
-        return fail(b"lm: fail reason=budget\n", 5);
+    let bounded = model.config.context_length > FIXTURE_CTX_LIMIT;
+    let max_seq_len = if bounded { Some(BOUNDED_CTX) } else { None };
+    let Ok(budget) = model.memory_budget(max_seq_len) else {
+        return fail(b"lm: fail reason=budget
+", 5);
     };
     if budget.total_bytes > MAX_LM_BUDGET {
-        return fail(b"lm: fail reason=over_budget\n", 6);
+        return fail(b"lm: fail reason=over_budget
+", 6);
     }
-    let Ok(mut session) = model.new_session(None) else {
-        return fail(b"lm: fail reason=session\n", 7);
+    let encoded_prompt = if bounded {
+        let Some(ids) = encode_text_prompt(&gguf) else {
+            return fail(b"lm: fail reason=prompt
+", 15);
+        };
+        Some(ids)
+    } else {
+        None
+    };
+    let prompt: &[u32] = match encoded_prompt.as_deref() {
+        Some(ids) => ids,
+        None => &PROMPT,
+    };
+    let Ok(mut session) = model.new_session(max_seq_len) else {
+        return fail(b"lm: fail reason=session
+", 7);
     };
     let runner = SingleThreadRunner::new(KernelBackend::Simd);
-    let Ok(out) = model.generate_greedy_with(&mut session, &PROMPT, GEN_STEPS, false, true, &runner)
+    let Ok(out) = model.generate_greedy_with(&mut session, prompt, GEN_STEPS, false, true, &runner)
     else {
-        return fail(b"lm: fail reason=generate\n", 8);
+        return fail(b"lm: fail reason=generate
+", 8);
     };
     if out.generated_tokens.len() != GEN_STEPS || out.step_logits.is_empty() {
-        return fail(b"lm: fail reason=steps\n", 9);
+        return fail(b"lm: fail reason=steps
+", 9);
     }
     let Ok(top_tok) = argmax_logit(&out.step_logits[0]) else {
-        return fail(b"lm: fail reason=argmax\n", 10);
+        return fail(b"lm: fail reason=argmax
+", 10);
     };
     if top_tok != out.generated_tokens[0] {
-        return fail(b"lm: fail reason=top_tok\n", 11);
+        return fail(b"lm: fail reason=top_tok
+", 11);
     }
     let first_logit_bits = out.step_logits[0][top_tok as usize].to_bits();
 
     // ADR-125: decode the generated tokens to text in EL0 with the model's own
     // GGUF vocabulary (tokenizer.ggml.tokens), skipping <bos>/<eos>.
-    let Ok(tokenizer) = Tokenizer::from_gguf(&gguf) else {
-        return fail(b"lm: fail reason=tokenizer\n", 12);
-    };
-    let Ok(text) = tokenizer.decode(&out.generated_tokens, true) else {
-        return fail(b"lm: fail reason=decode\n", 13);
+    let text = match decode_generated(&gguf, &out.generated_tokens) {
+        Ok(t) => t,
+        Err(12) => return fail(b"lm: fail reason=tokenizer
+", 12),
+        Err(_) => return fail(b"lm: fail reason=decode
+", 13),
     };
     let mut tline = LineBuf::new();
     tline.push_bytes(b"lm: text=");
     if TEXT_PREFIX_LEN + text.len() + 1 > tline.buf.len() {
-        return fail(b"lm: fail reason=text_len\n", 14);
+        return fail(b"lm: fail reason=text_len
+", 14);
     }
     tline.push_bytes(text.as_bytes());
-    tline.push_bytes(b"\n");
+    tline.push_bytes(b"
+");
     let _ = uart_write(tline.as_slice());
 
     let mut line = LineBuf::new();
@@ -310,13 +381,15 @@ pub extern "C" fn main(model_len: u64) -> u64 {
     line.push_hex32(first_logit_bits);
     line.push_bytes(b" b=");
     line.push_u32(budget.total_bytes as u32);
-    line.push_bytes(b"\n");
+    line.push_bytes(b"
+");
     let _ = uart_write(line.as_slice());
     0
 }
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
-    let _ = uart_write(b"lm: fail reason=panic\n");
+    let _ = uart_write(b"lm: fail reason=panic
+");
     exit(99)
 }

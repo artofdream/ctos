@@ -174,6 +174,7 @@
 - [ADR-123: Step 4b hardware FP/NEON context switch and bounded model caps (Accepted 2026-12-27; no claim change)](03-adr/ADR-123-step4b-neon-and-model-caps.md)
 - [ADR-124 — EL0 tiny LM execution (Accepted 2026-12-27; no claim change)](03-adr/ADR-124-el0-tiny-lm.md)
 - [ADR-125 — EL0 tiny LM decoded-text output (Accepted 2026-12-27; no claim change)](03-adr/ADR-125-el0-lm-decoded-text.md)
+- [ADR-126 — EL0 tiny LM trained model stories260K (Proposed 2026-12-28; no claim change)](03-adr/ADR-126-el0-lm-stories260k.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap

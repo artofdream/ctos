@@ -73,6 +73,7 @@ LMAPP_NAME = b"LMAPP   " + b"   "
 INFERIN_NAME = b"INFERIN " + b"   "
 MODELQ4_NAME = b"MODELQ4 " + b"   "
 MODELQ8_NAME = b"MODELQ8 " + b"   "
+STORIES_NAME = b"STORIES " + b"   "
 INFEROUT_NAME = b"INFEROUT" + b"   "
 INFERTMP_NAME = b"INFERTMP" + b"   "
 TELOUT_NAME = b"TELOUT  " + b"   "
@@ -260,7 +261,7 @@ def _put_data(img: bytearray, start_cluster: int, data: bytes) -> None:
     img[data_off : data_off + len(data)] = data
 
 
-def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None, telapp: bytes | None = None, inferapp: bytes | None = None, inferin: bytes | None = None, modelq4: bytes | None = None, modelq8: bytes | None = None, lmapp: bytes | None = None) -> bytearray:
+def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = None, app4: bytes | None = None, app5: bytes | None = None, app6: bytes | None = None, app7: bytes | None = None, app8: bytes | None = None, app9: bytes | None = None, workin: bytes | None = None, stale_work: bool = False, wvse_at: bytes | None = None, telapp: bytes | None = None, inferapp: bytes | None = None, inferin: bytes | None = None, modelq4: bytes | None = None, modelq8: bytes | None = None, lmapp: bytes | None = None, stories: bytes | None = None) -> bytearray:
     clusters = cluster_count()
     if clusters < 4085 or clusters >= 65525:
         raise SystemExit(f"mkfat16: cluster count {clusters} is not FAT16")
@@ -544,7 +545,7 @@ def build(app: bytes | None, app2: bytes | None = None, app3: bytes | None = Non
         next_cluster = last + 1
         dir_index += 1
 
-    for mlabel, mname, mdata in (("modelq4", MODELQ4_NAME, modelq4), ("modelq8", MODELQ8_NAME, modelq8)):
+    for mlabel, mname, mdata in (("modelq4", MODELQ4_NAME, modelq4), ("modelq8", MODELQ8_NAME, modelq8), ("stories", STORIES_NAME, stories)):
         if mdata is not None:
             if not mdata or len(mdata) > RO_MODEL_MAX:
                 raise SystemExit(f"mkfat16: {mlabel} {len(mdata)} bytes not in 1..={RO_MODEL_MAX}")
@@ -1241,6 +1242,11 @@ def main() -> int:
         help="Step 4b quantized Q8_0 GGUF model as FAT /modelq8 (up to 512 KiB, opt-in)",
     )
     p.add_argument(
+        "--stories",
+        metavar="FILE",
+        help="ADR-126 trained stories260K Q4_0 GGUF model as FAT /stories (up to 512 KiB, opt-in)",
+    )
+    p.add_argument(
         "--check-inferout",
         metavar="GOLDEN",
         help="after a guest run: FAT /inferout equals GOLDEN byte for byte, /infertmp gone",
@@ -1433,13 +1439,19 @@ def main() -> int:
             raise SystemExit(f"mkfat16: modelq8 not found: {args.modelq8}")
         with open(args.modelq8, "rb") as f:
             modelq8_bytes = f.read()
+    stories_bytes = None
+    if args.stories:
+        if not os.path.isfile(args.stories):
+            raise SystemExit(f"mkfat16: stories model not found: {args.stories}")
+        with open(args.stories, "rb") as f:
+            stories_bytes = f.read()
     lmapp_bytes = None
     if args.lmapp:
         if not os.path.isfile(args.lmapp):
             raise SystemExit(f"mkfat16: lmapp ELF not found: {args.lmapp}")
         with open(args.lmapp, "rb") as f:
             lmapp_bytes = f.read()
-    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None, telapp_bytes, inferapp_bytes, inferin_bytes, modelq4_bytes, modelq8_bytes, lmapp_bytes)
+    img = build(app_bytes, app2_bytes, app3_bytes, app4_bytes, app5_bytes, app6_bytes, app7_bytes, app8_bytes, app9_bytes, workin_bytes, args.stale_work, (args.wvse_at.encode() + b"\n") if args.wvse_at is not None else None, telapp_bytes, inferapp_bytes, inferin_bytes, modelq4_bytes, modelq8_bytes, lmapp_bytes, stories_bytes)
     with open(args.image, "wb") as f:
         f.write(img)
     extra = ""
@@ -1473,6 +1485,8 @@ def main() -> int:
         extra += f" file=/modelq4 bytes={len(modelq4_bytes)}"
     if modelq8_bytes is not None:
         extra += f" file=/modelq8 bytes={len(modelq8_bytes)}"
+    if stories_bytes is not None:
+        extra += f" file=/stories bytes={len(stories_bytes)}"
     print(
         f"mkfat16: wrote {args.image} bytes={len(img)} "
         f"file=/probe payload={PROBE_BYTES.decode()}{extra} "
