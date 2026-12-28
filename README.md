@@ -4,7 +4,7 @@ A minimal bare-metal **AArch64** OS kernel in Rust. Learning and research projec
 
 This repo is hosted on **GitHub only** (`artofdream/ctos`). Issues, PRs, and reviews use `gh`. There is no GitLab tracker.
 
-Learning-kernel docs are built with **mdBook** and published with **GitHub Pages**. Production URL: [`https://ctos.artof.link`](https://ctos.artof.link) — **Verified** after #30 (main deploy [34653046584](https://github.com/artofdream/ctos/actions/runs/34653046584) + HTTPS 200 + Driving principles). Route 53 CNAME remains in place (zone `<route53-zone-id>`, account `<aws-account-id>`). `https://artofdream.github.io/ctos` (no trailing slash) 301s to the custom domain. Overview: [what can run today](docs/overview/what-can-run.md), [prerequisites](docs/overview/prerequisites.md), [limits](docs/overview/limits.md). DNS/Pages: [docs/website.md](docs/website.md).
+Learning-kernel docs are built with **mdBook** and published with **GitHub Pages**. Production URL: [`https://ctos.artof.link`](https://ctos.artof.link) — **Verified** after #30 (main deploy [34653046584](https://github.com/artofdream/ctos/actions/runs/34653046584) + HTTPS 200 + Driving principles). Route 53 CNAME remains in place (zone `<route53-zone-id>`, account `<aws-account-id>`). `https://artofdream.github.io/ctos` (no trailing slash) 301s to the custom domain. Overview: [one-page overview](docs/one-pager.md), [what can run today](docs/overview/what-can-run.md), [prerequisites](docs/overview/prerequisites.md), [limits](docs/overview/limits.md). DNS/Pages: [docs/website.md](docs/website.md).
 
 ## Build and run
 
@@ -70,6 +70,7 @@ Start here before adding kernel features:
 | Doc | What it is |
 | --- | --- |
 | [KPIs / how we measure](docs/overview/measure.md) | Performance, stability, honest app-support scope |
+| [One-page overview](docs/one-pager.md) | Mission, why, problem, how, functionalities and gaps, specifications |
 | [What can run today](docs/overview/what-can-run.md) | Rebuild recipes: UART workers, RX echo, EL0/`libctos` hello; optional memfs + FAT16 |
 | [Building or porting](docs/overview/porting.md) | In-tree `no_std` today; no easy POSIX port |
 | [Filesystem](docs/overview/filesystem.md) | memfs + FAT16 on virtio-blk (read + write depth); not POSIX / not “supports FAT” |
