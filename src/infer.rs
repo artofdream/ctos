@@ -56,7 +56,7 @@ const GEN_STEPS: usize = 6;
 
 /// Step 4a host reference outputs from `vendor/engine-core/tests/step4a_fixtures.rs`.
 const HOST_TOKENS: [u32; 6] = [0, 9, 15, 10, 9, 15];
-const HOST_Q8_LOGIT_BITS: u32 = 0x3fda_54d7; // 1.705714
+const HOST_Q8_LOGIT_BITS: u32 = 0x3fdb_a5f8; // 1.716002 (engine-core@80c2c0e; was 0x3fda_54d7 at 7f0a71e)
 const HOST_Q8_BUDGET: usize = 15_904;
 #[cfg(test)]
 const HOST_Q4_LOGIT_BITS: u32 = 0x3fbc_1680; // 1.469437
@@ -75,7 +75,7 @@ const HOST_4B_Q8_BYTES: usize = 164_256;
 #[cfg(test)]
 const HOST_4B_Q8_TOKENS: [u32; 6] = [224, 224, 244, 237, 204, 231];
 #[cfg(test)]
-const HOST_4B_Q8_LOGIT_BITS: u32 = 0x4051_3364; // 3.268762
+const HOST_4B_Q8_LOGIT_BITS: u32 = 0x4050_db45; // 3.263383 (engine-core@80c2c0e; was 0x4051_3364 at 7f0a71e)
 #[cfg(test)]
 const HOST_4B_Q8_BUDGET: usize = 196_000;
 const MAX_STEP4B_INFER_BUDGET: usize = 512 * 1024;

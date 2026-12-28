@@ -1,7 +1,7 @@
 # Vendored `engine-core`
 
 - **Upstream repository:** `artofdream/rust-inference-engine`
-- **Pinned commit:** `7f0a71e` (PR #3 merged 2026-12-25)
+- **Pinned commit:** `80c2c0e` (PR #20 merged 2026-12-28)
 - **Source path:** `crates/engine-core/src/`
 - **License:** MIT
 - **Dependencies:** zero external crates (`#![no_std]` + `alloc`)
