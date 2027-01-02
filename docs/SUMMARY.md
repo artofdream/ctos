@@ -176,7 +176,7 @@
 - [ADR-124 — EL0 tiny LM execution (Accepted 2026-12-27; no claim change)](03-adr/ADR-124-el0-tiny-lm.md)
 - [ADR-125 — EL0 tiny LM decoded-text output (Accepted 2026-12-27; no claim change)](03-adr/ADR-125-el0-lm-decoded-text.md)
 - [ADR-126 — EL0 tiny LM trained model stories260K (Accepted 2026-12-28; no claim change)](03-adr/ADR-126-el0-lm-stories260k.md)
-- [ADR-127 — EL0 /lmapp build with ARM DotProd (Proposed 2027-01-02; no claim change)](03-adr/ADR-127-el0-lm-dotprod.md)
+- [ADR-127 — EL0 /lmapp build with ARM DotProd (Accepted 2027-01-02; no claim change)](03-adr/ADR-127-el0-lm-dotprod.md)
 - [CI: QEMU NMI pin (unconditional, ADR-090)](dev/qemu-nmi-pin-ci.md)
 
 # Roadmap
