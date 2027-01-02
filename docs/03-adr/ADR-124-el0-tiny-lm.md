@@ -45,7 +45,7 @@ Keep every existing default 3-page app limit (`AppLimits::default_limits()`: `3`
 
 ## Later Layout Change (ADR-127, 2027-01-02 CET)
 
-The layout recorded above is the original ADR-124 layout. [ADR-127](ADR-127-el0-lm-dotprod.md) (Accepted 2027-01-02; no claim change) builds EL0 `/lmapp` with `+dotprod` and sets the current layout to:
+The layout recorded above is the original ADR-124 layout. [ADR-127](ADR-127-el0-lm-dotprod.md) (Proposed) builds EL0 `/lmapp` with `+dotprod` and sets the current layout to:
 
 - `lm-ro` `[0x8001_0000, 0x8002_0000)` (64 KiB)
 - `lm-text` `[0x8002_0000, 0x8005_8000)` (224 KiB)
