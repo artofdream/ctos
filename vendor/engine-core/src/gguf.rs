@@ -10,6 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::error::EngineError;
 use crate::math::f16_to_f32;
@@ -40,10 +41,14 @@ pub enum GgmlType {
     Q4_0,
     /// 5-bit block quantization, 32 elements per block: f16 scale + 4-byte high bits + 16 nibble bytes (type 6).
     Q5_0,
+    /// 5-bit block quantization with min, 32 elements per block: f16 scale + f16 min + 4-byte high bits + 16 nibble bytes (type 7).
+    Q5_1,
     /// 8-bit block quantization, 32 elements per block: f16 scale + 32 x i8 (type 8).
     Q8_0,
     /// 4-bit K-quant super-block, 256 elements per 144-byte block (type 12).
     Q4_K,
+    /// 5-bit K-quant super-block, 256 elements per 176-byte block (type 13).
+    Q5_K,
     /// 6-bit K-quant super-block, 256 elements per 210-byte block (type 14).
     Q6_K,
 }
@@ -56,8 +61,10 @@ impl GgmlType {
             1 => Ok(Self::F16),
             2 => Ok(Self::Q4_0),
             6 => Ok(Self::Q5_0),
+            7 => Ok(Self::Q5_1),
             8 => Ok(Self::Q8_0),
             12 => Ok(Self::Q4_K),
+            13 => Ok(Self::Q5_K),
             14 => Ok(Self::Q6_K),
             other => Err(EngineError::UnsupportedDataType(other as i32)),
         }
@@ -67,8 +74,8 @@ impl GgmlType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 => 1,
-            Self::Q4_0 | Self::Q5_0 | Self::Q8_0 => 32,
-            Self::Q4_K | Self::Q6_K => 256,
+            Self::Q4_0 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => 32,
+            Self::Q4_K | Self::Q5_K | Self::Q6_K => 256,
         }
     }
 
@@ -77,10 +84,12 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 => 2,
-            Self::Q4_0 => 18,  // 2-byte f16 scale + 16 packed nibble bytes (32 x 4-bit)
-            Self::Q5_0 => 22,  // 2-byte f16 scale + 4-byte high bits + 16 nibble bytes (32 x 5-bit)
-            Self::Q8_0 => 34,  // 2-byte f16 scale + 32 i8 quants
+            Self::Q4_0 => 18, // 2-byte f16 scale + 16 packed nibble bytes (32 x 4-bit)
+            Self::Q5_0 => 22, // 2-byte f16 scale + 4-byte high bits + 16 nibble bytes (32 x 5-bit)
+            Self::Q5_1 => 24, // 2-byte f16 scale + 2-byte f16 min + 4-byte high bits + 16 nibble bytes (32 x 5-bit)
+            Self::Q8_0 => 34, // 2-byte f16 scale + 32 i8 quants
             Self::Q4_K => 144, // 2 f16 d + 2 f16 dmin + 12 packed 6-bit scales/mins + 128 qs
+            Self::Q5_K => 176, // 2 f16 d + 2 f16 dmin + 12 packed 6-bit scales/mins + 32 qh + 128 qs
             Self::Q6_K => 210, // 128 ql + 64 qh + 16 i8 scales + 2 f16 d
         }
     }
@@ -202,7 +211,32 @@ pub struct GgufTensorInfo {
     pub num_elements: usize,
 }
 
-/// Parsed GGUF v3 file borrowing its tensor payload from the caller's byte slice.
+/// Random-access backing store for GGUF tensors that are read on demand.
+///
+/// The host implements this trait for file I/O; the core remains no_std
+/// and independent of the operating system.
+pub trait GgufTensorSource: Send + Sync {
+    /// Total length of the GGUF file in bytes.
+    fn byte_len(&self) -> usize;
+
+    /// Fill dst exactly with bytes starting at the absolute file offset.
+    fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), EngineError>;
+}
+
+#[derive(Clone, Copy)]
+struct ExternalSource<'a>(&'a dyn GgufTensorSource);
+
+impl fmt::Debug for ExternalSource<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GgufTensorSource")
+    }
+}
+
+/// Fixed-size scratch buffer used when converting streamed tensor data.
+pub(crate) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Parsed GGUF v3 file borrowing its tensor payload from the caller's byte slice,
+/// or reading tensor payloads from a GgufTensorSource.
 #[derive(Debug, Clone)]
 pub struct GgufFile<'a> {
     pub version: u32,
@@ -210,15 +244,49 @@ pub struct GgufFile<'a> {
     pub data_offset: usize,
     pub metadata: BTreeMap<String, GgufValue>,
     pub tensors: Vec<GgufTensorInfo>,
-    tensor_index: BTreeMap<String, usize>,
+    pub(crate) tensor_index: BTreeMap<String, usize>,
     data: &'a [u8],
+    external: Option<ExternalSource<'a>>,
 }
 
 impl<'a> GgufFile<'a> {
     /// Parse a GGUF v3 file from an in-memory byte slice.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, EngineError> {
         let mut r = Reader::new(bytes);
+        Self::parse(&mut r, None)
+    }
 
+    /// Parse the header and tensor directory from a prefix of source.
+    ///
+    /// Returns Ok(None) when the prefix is too short and more of the file must
+    /// be read. Tensor ranges are validated against the complete file length.
+    pub fn from_prefix(
+        prefix: &'a [u8],
+        source: &'a dyn GgufTensorSource,
+    ) -> Result<Option<Self>, EngineError> {
+        let total_len = source.byte_len();
+        if prefix.len() > total_len {
+            return Err(EngineError::InvalidModel(String::from(
+                "GGUF prefix is longer than the file",
+            )));
+        }
+        let mut r = Reader {
+            bytes: prefix,
+            pos: 0,
+            total_len,
+            need_more: false,
+        };
+        match Self::parse(&mut r, Some(ExternalSource(source))) {
+            Ok(file) => Ok(Some(file)),
+            Err(_) if r.need_more => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn parse(
+        r: &mut Reader<'a>,
+        external: Option<ExternalSource<'a>>,
+    ) -> Result<Self, EngineError> {
         let magic = r.read_bytes(4)?;
         if magic != GGUF_MAGIC {
             return Err(EngineError::InvalidModel(format!(
@@ -354,14 +422,20 @@ impl<'a> GgufFile<'a> {
             .checked_add(pad)
             .ok_or(EngineError::Overflow("gguf data_offset"))?;
 
-        if data_offset > bytes.len() {
+        let file_len = r.total_len;
+        if data_offset > file_len {
             return Err(EngineError::InvalidModel(format!(
                 "GGUF alignment padding runs past EOF: data_offset={data_offset}, file_len={}",
-                bytes.len()
+                file_len
             )));
         }
 
-        let data = &bytes[data_offset..];
+        let data = if external.is_some() {
+            &[]
+        } else {
+            &r.bytes[data_offset..]
+        };
+        let data_len = file_len - data_offset;
 
         // Validate every tensor's byte range against the data section.
         for t in &tensors {
@@ -369,13 +443,10 @@ impl<'a> GgufFile<'a> {
                 .offset
                 .checked_add(t.byte_size)
                 .ok_or(EngineError::Overflow("gguf tensor end offset"))?;
-            if end > data.len() {
+            if end > data_len {
                 return Err(EngineError::InvalidModel(format!(
                     "tensor '{}' range [{}..{}] exceeds data section length {}",
-                    t.name,
-                    t.offset,
-                    end,
-                    data.len()
+                    t.name, t.offset, end, data_len
                 )));
             }
         }
@@ -388,7 +459,59 @@ impl<'a> GgufFile<'a> {
             tensors,
             tensor_index,
             data,
+            external,
         })
+    }
+
+    /// Whether tensor payloads are read on demand rather than borrowed.
+    pub(crate) fn is_streamed(&self) -> bool {
+        self.external.is_some()
+    }
+
+    /// Read a relative byte range of a streamed tensor into dst.
+    pub(crate) fn read_streamed_tensor(
+        &self,
+        info: &GgufTensorInfo,
+        relative: usize,
+        dst: &mut [u8],
+    ) -> Result<(), EngineError> {
+        let ExternalSource(source) = self.external.ok_or_else(|| {
+            EngineError::InvalidModel(String::from("GGUF tensor source is not streamed"))
+        })?;
+        let tensor_end = relative
+            .checked_add(dst.len())
+            .ok_or(EngineError::Overflow("gguf tensor slice"))?;
+        if tensor_end > info.byte_size {
+            return Err(EngineError::InvalidModel(format!(
+                "read exceeds GGUF tensor '{}'",
+                info.name
+            )));
+        }
+        let start = self
+            .data_offset
+            .checked_add(info.offset)
+            .and_then(|v| v.checked_add(relative))
+            .ok_or(EngineError::Overflow("gguf tensor slice"))?;
+        let end = start
+            .checked_add(dst.len())
+            .ok_or(EngineError::Overflow("gguf tensor slice"))?;
+        if end > source.byte_len() {
+            return Err(EngineError::InvalidModel(format!(
+                "read exceeds GGUF file for tensor '{}'",
+                info.name
+            )));
+        }
+        source.read_at(start, dst)
+    }
+
+    /// Read a complete streamed quantized tensor directly into its final buffer.
+    pub(crate) fn read_streamed_bytes(
+        &self,
+        info: &GgufTensorInfo,
+    ) -> Result<Vec<u8>, EngineError> {
+        let mut out = vec![0u8; info.byte_size];
+        self.read_streamed_tensor(info, 0, &mut out)?;
+        Ok(out)
     }
 
     pub fn get_metadata(&self, key: &str) -> Option<&GgufValue> {
@@ -475,6 +598,11 @@ impl<'a> GgufFile<'a> {
         let info = self.tensor_info(name).ok_or_else(|| {
             EngineError::InvalidModel(format!("missing required GGUF tensor: '{name}'"))
         })?;
+        if self.external.is_some() {
+            return Err(EngineError::InvalidModel(format!(
+                "GGUF tensor '{name}' is streamed and cannot be borrowed as a byte slice"
+            )));
+        }
         let end = info
             .offset
             .checked_add(info.byte_size)
@@ -487,6 +615,23 @@ impl<'a> GgufFile<'a> {
         let info = self.tensor_info(name).ok_or_else(|| {
             EngineError::InvalidModel(format!("missing required GGUF tensor: '{name}'"))
         })?;
+        if self.is_streamed() {
+            let block = info.dtype.type_size();
+            let block_elems = info.dtype.block_size();
+            let chunk = (STREAM_CHUNK_BYTES / block) * block;
+            let mut scratch = vec![0u8; chunk.min(info.byte_size)];
+            let mut out = Vec::with_capacity(info.num_elements);
+            let mut offset = 0;
+            while offset < info.byte_size {
+                let n = scratch.len().min(info.byte_size - offset);
+                self.read_streamed_tensor(info, offset, &mut scratch[..n])?;
+                let decoded =
+                    decode_tensor_f32(&scratch[..n], info.dtype, (n / block) * block_elems)?;
+                out.extend_from_slice(&decoded);
+                offset += n;
+            }
+            return Ok((info.dims.clone(), out));
+        }
         let raw = self.tensor_bytes(name)?;
         let out = decode_tensor_f32(raw, info.dtype, info.num_elements)?;
         Ok((info.dims.clone(), out))
@@ -589,6 +734,27 @@ pub fn decode_tensor_f32(
             }
             Ok(out)
         }
+        GgmlType::Q5_1 => {
+            let mut out = vec![0.0f32; num_elements];
+            let blocks = num_elements / 32;
+            for b in 0..blocks {
+                let block = &raw[b * 24..(b + 1) * 24];
+                let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let min = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+                let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+                let dst = &mut out[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = block[8 + j];
+                    let xh0 = ((qh >> j) & 1) << 4;
+                    let xh1 = ((qh >> (j + 16)) & 1) << 4;
+                    let x0 = (u32::from(byte & 0x0F) | xh0) as f32;
+                    let x1 = (u32::from(byte >> 4) | xh1) as f32;
+                    dst[j] = x0 * scale + min;
+                    dst[j + 16] = x1 * scale + min;
+                }
+            }
+            Ok(out)
+        }
         GgmlType::Q8_0 => {
             let mut out = vec![0.0f32; num_elements];
             let blocks = num_elements / 32;
@@ -608,6 +774,15 @@ pub fn decode_tensor_f32(
             for b in 0..blocks {
                 let block = &raw[b * 144..(b + 1) * 144];
                 decode_q4_k_block(block, &mut out[b * 256..(b + 1) * 256]);
+            }
+            Ok(out)
+        }
+        GgmlType::Q5_K => {
+            let mut out = vec![0.0f32; num_elements];
+            let blocks = num_elements / 256;
+            for b in 0..blocks {
+                let block = &raw[b * 176..(b + 1) * 176];
+                decode_q5_k_block(block, &mut out[b * 256..(b + 1) * 256]);
             }
             Ok(out)
         }
@@ -665,6 +840,40 @@ pub(crate) fn decode_q4_k_block(block: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Dequantize a single 176-byte GGML `block_q5_K` into 256 `f32` elements.
+pub(crate) fn decode_q5_k_block(block: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(block.len(), 176);
+    debug_assert_eq!(dst.len(), 256);
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    let scales = &block[4..16];
+    let qh = &block[16..48];
+    let qs = &block[48..176];
+
+    for chunk in 0..4 {
+        let is = chunk * 2;
+        let (sc1, m1) = get_scale_min_k4(is, scales);
+        let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+        let d1 = d * (sc1 as f32);
+        let min1 = dmin * (m1 as f32);
+        let d2 = d * (sc2 as f32);
+        let min2 = dmin * (m2 as f32);
+
+        let u1 = 1u8 << (2 * chunk);
+        let u2 = 2u8 << (2 * chunk);
+        let q_slice = &qs[chunk * 32..(chunk + 1) * 32];
+        let out_base = chunk * 64;
+        for l in 0..32 {
+            let byte = q_slice[l];
+            let h = qh[l];
+            let q_lo = (byte & 0x0F) + if (h & u1) != 0 { 16 } else { 0 };
+            let q_hi = (byte >> 4) + if (h & u2) != 0 { 16 } else { 0 };
+            dst[out_base + l] = d1 * (q_lo as f32) - min1;
+            dst[out_base + 32 + l] = d2 * (q_hi as f32) - min2;
+        }
+    }
+}
+
 /// Dequantize a single 210-byte GGML `block_q6_K` into 256 `f32` elements.
 pub(crate) fn decode_q6_k_block(block: &[u8], dst: &mut [f32]) {
     debug_assert_eq!(block.len(), 210);
@@ -699,15 +908,22 @@ pub(crate) fn decode_q6_k_block(block: &[u8], dst: &mut [f32]) {
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
+    total_len: usize,
+    need_more: bool,
 }
 
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self {
+            bytes,
+            pos: 0,
+            total_len: bytes.len(),
+            need_more: false,
+        }
     }
 
     fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
+        self.total_len.saturating_sub(self.pos)
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], EngineError> {
@@ -715,11 +931,17 @@ impl<'a> Reader<'a> {
             .pos
             .checked_add(n)
             .ok_or(EngineError::Overflow("gguf reader offset"))?;
-        if end > self.bytes.len() {
+        if end > self.total_len {
             return Err(EngineError::InvalidModel(format!(
                 "unexpected EOF in GGUF at offset {} (needed {n} bytes, {} remaining)",
                 self.pos,
                 self.remaining()
+            )));
+        }
+        if end > self.bytes.len() {
+            self.need_more = true;
+            return Err(EngineError::InvalidModel(String::from(
+                "GGUF prefix does not contain the complete header",
             )));
         }
         let slice = &self.bytes[self.pos..end];
@@ -1226,6 +1448,68 @@ mod tests {
         assert!(decode_tensor_f32(&[0u8; 21], GgmlType::Q5_0, 32).is_err());
     }
 
+    #[test]
+    fn decode_q5_1_block_matches_ggml_formula() {
+        let mut raw = [0u8; 24];
+        raw[0..2].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+        raw[2..4].copy_from_slice(&0xBC00u16.to_le_bytes()); // m = -1.0
+        let qh: u32 = 0xA5A5_5A5A;
+        raw[4..8].copy_from_slice(&qh.to_le_bytes());
+        for j in 0..16 {
+            raw[8 + j] = ((j as u8) & 0x0F) | (((15 - j) as u8) << 4);
+        }
+        let decoded = decode_tensor_f32(&raw, GgmlType::Q5_1, 32).unwrap();
+        for j in 0..16 {
+            let xh0 = ((qh >> j) & 1) << 4;
+            let xh1 = ((qh >> (j + 16)) & 1) << 4;
+            let exp0 = ((j as u32 | xh0) as f32) * 0.5 - 1.0;
+            let exp1 = (((15 - j) as u32 | xh1) as f32) * 0.5 - 1.0;
+            assert!((decoded[j] - exp0).abs() < 1e-6);
+            assert!((decoded[j + 16] - exp1).abs() < 1e-6);
+        }
+        assert_eq!(GgmlType::from_u32(7).unwrap(), GgmlType::Q5_1);
+        assert!(decode_tensor_f32(&[0u8; 23], GgmlType::Q5_1, 32).is_err());
+    }
+
+    #[test]
+    fn decode_q5_k_block_matches_ggml_formula() {
+        let mut raw = [0u8; 176];
+        raw[0..2].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+        raw[2..4].copy_from_slice(&0x3400u16.to_le_bytes()); // dmin = 0.25
+        for i in 0..12 {
+            raw[4 + i] = (i as u8).wrapping_mul(19).wrapping_add(5);
+        }
+        for i in 0..32 {
+            raw[16 + i] = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        for i in 0..128 {
+            raw[48 + i] = (i as u8).wrapping_mul(29).wrapping_add(3);
+        }
+        let decoded = decode_tensor_f32(&raw, GgmlType::Q5_K, 256).unwrap();
+        let scales = &raw[4..16];
+        let qh = &raw[16..48];
+        let qs = &raw[48..176];
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(chunk * 2, scales);
+            let (sc2, m2) = get_scale_min_k4(chunk * 2 + 1, scales);
+            let u1 = 1u8 << (2 * chunk);
+            let u2 = 2u8 << (2 * chunk);
+            for l in 0..32 {
+                let b = qs[chunk * 32 + l];
+                let h = qh[l];
+                let q1 = (b & 0x0F) + if (h & u1) != 0 { 16 } else { 0 };
+                let q2 = (b >> 4) + if (h & u2) != 0 { 16 } else { 0 };
+                let exp1 = 0.5 * (sc1 as f32) * (q1 as f32) - 0.25 * (m1 as f32);
+                let exp2 = 0.5 * (sc2 as f32) * (q2 as f32) - 0.25 * (m2 as f32);
+                assert!((decoded[chunk * 64 + l] - exp1).abs() < 1e-5);
+                assert!((decoded[chunk * 64 + 32 + l] - exp2).abs() < 1e-5);
+            }
+        }
+        assert_eq!(GgmlType::from_u32(13).unwrap(), GgmlType::Q5_K);
+        assert!(GgmlType::Q5_K.byte_size_for_elements(128).is_err());
+        assert!(decode_tensor_f32(&[0u8; 175], GgmlType::Q5_K, 256).is_err());
+    }
+
     /// Build a GGUF v3 file holding one F32 tensor `w` with the given dimensions.
     fn build_single_f32_tensor_gguf(dims: &[u64]) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -1291,7 +1575,12 @@ mod tests {
 
     #[test]
     fn rejects_genuinely_3d_or_4d_tensors() {
-        for dims in [&[4u64, 4, 2][..], &[4, 4, 1, 2], &[4, 4, 2, 1], &[2, 2, 2, 2]] {
+        for dims in [
+            &[4u64, 4, 2][..],
+            &[4, 4, 1, 2],
+            &[4, 4, 2, 1],
+            &[2, 2, 2, 2],
+        ] {
             let err = parsed_dims(dims).unwrap_err();
             let msg = format!("{err:?}");
             assert!(
@@ -1310,5 +1599,4 @@ mod tests {
         // n_dims == 0 is rejected.
         assert!(parsed_dims(&[]).is_err());
     }
-
 }

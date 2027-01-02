@@ -1644,7 +1644,7 @@ if grep -E -q "lmapp: fail|lm: fail" "$log"; then
     echo "qemu-smoke: saw EL0 tiny LM failure marker on serial (qemu exit $qemu_ec)" >&2
     exit 1
 fi
-for need in "libctos: lm-hi" "lm: ok t=224,224,221,221,221,221 l=0x" " b=143264" "lmapp: ok model=/modelq4 bytes=111520 backend=simd-neon tokens=224,224,221,221,221,221 " " budget=143264 " " parity=exact"; do
+for need in "libctos: lm-hi" "lm: ok t=224,224,221,221,221,221 l=0x" " b=143520" "lmapp: ok model=/modelq4 bytes=111520 backend=simd-neon tokens=224,224,221,221,221,221 " " budget=143520 " " parity=exact"; do
     if ! grep -F -q "$need" "$log"; then
         echo "qemu-smoke: missing $need on serial (ADR-124 EL0 tiny LM, qemu exit $qemu_ec)" >&2
         exit 1
@@ -1672,7 +1672,7 @@ echo "qemu-smoke: ADR-125 EL0 tiny LM decoded text (/lmapp + /modelq4, text_byte
 
 # ADR-126: EL0 /lmapp runs the real trained stories260K Q4_0 model (/stories,
 # 277,024 B) at bounded ctx 32 on "Once upon a time" with host parity.
-for need in "lm: text=, there was a little g" "lm: ok t=432,383,286,261,376,298 l=0x" " b=309312" "lmapp: ok model=/stories bytes=277024 backend=simd-neon tokens=432,383,286,261,376,298 " " budget=309312 " " parity=exact text_bytes=22 text_parity=exact"; do
+for need in "lm: text=, there was a little g" "lm: ok t=432,383,286,261,376,298 l=0x" " b=309568" "lmapp: ok model=/stories bytes=277024 backend=simd-neon tokens=432,383,286,261,376,298 " " budget=309568 " " parity=exact text_bytes=22 text_parity=exact"; do
     if ! grep -F -q "$need" "$log"; then
         echo "qemu-smoke: missing $need on serial (ADR-126 EL0 stories260K, qemu exit $qemu_ec)" >&2
         exit 1

@@ -553,6 +553,148 @@ pub fn partial_stop_suffix_len(text: &str, stops: &[String]) -> usize {
     best
 }
 
+/// How to display `<think>...</think>` reasoning blocks (e.g. Qwen3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThinkMode {
+    /// Emit raw output including any `<think>...</think>` blocks (default).
+    #[default]
+    Show,
+    /// Hide `<think>...</think>` blocks (and immediately following blank lines).
+    Hide,
+}
+
+impl ThinkMode {
+    /// Parse `"show"` or `"hide"` (ASCII case-insensitive).
+    pub fn parse(name: &str) -> Result<Self, EngineError> {
+        if name.eq_ignore_ascii_case("show") {
+            Ok(Self::Show)
+        } else if name.eq_ignore_ascii_case("hide") {
+            Ok(Self::Hide)
+        } else {
+            Err(EngineError::InvalidArgument(format!(
+                "unknown --think mode '{name}' (expected 'show' or 'hide')"
+            )))
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Show => "show",
+            Self::Hide => "hide",
+        }
+    }
+}
+
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+
+/// Streaming filter for `<think>...</think>` reasoning blocks.
+#[derive(Debug, Clone)]
+pub struct ThinkFilter {
+    mode: ThinkMode,
+    in_think: bool,
+    trim_leading_newlines: bool,
+    pending: String,
+}
+
+impl ThinkFilter {
+    pub fn new(mode: ThinkMode) -> Self {
+        Self {
+            mode,
+            in_think: false,
+            trim_leading_newlines: false,
+            pending: String::new(),
+        }
+    }
+
+    /// Push a newly decoded UTF-8 chunk and return the portion safe to display now.
+    pub fn push(&mut self, chunk: &str) -> String {
+        if self.mode == ThinkMode::Show {
+            return String::from(chunk);
+        }
+        self.pending.push_str(chunk);
+        let mut out = String::new();
+        loop {
+            if self.in_think {
+                if let Some(idx) = self.pending.find(THINK_CLOSE) {
+                    self.pending.drain(..idx + THINK_CLOSE.len());
+                    self.in_think = false;
+                    self.trim_leading_newlines = true;
+                } else {
+                    let keep = partial_tag_suffix_len(&self.pending, THINK_CLOSE);
+                    let drop_len = self.pending.len() - keep;
+                    if drop_len > 0 {
+                        self.pending.drain(..drop_len);
+                    }
+                    break;
+                }
+            } else {
+                if self.trim_leading_newlines {
+                    let trimmed = self.pending.trim_start_matches(['\n', '\r']);
+                    let dropped = self.pending.len() - trimmed.len();
+                    if dropped > 0 {
+                        self.pending.drain(..dropped);
+                    }
+                    if self.pending.is_empty() {
+                        break;
+                    }
+                    self.trim_leading_newlines = false;
+                }
+                if let Some(idx) = self.pending.find(THINK_OPEN) {
+                    out.push_str(&self.pending[..idx]);
+                    self.pending.drain(..idx + THINK_OPEN.len());
+                    self.in_think = true;
+                } else {
+                    let keep = partial_tag_suffix_len(&self.pending, THINK_OPEN);
+                    let emit = self.pending.len() - keep;
+                    if emit > 0 {
+                        out.push_str(&self.pending[..emit]);
+                        self.pending.drain(..emit);
+                    }
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush any remaining buffered text at end of generation.
+    pub fn finish(&mut self) -> String {
+        if self.mode == ThinkMode::Show || self.in_think {
+            self.pending.clear();
+            return String::new();
+        }
+        if self.trim_leading_newlines {
+            let trimmed = self.pending.trim_start_matches(['\n', '\r']);
+            let dropped = self.pending.len() - trimmed.len();
+            if dropped > 0 {
+                self.pending.drain(..dropped);
+            }
+            self.trim_leading_newlines = false;
+        }
+        core::mem::take(&mut self.pending)
+    }
+}
+
+fn partial_tag_suffix_len(s: &str, tag: &str) -> usize {
+    let max_len = (tag.len() - 1).min(s.len());
+    for len in (1..=max_len).rev() {
+        if s.is_char_boundary(s.len() - len) && s.ends_with(&tag[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+/// Remove all `<think>...</think>` blocks (and any unclosed trailing `<think>` block)
+/// from `text`.
+pub fn strip_think_blocks(text: &str) -> String {
+    let mut filter = ThinkFilter::new(ThinkMode::Hide);
+    let mut out = filter.push(text);
+    out.push_str(&filter.finish());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,5 +1108,33 @@ mod tests {
             apply_default_system_prompt(ChatTemplate::Plain, &special, &user_only),
             user_only.to_vec()
         );
+    }
+
+    #[test]
+    fn think_filter_show_and_hide_streaming_and_batch() {
+        let sample = "<think>\nstep 1\nstep 2\n</think>\n\nThe capital of France is Paris.";
+        assert_eq!(
+            strip_think_blocks(sample),
+            "The capital of France is Paris."
+        );
+
+        let mut f = ThinkFilter::new(ThinkMode::Hide);
+        let mut streamed = String::new();
+        for ch in sample.chars() {
+            let mut buf = [0u8; 4];
+            streamed.push_str(&f.push(ch.encode_utf8(&mut buf)));
+        }
+        streamed.push_str(&f.finish());
+        assert_eq!(streamed, "The capital of France is Paris.");
+
+        assert_eq!(
+            strip_think_blocks("prefix <think>still thinking"),
+            "prefix "
+        );
+
+        let mut show = ThinkFilter::new(ThinkMode::Show);
+        let mut raw = show.push(sample);
+        raw.push_str(&show.finish());
+        assert_eq!(raw, sample);
     }
 }
