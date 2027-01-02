@@ -62,8 +62,13 @@ pub fn f32_to_f16(val: f32) -> u16 {
     if unbiased > 15 {
         return sign | 0x7C00; // Overflow -> Inf
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         return sign; // Underflow -> signed zero
+    }
+    if unbiased == -25 {
+        // Exact halfway to smallest subnormal 2^-24 is 2^-25 (frac == 0), which ties to even (0).
+        // Any strictly larger magnitude (frac > 0) rounds up to 0x0001.
+        return if frac > 0 { sign | 1 } else { sign };
     }
     if unbiased < -14 {
         // Subnormal f16
@@ -481,6 +486,159 @@ pub(crate) unsafe fn ggml_expf_x86_fma(x: f32) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub(crate) unsafe fn ggml_expf_avx2_8(x: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::*;
+    let r = _mm256_set1_ps(f32::from_bits(0x4b40_0000)); // 0x1.8p23
+    let log2e = _mm256_set1_ps(f32::from_bits(0x3fb8_aa3b));
+    let ln2_hi = _mm256_set1_ps(f32::from_bits(0x3f31_7200));
+    let ln2_lo = _mm256_set1_ps(f32::from_bits(0x35bf_be8e));
+    let c1 = _mm256_set1_ps(f32::from_bits(0x3c07_2010));
+    let c2 = _mm256_set1_ps(f32::from_bits(0x3d2b_9f17));
+    let c3 = _mm256_set1_ps(f32::from_bits(0x3e2a_af33));
+    let c4 = _mm256_set1_ps(f32::from_bits(0x3eff_fedb));
+    let c5 = _mm256_set1_ps(f32::from_bits(0x3f7f_fff6));
+    let one = _mm256_set1_ps(1.0);
+
+    let z = _mm256_fmadd_ps(x, log2e, r);
+    let n = _mm256_sub_ps(z, r);
+    let neg_n = _mm256_sub_ps(_mm256_setzero_ps(), n);
+    let b = _mm256_fmadd_ps(neg_n, ln2_lo, _mm256_fmadd_ps(neg_n, ln2_hi, x));
+    let u = _mm256_mul_ps(b, b);
+    let p1 = _mm256_fmadd_ps(c1, b, c2);
+    let p2 = _mm256_fmadd_ps(c3, b, c4);
+    let p3 = _mm256_fmadd_ps(c5, b, one);
+    let j = _mm256_fmadd_ps(_mm256_fmadd_ps(p1, u, p2), u, p3);
+
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
+    let abs_n = _mm256_and_ps(n, abs_mask);
+    let in_range = _mm256_cmp_ps::<_CMP_LE_OQ>(abs_n, _mm256_set1_ps(126.0));
+    if _mm256_movemask_ps(in_range) == 0xFF {
+        let ni = _mm256_cvttps_epi32(n);
+        let scale_bits = _mm256_slli_epi32::<23>(_mm256_add_epi32(ni, _mm256_set1_epi32(127)));
+        _mm256_mul_ps(j, _mm256_castsi256_ps(scale_bits))
+    } else {
+        let mut j_arr = [0.0f32; 8];
+        let mut n_arr = [0.0f32; 8];
+        let mut out = [0.0f32; 8];
+        unsafe {
+            _mm256_storeu_ps(j_arr.as_mut_ptr(), j);
+            _mm256_storeu_ps(n_arr.as_mut_ptr(), n);
+        }
+        for k in 0..8 {
+            let nk = n_arr[k];
+            out[k] = if nk.abs() > 192.0 {
+                if nk <= 0.0 { 0.0 } else { f32::INFINITY }
+            } else {
+                scale_pow2_f32(j_arr[k], nk)
+            };
+        }
+        unsafe { _mm256_loadu_ps(out.as_ptr()) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_mul_in_place_avx2_fma(gate: &mut [f32], up: &[f32]) {
+    use core::arch::x86_64::*;
+    let n = gate.len();
+    let one = _mm256_set1_ps(1.0);
+    let zero = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let gx = unsafe { _mm256_loadu_ps(gate.as_ptr().add(i)) };
+        let ux = unsafe { _mm256_loadu_ps(up.as_ptr().add(i)) };
+        let neg_gx = _mm256_sub_ps(zero, gx);
+        let e = unsafe { ggml_expf_avx2_8(neg_gx) };
+        let silu = _mm256_div_ps(gx, _mm256_add_ps(one, e));
+        let res = _mm256_mul_ps(silu, ux);
+        unsafe { _mm256_storeu_ps(gate.as_mut_ptr().add(i), res) };
+        i += 8;
+    }
+    while i < n {
+        let x = gate[i];
+        gate[i] = (x / (1.0 + unsafe { ggml_expf_x86_fma(-x) })) * up[i];
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+#[inline]
+pub(crate) unsafe fn ggml_expf_neon_4(
+    x: core::arch::aarch64::float32x4_t,
+) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::*;
+    let r = vdupq_n_f32(f32::from_bits(0x4b40_0000)); // 0x1.8p23
+    let log2e = vdupq_n_f32(f32::from_bits(0x3fb8_aa3b));
+    let ln2_hi = vdupq_n_f32(f32::from_bits(0x3f31_7200));
+    let ln2_lo = vdupq_n_f32(f32::from_bits(0x35bf_be8e));
+    let c1 = vdupq_n_f32(f32::from_bits(0x3c07_2010));
+    let c2 = vdupq_n_f32(f32::from_bits(0x3d2b_9f17));
+    let c3 = vdupq_n_f32(f32::from_bits(0x3e2a_af33));
+    let c4 = vdupq_n_f32(f32::from_bits(0x3eff_fedb));
+    let c5 = vdupq_n_f32(f32::from_bits(0x3f7f_fff6));
+    let one = vdupq_n_f32(1.0);
+
+    let z = vfmaq_f32(r, x, log2e);
+    let n = vsubq_f32(z, r);
+    let neg_n = vnegq_f32(n);
+    let b = vfmaq_f32(vfmaq_f32(x, neg_n, ln2_hi), neg_n, ln2_lo);
+    let u = vmulq_f32(b, b);
+    let p1 = vfmaq_f32(c2, c1, b);
+    let p2 = vfmaq_f32(c4, c3, b);
+    let p3 = vfmaq_f32(one, c5, b);
+    let j = vfmaq_f32(p3, vfmaq_f32(p2, p1, u), u);
+
+    let in_range = vcleq_f32(vabsq_f32(n), vdupq_n_f32(126.0));
+    if vminvq_u32(in_range) != 0 {
+        let ni = vcvtq_s32_f32(n);
+        let scale_bits = vshlq_n_s32::<23>(vaddq_s32(ni, vdupq_n_s32(127)));
+        vmulq_f32(j, vreinterpretq_f32_s32(scale_bits))
+    } else {
+        let mut j_arr = [0.0f32; 4];
+        let mut n_arr = [0.0f32; 4];
+        let mut out = [0.0f32; 4];
+        unsafe {
+            vst1q_f32(j_arr.as_mut_ptr(), j);
+            vst1q_f32(n_arr.as_mut_ptr(), n);
+        }
+        for k in 0..4 {
+            let nk = n_arr[k];
+            out[k] = if nk.abs() > 192.0 {
+                if nk <= 0.0 { 0.0 } else { f32::INFINITY }
+            } else {
+                scale_pow2_f32(j_arr[k], nk)
+            };
+        }
+        unsafe { vld1q_f32(out.as_ptr()) }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn silu_mul_in_place_neon(gate: &mut [f32], up: &[f32]) {
+    use core::arch::aarch64::*;
+    let n = gate.len();
+    let one = vdupq_n_f32(1.0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let gx = unsafe { vld1q_f32(gate.as_ptr().add(i)) };
+        let ux = unsafe { vld1q_f32(up.as_ptr().add(i)) };
+        let e = unsafe { ggml_expf_neon_4(vnegq_f32(gx)) };
+        let silu = vdivq_f32(gx, vaddq_f32(one, e));
+        let res = vmulq_f32(silu, ux);
+        unsafe { vst1q_f32(gate.as_mut_ptr().add(i), res) };
+        i += 4;
+    }
+    while i < n {
+        gate[i] = silu_f32(gate[i]) * up[i];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
 unsafe fn silu_mul_in_place_x86_fma(gate: &mut [f32], up: &[f32]) {
     for (g, &u) in gate.iter_mut().zip(up.iter()) {
@@ -497,11 +655,25 @@ unsafe fn silu_mul_in_place_x86_fma(gate: &mut [f32], up: &[f32]) {
 pub(crate) fn silu_mul_in_place(gate: &mut [f32], up: &[f32]) {
     debug_assert_eq!(gate.len(), up.len());
     #[cfg(target_arch = "x86_64")]
-    if crate::quant::x86_fma_supported() {
-        // SAFETY: x86_fma_supported() verified CPUID FMA support.
-        unsafe { silu_mul_in_place_x86_fma(gate, up) };
+    {
+        if crate::quant::x86_avx2_fma_supported() {
+            // SAFETY: x86_avx2_fma_supported() verified CPUID AVX2 + FMA + OSXSAVE/XCR0.
+            unsafe { silu_mul_in_place_avx2_fma(gate, up) };
+            return;
+        }
+        if crate::quant::x86_fma_supported() {
+            // SAFETY: x86_fma_supported() verified CPUID FMA support.
+            unsafe { silu_mul_in_place_x86_fma(gate, up) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is statically enabled by target_feature = "neon".
+        unsafe { silu_mul_in_place_neon(gate, up) };
         return;
     }
+    #[allow(unreachable_code)]
     for (g, &u) in gate.iter_mut().zip(up.iter()) {
         *g = silu_f32(*g) * u;
     }
@@ -530,6 +702,90 @@ mod tests {
     }
 
     #[test]
+    fn f32_to_f16_exhaustive_roundtrip_all_65536() {
+        for bits in 0u16..=u16::MAX {
+            let f = f16_to_f32(bits);
+            let rt = f32_to_f16(f);
+            let is_nan = (bits & 0x7FFF) > 0x7C00;
+            if is_nan {
+                assert!(f.is_nan(), "expected NaN for f16 0x{bits:04X}");
+                assert!(
+                    (rt & 0x7FFF) > 0x7C00,
+                    "round-trip lost NaN for 0x{bits:04X}: got 0x{rt:04X}"
+                );
+                assert_eq!(
+                    rt & 0x8000,
+                    bits & 0x8000,
+                    "NaN sign changed for 0x{bits:04X}"
+                );
+            } else {
+                assert_eq!(
+                    rt, bits,
+                    "f16->f32->f16 round-trip mismatch for 0x{bits:04X} (f32={f:?}): got 0x{rt:04X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn f32_to_f16_ties_subnormals_overflow_and_specials() {
+        // Signed zeros
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        // Infinities
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xFC00);
+        // NaNs (quiet & signaling, both signs)
+        assert!((f32_to_f16(f32::NAN) & 0x7FFF) > 0x7C00);
+        assert!((f32_to_f16(-f32::NAN) & 0x7FFF) > 0x7C00);
+        assert_eq!(f32_to_f16(-f32::NAN) & 0x8000, 0x8000);
+        let snan = f32::from_bits(0x7F80_0001);
+        assert!((f32_to_f16(snan) & 0x7FFF) > 0x7C00);
+
+        // Normal round-to-nearest-even ties:
+        // 1.0 is 0x3C00 (even); ulp at 1.0 is 2^-10, half-ulp is 2^-11.
+        let half_ulp_1 = 2.0f32.powi(-11);
+        assert_eq!(f32_to_f16(1.0 + half_ulp_1), 0x3C00); // tie -> even (0x3C00)
+        assert_eq!(f32_to_f16(1.0 + 2.0f32.powi(-10) + half_ulp_1), 0x3C02); // tie -> even (0x3C02)
+        assert_eq!(f32_to_f16(-(1.0 + half_ulp_1)), 0xBC00);
+        assert_eq!(f32_to_f16(-(1.0 + 2.0f32.powi(-10) + half_ulp_1)), 0xBC02);
+        // Just above half-ulp rounds up
+        let just_above = f32::from_bits((1.0 + half_ulp_1).to_bits() + 1);
+        assert_eq!(f32_to_f16(just_above), 0x3C01);
+
+        // Subnormal underflow & round-to-nearest-even ties:
+        // Smallest positive subnormal is 2^-24 (0x0001); halfway is 2^-25.
+        let half_min_sub = 2.0f32.powi(-25);
+        assert_eq!(f32_to_f16(half_min_sub), 0x0000); // exact tie to even 0
+        assert_eq!(f32_to_f16(-half_min_sub), 0x8000);
+        let above_half_min_sub = f32::from_bits(half_min_sub.to_bits() + 1);
+        assert_eq!(f32_to_f16(above_half_min_sub), 0x0001); // strictly > 2^-25 -> 0x0001
+        assert_eq!(f32_to_f16(-above_half_min_sub), 0x8001);
+        assert_eq!(f32_to_f16(2.0f32.powi(-26)), 0x0000);
+        assert_eq!(f32_to_f16(f32::from_bits(1)), 0x0000); // f32 subnormal -> +0
+        assert_eq!(f32_to_f16(f32::from_bits(0x8000_0001)), 0x8000); // -f32 subnormal -> -0
+        // 1.5 * 2^-24 = 3 * 2^-25 ties to even (0x0002)
+        assert_eq!(f32_to_f16(3.0 * half_min_sub), 0x0002);
+        // 2.5 * 2^-24 = 5 * 2^-25 ties to even (0x0002)
+        assert_eq!(f32_to_f16(5.0 * half_min_sub), 0x0002);
+        // 3.5 * 2^-24 = 7 * 2^-25 ties to even (0x0004)
+        assert_eq!(f32_to_f16(7.0 * half_min_sub), 0x0004);
+
+        // Subnormal-to-normal rollover: 0x03FF = 1023 * 2^-24, + 0.5 * 2^-24 -> 0x0400 (2^-14)
+        assert_eq!(f32_to_f16(1023.5 * 2.0f32.powi(-24)), 0x0400);
+
+        // Max normal (65504.0 = 0x7BFF) and overflow boundary (65520.0 = 65504 + 16 -> Inf)
+        assert_eq!(f32_to_f16(65504.0), 0x7BFF);
+        assert_eq!(f32_to_f16(-65504.0), 0xFBFF);
+        let below_ovf = f32::from_bits(65520.0f32.to_bits() - 1);
+        assert_eq!(f32_to_f16(below_ovf), 0x7BFF);
+        assert_eq!(f32_to_f16(65520.0), 0x7C00); // exact tie to even (0x7C00 = Inf)
+        assert_eq!(f32_to_f16(-65520.0), 0xFC00);
+        assert_eq!(f32_to_f16(1e20), 0x7C00);
+        assert_eq!(f32_to_f16(-1e20), 0xFC00);
+    }
+
+    #[test]
     fn transcendentals_match_std_within_1e6() {
         for i in 1..200 {
             let x = (i as f32) * 0.13;
@@ -549,6 +805,38 @@ mod tests {
             let (s_got, c_got) = sin_cos_f32(x);
             assert!((s_got - x.sin()).abs() < 1e-6, "sin mismatch at {x}");
             assert!((c_got - x.cos()).abs() < 1e-6, "cos mismatch at {x}");
+        }
+    }
+
+    #[test]
+    fn silu_mul_in_place_matches_scalar_bit_exact() {
+        let vals: [f32; 21] = [
+            -100.0, -88.0, -20.0, -5.5, -1.25, -0.5, -0.0, 0.0, 0.25, 0.75, 1.5, 4.0, 12.0, 50.0,
+            88.0, 100.0, -150.0, -195.0, 195.0, 0.001, -0.001,
+        ];
+        let up: [f32; 21] = [
+            1.5, -2.0, 0.5, 3.0, -1.0, 2.25, 1.0, -1.0, 0.75, 1.25, -0.5, 2.0, -3.0, 0.125, 1.0,
+            1.0, 2.0, 1.0, 1.0, -4.0, 4.0,
+        ];
+        let mut got = vals;
+        silu_mul_in_place(&mut got, &up);
+        for i in 0..vals.len() {
+            #[cfg(target_arch = "x86_64")]
+            let expected = if crate::quant::x86_fma_supported() {
+                (vals[i] / (1.0 + unsafe { ggml_expf_x86_fma(-vals[i]) })) * up[i]
+            } else {
+                silu_f32(vals[i]) * up[i]
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let expected = silu_f32(vals[i]) * up[i];
+            assert_eq!(
+                got[i].to_bits(),
+                expected.to_bits(),
+                "silu_mul_in_place mismatch at idx {i} (x={}): got={} expected={}",
+                vals[i],
+                got[i],
+                expected
+            );
         }
     }
 }

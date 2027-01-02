@@ -506,11 +506,7 @@ impl Tokenizer {
     /// token groups gives the bytes of the whole sequence, except for the
     /// SentencePiece leading-space strip, which depends on whether the sequence
     /// starts with BOS.
-    pub fn decode_bytes(
-        &self,
-        tokens: &[u32],
-        skip_special: bool,
-    ) -> Result<Vec<u8>, EngineError> {
+    pub fn decode_bytes(&self, tokens: &[u32], skip_special: bool) -> Result<Vec<u8>, EngineError> {
         let mut raw_bytes: Vec<u8> = Vec::new();
         let starts_with_bos =
             self.bos_token_id.is_some() && tokens.first().copied() == self.bos_token_id;
@@ -648,7 +644,34 @@ fn pretokenize_gpt2(text: &str, digit_mode: Gpt2DigitMode) -> Vec<&str> {
             continue;
         }
 
-        // 3. Optional single leading ASCII space + letters / digits / punctuation
+        // 3a. Llama-3 / Qwen2 word rule: [^\r\n\p{L}\p{N}]?\p{L}+
+        // Attaches a single non-letter, non-digit, non-newline prefix (such as
+        // space, '-', '(', '.', '/') to the following letter run.
+        if digit_mode != Gpt2DigitMode::RunWithSpace
+            && first != '\r'
+            && first != '\n'
+            && !first.is_alphabetic()
+            && !first.is_numeric()
+            && pos + first.len_utf8() < text.len()
+        {
+            let after_first = &text[pos + first.len_utf8()..];
+            let next_ch = after_first.chars().next().unwrap();
+            if next_ch.is_alphabetic() {
+                let mut end = first.len_utf8();
+                for ch in after_first.chars() {
+                    if ch.is_alphabetic() {
+                        end += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                chunks.push(&text[pos..pos + end]);
+                pos += end;
+                continue;
+            }
+        }
+
+        // 3b. Optional single leading ASCII space + letters / digits / punctuation
         if first == ' ' && pos + 1 < text.len() {
             let after_space = &text[pos + 1..];
             let next_ch = after_space.chars().next().unwrap();
@@ -820,6 +843,54 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+use crate::lm::memory::{TokenizerMemory, btree_nodes, cap};
+
+impl Tokenizer {
+    /// Heap memory owned by the tokenizer. Walks the vocabulary without allocating.
+    pub fn memory_breakdown(&self) -> TokenizerMemory {
+        let crate::tokenizer::Tokenizer {
+            tokens,
+            scores,
+            token_types,
+            merges,
+            token_to_id,
+            control_tokens,
+            byte_tokens: _,
+            bos_token_id: _,
+            eos_token_id: _,
+            unk_token_id: _,
+            model_type,
+            pre_tokenizer,
+            add_bos_token: _,
+            add_eos_token: _,
+            add_space_prefix: _,
+            uses_sp_space: _,
+            uses_gpt2_bytes: _,
+        } = self;
+        let mut exact = cap(tokens)
+            + tokens.iter().map(String::capacity).sum::<usize>()
+            + scores.as_ref().map_or(0, cap)
+            + token_types.as_ref().map_or(0, cap)
+            + cap(control_tokens)
+            + control_tokens
+                .iter()
+                .map(|(s, _)| s.capacity())
+                .sum::<usize>()
+            + model_type.capacity()
+            + pre_tokenizer.as_ref().map_or(0, String::capacity);
+        exact += merges
+            .keys()
+            .map(|(a, b)| a.capacity() + b.capacity())
+            .sum::<usize>();
+        exact += token_to_id.keys().map(String::capacity).sum::<usize>();
+        TokenizerMemory {
+            exact_bytes: exact,
+            estimated_tree_bytes: btree_nodes::<(String, String), usize>(merges.len())
+                + btree_nodes::<String, u32>(token_to_id.len()),
+        }
     }
 }
 

@@ -50,7 +50,7 @@ SECTIONS
        A fresh nightly that grows .text/.rodata used to overwrite that
        single L3 and miss paging/heap/el0 (arm64 workstation Docker on b2bbb99). */
     . = ALIGN(4096);
-    . = 0x40201000;
+    . = 0x40240000;
     __data_start = .;
 
     .data : {
