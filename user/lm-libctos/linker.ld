@@ -1,8 +1,8 @@
-/* EL0 lm-libctos payload (ADR-124).
+/* EL0 lm-libctos payload (ADR-124; layout updated by ADR-127).
    - lm-ro   [0x80010000, 0x80020000): ELF headers + .rodata (EL0 RO + NX)
-   - lm-text [0x80020000, 0x80050000): .text (EL0 XO + PXN)
-   - lm-rw   [0x80050000, 0x800f0000): .data + .bss (EL0 RW + NX; stack at top)
-   - lm-model[0x800f0000, 0x80170000): kernel-mapped read-only GGUF model (EL0 RO + NX)
+   - lm-text [0x80020000, 0x80058000): .text (EL0 XO + PXN)
+   - lm-rw   [0x80058000, 0x800f8000): .data + .bss (EL0 RW + NX; stack at top)
+   - lm-model[0x800f8000, 0x80178000): kernel-mapped read-only GGUF model (EL0 RO + NX)
 */
 ENTRY(_start)
 
@@ -21,7 +21,7 @@ SECTIONS
         *(.text .text.*)
     }
 
-    . = 0x80050000;
+    . = 0x80058000;
 
     .data : {
         *(.data .data.*)

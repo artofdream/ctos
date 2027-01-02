@@ -395,7 +395,14 @@ fn main() {
         &lm_dir,
         &out_dir,
         "lm-libctos",
-        &["-C", "link-arg=-zmax-page-size=4096"],
+        &[
+            "-C",
+            "link-arg=-zmax-page-size=4096",
+            // ADR-127: compile-time ARM DotProd for the EL0 /lmapp engine-core
+            // GEMM/prefill kernels (feature detection on no_std is compile-time).
+            "-C",
+            "target-feature=+dotprod",
+        ],
     )
     .unwrap_or_else(|e| panic!("libctos lm-libctos payload: {e}"));
     if lm_elf.len() < 64 || &lm_elf[0..4] != b"\x7fELF" {
@@ -405,8 +412,8 @@ fn main() {
     if lm_entry != LM_TEXT_VA {
         panic!("lm-libctos entry VA {lm_entry:#x} != LM_TEXT_VA {LM_TEXT_VA:#x}");
     }
-    if lm_elf.len() > 192 * 1024 {
-        panic!("lm-libctos ELF {} bytes > 192 KiB", lm_elf.len());
+    if lm_elf.len() > 224 * 1024 {
+        panic!("lm-libctos ELF {} bytes > 224 KiB", lm_elf.len());
     }
     fs::write(out_dir.join("lm-libctos.elf"), &lm_elf).unwrap();
     fs::write(manifest_dir.join("target/lm-libctos.elf"), &lm_elf).unwrap();
