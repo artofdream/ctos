@@ -17,7 +17,7 @@ The remaining Chapter 01 Step 4b gate is moving the tiny LM execution itself fro
 Keep every existing default 3-page app limit (`AppLimits::default_limits()`: `3` pages, `2` handles, `200` CPU ticks, `65,536 B` output; `FAT_FILE_MAX = 65,536 B`), ADR-097 execute-only text, ADR-098 PAN across EL0 return, and ADR-092 EL0-reachability rules intact while adding an explicit, opt-in EL0 LM execution path:
 
 1. **Freestanding EL0 tiny LM binary (`user/lm-libctos`, FAT `/lmapp`):**
-   - Built as a freestanding AArch64 EL0 Rust ELF (`+v8a,+strict-align,+neon`, hardfloat) linked against `libctos` and vendored `engine-core`, linked with `-zmax-page-size=4096` (~62 KiB ELF on FAT16, capped at 192 KiB).
+   - Built as a freestanding AArch64 EL0 Rust ELF (`+v8a,+strict-align,+neon`, hardfloat) linked against `libctos` and vendored `engine-core`, linked with `-zmax-page-size=4096` (~62 KiB ELF on FAT16, capped at 192 KiB at the time; 224 KiB with `+dotprod` since [ADR-127](ADR-127-el0-lm-dotprod.md)).
    - Uses a single-threaded coalescing free-list allocator inside its own 512 KiB `.bss` heap; zero kernel heap is exposed to EL0.
    - Receives `model_len` in `x0` on `ERET`, reads the kernel-mapped read-only GGUF model directly at `LM_MODEL_VA` (`0x800f_0000`), runs `engine-core` `KernelBackend::Simd` (`simd-neon`), emits `lm: ok t=<6 tokens> l=0x<logit_bits> b=<budget>`, and exits `0`.
    - Existing EL0 user apps (`hello-libctos`, `infer-libctos`, `work-libctos`, `tel-libctos`, etc.) remain `softfloat` / `-neon` in the unchanged 3-page ADR-097 layout.
@@ -42,3 +42,14 @@ Keep every existing default 3-page app limit (`AppLimits::default_limits()`: `3`
 - Host parity checked for both `/modelq4` (111,520 B: tokens `224,224,221,221,221,221`, budget `143,264`, first logit within `<= 1e-5` of host `0x403a2154`) and `/modelq8` (164,256 B: tokens `224,224,244,237,204,231`, budget `196,000`, first logit bit-exact `0x40513364`).
 - Not a real-board benchmark and not a claim of full process isolation; a live walk of this kernel's own page tables on QEMU TCG only.
 - Merged in [#237](https://github.com/artofdream/ctos/pull/237) (`32e3f628`) and `main` CI on `32e3f628` is green, so ADR-124 is **Accepted** and its honesty-ledger row is **Verified** (recorded 2026-12-27 CET).
+
+## Later Layout Change (ADR-127, 2027-01-02 CET)
+
+The layout recorded above is the original ADR-124 layout. [ADR-127](ADR-127-el0-lm-dotprod.md) (Proposed) builds EL0 `/lmapp` with `+dotprod` and sets the current layout to:
+
+- `lm-ro` `[0x8001_0000, 0x8002_0000)` (64 KiB)
+- `lm-text` `[0x8002_0000, 0x8005_8000)` (224 KiB)
+- `lm-rw` `[0x8005_8000, 0x800f_8000)` (640 KiB, including the 32 KiB stack at top)
+- `lm-model` `[0x800f_8000, 0x8017_8000)` (512 KiB)
+
+Permissions, `AppLimits::lm_limits()` (352 pages / 2,000 ticks), and the historical ADR-124 status are unchanged.

@@ -1,7 +1,7 @@
 //! Step 4b follow-up (ADR-124, ADR-125, ADR-126): freestanding AArch64 EL0 tiny LM app (FAT /lmapp).
 //!
 //! Runs vendored engine-core (simd-neon) in EL0 user space against a
-//! kernel-mapped read-only GGUF model at LM_MODEL_VA (0x800f_0000, up to
+//! kernel-mapped read-only GGUF model at LM_MODEL_VA (0x800f_8000, up to
 //! 512 KiB, EL0-RO + NX), with model_len passed in x0 on ERET.
 //!
 //! Serial output:
@@ -31,7 +31,7 @@ use libctos::{exit, uart_write, yield_now};
 global_asm!(include_str!("../../../libctos/src/crt0.S"));
 
 /// Read-only GGUF model VA mapped by the kernel (ADR-124 lm-model slot).
-const LM_MODEL_VA: usize = 0x800f_0000;
+const LM_MODEL_VA: usize = 0x800f_8000; // ADR-127: was 0x800f_0000
 /// Bounded read-only model cap matching kernel vfs::FAT_RO_MODEL_MAX (512 KiB).
 const LM_MODEL_MAX: usize = 512 * 1024;
 /// Synthetic fixture prompt: [<bos>, "ctos", " rust", " infer"].
@@ -51,7 +51,7 @@ const MAX_LM_BUDGET: usize = 512 * 1024;
 const TEXT_PREFIX_LEN: usize = 9;
 
 // Minimal single-threaded coalescing free-list allocator in EL0 .bss (576 KiB,
-// ADR-126: fits inside the 624 KiB lm-rw region below the 16 KiB EL0 stack).
+// ADR-126: fits inside the 608 KiB lm-rw region below the 32 KiB EL0 stack).
 const HEAP_SIZE: usize = 576 * 1024;
 
 #[repr(align(16))]

@@ -2981,14 +2981,14 @@ pub const EL0_STORE_RO_VA: u64 = MAP_WINDOW + 9 * PAGE;
 /// into these slots (`AppLimits::default_limits()` refuses them).
 pub const LM_RO_VA: u64 = MAP_WINDOW + 16 * PAGE;       // 0x8001_0000 (64 KiB, RO+NX)
 pub const LM_RO_END: u64 = MAP_WINDOW + 32 * PAGE;      // 0x8002_0000
-pub const LM_TEXT_VA: u64 = MAP_WINDOW + 32 * PAGE;     // 0x8002_0000 (192 KiB, XO+PXN)
-pub const LM_TEXT_END: u64 = MAP_WINDOW + 80 * PAGE;    // 0x8005_0000
-pub const LM_RW_VA: u64 = MAP_WINDOW + 80 * PAGE;       // 0x8005_0000 (640 KiB, RW+NX)
-pub const LM_RW_END: u64 = MAP_WINDOW + 240 * PAGE;     // 0x800f_0000
+pub const LM_TEXT_VA: u64 = MAP_WINDOW + 32 * PAGE;     // 0x8002_0000 (224 KiB since ADR-127, XO+PXN)
+pub const LM_TEXT_END: u64 = MAP_WINDOW + 88 * PAGE;    // 0x8005_8000 (ADR-127: 224 KiB for +dotprod)
+pub const LM_RW_VA: u64 = MAP_WINDOW + 88 * PAGE;       // 0x8005_8000 (640 KiB, RW+NX)
+pub const LM_RW_END: u64 = MAP_WINDOW + 248 * PAGE;     // 0x800f_8000
 pub const LM_STACK_PAGES: usize = 8;                    // 32 KiB stack at top of lm-rw (was 4 pages / 16 KiB before engine-core@b6038b2)
-pub const LM_STACK_TOP: u64 = LM_RW_END;                // 0x800f_0000
-pub const LM_MODEL_VA: u64 = MAP_WINDOW + 240 * PAGE;   // 0x800f_0000 (512 KiB, RO+NX)
-pub const LM_MODEL_END: u64 = MAP_WINDOW + 368 * PAGE;  // 0x8017_0000
+pub const LM_STACK_TOP: u64 = LM_RW_END;                // 0x800f_8000
+pub const LM_MODEL_VA: u64 = MAP_WINDOW + 248 * PAGE;   // 0x800f_8000 (512 KiB, RO+NX)
+pub const LM_MODEL_END: u64 = MAP_WINDOW + 376 * PAGE;  // 0x8017_8000
 
 /// ADR-092 / ADR-124 allowlist of EL0-reachable VA ranges: the five standard
 /// 3-page map-window slots plus the four bounded opt-in ADR-124 EL0 LM slots.

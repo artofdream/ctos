@@ -892,7 +892,7 @@ pub(crate) fn run_image_status_with_limits(elf: &[u8], limits: AppLimits) -> Opt
 
 /// Step 4b follow-up (ADR-124): bounded EL0 LM page-slot validator.
 /// Permits RO only in lm-ro, XO text only in lm-text, and RW only in lm-rw
-/// below the 16 KiB user stack. Never permits W+X or standard 3-page slots.
+/// below the 32 KiB user stack. Never permits W+X or standard 3-page slots.
 fn lm_page_slot_ok(va: u64, perm: Perm) -> bool {
     let stack_lo = paging::LM_STACK_TOP - (paging::LM_STACK_PAGES as u64) * PAGE;
     match perm {
@@ -1030,7 +1030,7 @@ fn load_lm_image(
         }
     }
 
-    // 2. Allocate & map 16 KiB EL0 user stack at top of lm-rw (EL0-RW + NX).
+    // 2. Allocate & map 32 KiB EL0 user stack at top of lm-rw (EL0-RW + NX).
     let stack_lo = paging::LM_STACK_TOP - (paging::LM_STACK_PAGES as u64) * PAGE;
     for s in 0..paging::LM_STACK_PAGES {
         let va = stack_lo + (s as u64) * PAGE;

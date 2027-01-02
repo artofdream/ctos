@@ -1679,6 +1679,14 @@ for need in "lm: text=, there was a little g" "lm: ok t=432,383,286,261,376,298 
     fi
 done
 echo "qemu-smoke: ADR-126 EL0 stories260K (/lmapp + /stories, 277024 B, text_bytes=22) host parity ok"
+# ADR-127: EL0 /lmapp built with +dotprod keeps bit-exact host logits.
+for need in "lmapp: ok model=/modelq4 bytes=111520 backend=simd-neon tokens=224,224,221,221,221,221 logit_bits=0x4039375f budget=143520 " "lmapp: ok model=/stories bytes=277024 backend=simd-neon tokens=432,383,286,261,376,298 logit_bits=0x418c8ff6 budget=309568 "; do
+    if ! grep -F -q "$need" "$log"; then
+        echo "qemu-smoke: missing $need on serial (ADR-127 EL0 /lmapp +dotprod, qemu exit $qemu_ec)" >&2
+        exit 1
+    fi
+done
+echo "qemu-smoke: ADR-127 EL0 /lmapp +dotprod bit-exact host logits ok"
 # Fail-closed negatives: the compare must catch a one-byte corruption and a
 # missing trailer (incomplete output), or it proves nothing.
 work_bad=$(mktemp)
@@ -2057,7 +2065,7 @@ for re in '^el0-reach: live k=[1-9][0-9]* u=[1-9][0-9]* a=[0-9]+ h=0 pages=[1-9]
           '^el0-reach: neg ttbr1 caught va=0xffffff8000100000 roots=h why=ttbr1[[:space:]]*$' \
           '^el0-reach: neg el0-wx caught va=0x80002000 roots=k,u why=el0-wx[[:space:]]*$' \
           '^el0-reach: neg clean[[:space:]]*$' \
-          '^el0-reach: ok allow=app-hdr\[0x80000000,0x80001000\),app-text\[0x80002000,0x80003000\),crt-stack-pan\[0x80003000,0x80004000\),user-stack\[0x80007000,0x80008000\),store-ro\[0x80009000,0x8000a000\),lm-ro\[0x80010000,0x80020000\),lm-text\[0x80020000,0x80050000\),lm-rw\[0x80050000,0x800f0000\),lm-model\[0x800f0000,0x80170000\)[[:space:]]*$' \
+          '^el0-reach: ok allow=app-hdr\[0x80000000,0x80001000\),app-text\[0x80002000,0x80003000\),crt-stack-pan\[0x80003000,0x80004000\),user-stack\[0x80007000,0x80008000\),store-ro\[0x80009000,0x8000a000\),lm-ro\[0x80010000,0x80020000\),lm-text\[0x80020000,0x80058000\),lm-rw\[0x80058000,0x800f8000\),lm-model\[0x800f8000,0x80178000\)[[:space:]]*$' \
           '^el0: write-fault kernel va=(0xffffff80[0-9a-f]+) esr=0x9200004[def] far=\1 ec=0x24 wnr=1 dfsc=perm-l[123][[:space:]]*$' \
           '^el0: write-fault user-ro va=0x80009000 esr=0x9200004[def] far=0x80009000 ec=0x24 wnr=1 dfsc=perm-l[123][[:space:]]*$' \
           '^el0: write-ok kernel,user-ro[[:space:]]*$'; do

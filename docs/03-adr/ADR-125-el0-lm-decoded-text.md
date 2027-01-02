@@ -13,7 +13,7 @@
 ## Decision
 
 1. **EL0 decode path (`user/lm-libctos/src/main.rs`):**
-   - After `generate_greedy_with` and the existing argmax check, `/lmapp` builds `engine_core::Tokenizer::from_gguf(&gguf)` from the same kernel-mapped read-only model at `lm-model` (`0x800f_0000`) and calls `tokenizer.decode(&out.generated_tokens, true)`, which skips `<bos>`/`<eos>` and expands `<0xXX>` byte-fallback pieces to raw bytes, then applies lossy UTF-8 conversion exactly as engine-core defines it.
+   - After `generate_greedy_with` and the existing argmax check, `/lmapp` builds `engine_core::Tokenizer::from_gguf(&gguf)` from the same kernel-mapped read-only model at `lm-model` (`0x800f_0000` at the time; `0x800f_8000` since [ADR-127](ADR-127-el0-lm-dotprod.md)) and calls `tokenizer.decode(&out.generated_tokens, true)`, which skips `<bos>`/`<eos>` and expands `<0xXX>` byte-fallback pieces to raw bytes, then applies lossy UTF-8 conversion exactly as engine-core defines it.
    - It emits a new line `lm: text=<decoded UTF-8>\n` **before** the unchanged final line `lm: ok t=... l=0x... b=...\n`, so the kernel's "last EL0 `uart_write`" capture still sees the ADR-124 parity line.
    - Fail-closed tokens: `lm: fail reason=tokenizer` (12), `lm: fail reason=decode` (13), `lm: fail reason=text_len` (14) if `lm: text=` + text + newline would exceed the 64-byte `uart_write` limit.
    - No new VA slots, pages, or limits: the tokenizer lives in the existing 512 KiB EL0 `.bss` heap and the existing ADR-124 slots (`lm-ro`, `lm-text`, `lm-rw`, `lm-model`).

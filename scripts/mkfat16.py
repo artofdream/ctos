@@ -91,7 +91,7 @@ RO_MODEL_MAX = 512 * 1024  # vfs::FAT_RO_MODEL_MAX (ADR-123)
 FWR_NAME = b"FWR     " + b"   "
 FWR_BYTES = b"fat-nw"
 APP_MAX = 64 * 1024
-LMAPP_MAX = 192 * 1024
+LMAPP_MAX = 224 * 1024
 EOC = 0xFFFF
 
 
@@ -1224,7 +1224,7 @@ def main() -> int:
     p.add_argument(
         "--lmapp",
         metavar="ELF",
-        help="ADR-124 EL0 tiny LM app ELF as FAT /lmapp (up to 192 KiB, opt-in)",
+        help="ADR-124 EL0 tiny LM app ELF as FAT /lmapp (up to 224 KiB since ADR-127, opt-in)",
     )
     p.add_argument(
         "--inferin",

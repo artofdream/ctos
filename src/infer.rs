@@ -532,7 +532,7 @@ fn infer4b_app_limits_preserve_defaults_and_extend_inference_budget() {
 
 
 const LM_SLOT_PATH: &str = "/lmapp";
-const LM_SLOT_MAX: usize = 192 * 1024;
+const LM_SLOT_MAX: usize = 224 * 1024;
 
 fn parse_lm_uart_line(line: &[u8]) -> Option<([u32; GEN_STEPS], u32, usize)> {
     let s = core::str::from_utf8(line).ok()?;
